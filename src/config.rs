@@ -427,7 +427,7 @@ fn unquote(s: &str) -> Option<String> {
 /// Si el fichero es legible por alguien mas que su dueno.
 ///
 /// Solo lo consulta `--jira-check`, que es donde el aviso tiene sentido: al
-/// arrancar la TUI seria ruido recurrente y metería un canal de UI aqui dentro.
+/// arrancar la TUI seria ruido recurrente y meteria un canal de UI aqui dentro.
 #[cfg(unix)]
 pub fn is_world_or_group_readable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;

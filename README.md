@@ -165,6 +165,11 @@ jira_project = "YOURPROJECT"
 repo = "/path/to/the/repo"
 ```
 
+`jira_project` accepts either the project key (`RM`) or its name
+(`revolucionmusic`); `--jira-check` prints the key it resolved to when the two
+differ. A value that matches no project is reported as an error, not as an empty
+project.
+
 Create the API token at
 [id.atlassian.com](https://id.atlassian.com/manage-profile/security/api-tokens).
 The file holds a credential, so restrict it: `chmod 600 ~/.config/ckan/config.toml`.
@@ -213,6 +218,12 @@ indistinguishable from a project that has no stories. `ckan` therefore checks
 the credentials against a different endpoint before listing anything, so
 `--jira-check` says the token was rejected rather than claiming the project is
 empty.
+
+**Jira also reports an unknown project as an empty result.** Searching a project
+key that does not exist answers `200` with zero issues, exactly like a project
+with no stories, so a typo in `jira_project` would otherwise look like an empty
+board. `ckan` resolves every project before listing it and reports an unknown
+one as a failure instead of as zero stories.
 
 **Timers start at zero when you launch the board.** tmux does not record when a
 pane last changed title, so transitions have to be observed live. Close and

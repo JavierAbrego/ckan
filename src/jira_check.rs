@@ -97,6 +97,29 @@ or run without arguments to check every mapped project.",
         println!();
         println!("project {}  ->  {}", m.jira_project, m.repo);
 
+        // Resolver el proyecto ANTES de listar. Una busqueda sobre una clave
+        // inexistente devuelve 200 y cero issues (ver PROJECT_SEARCH_PATH en
+        // jira.rs), asi que sin esto una errata en el config.toml se imprimiria
+        // como "0 stories" con exito y el usuario buscaria el fallo donde no
+        // esta. De paso se muestra la clave real, que puede no ser lo que hay
+        // en el fichero: el usuario mapea nombres y Jira los resuelve.
+        match client.resolve_project(&m.jira_project) {
+            Ok(p) => match p.name.as_deref() {
+                Some(name) if !name.eq_ignore_ascii_case(&m.jira_project) => {
+                    println!("  resolved to {} ({})", p.key, name);
+                }
+                _ if !p.key.eq_ignore_ascii_case(&m.jira_project) => {
+                    println!("  resolved to {}", p.key);
+                }
+                _ => {}
+            },
+            Err(e) => {
+                eprintln!("  failed: {}", e);
+                failed += 1;
+                continue;
+            }
+        }
+
         match client.list_stories(&m.jira_project) {
             Ok(stories) if stories.is_empty() => {
                 // Un proyecto vacio es un resultado valido, no un fallo: no

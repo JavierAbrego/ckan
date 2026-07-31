@@ -39,6 +39,23 @@ const SEARCH_PATH: &str = "/search/jql";
 /// aqui y no se deduce del resultado de una busqueda.
 const MYSELF_PATH: &str = "/myself";
 
+/// Endpoint de busqueda de proyectos.
+///
+/// SUPUESTO FRAGIL, y el motivo de que exista `resolve_project`: MEDIDO contra
+/// el Jira real, `/search/jql` con una clave de proyecto inexistente NO
+/// responde 404 ni 400, responde 200 con `{"issues":[],"isLast":true}` (lo
+/// mismo que devuelve un proyecto vacio de verdad). Es el mismo problema que
+/// con las credenciales: "sin resultados" de Jira nunca significa "sin
+/// resultados". Por eso la existencia del proyecto se comprueba aqui y no se
+/// deduce de la busqueda.
+///
+/// Se usa `/project/search` y no `/project/{key}`, que seria lo obvio, porque
+/// `/project/{key}` SOLO acepta la clave (`RM`) y devuelve 404 para el nombre
+/// (`revolucionmusic`). El config.toml del usuario mapea nombres, que JQL si
+/// resuelve; con `/project/{key}` una configuracion que hoy funciona pasaria a
+/// fallar. `/project/search` acepta ambos, igual que JQL.
+const PROJECT_SEARCH_PATH: &str = "/project/search";
+
 /// Campos que pedimos explicitamente. Sin esto Jira devuelve el issue entero
 /// (decenas de campos, incluido el ADF de la descripcion): kilobytes por story
 /// que ni deserializamos.
@@ -192,6 +209,52 @@ impl JiraClient {
             })
     }
 
+    /// Comprueba que el proyecto existe y devuelve su identidad real.
+    ///
+    /// Hay que llamarlo ANTES de listar: ver el comentario de
+    /// `PROJECT_SEARCH_PATH`. Una busqueda sobre un proyecto inexistente
+    /// devuelve 200 y cero issues, indistinguible de un proyecto vacio, asi que
+    /// sin esta comprobacion una errata en el config.toml se presentaria como
+    /// "0 stories" y mandaria al usuario a buscar el fallo donde no esta.
+    ///
+    /// Acepta lo mismo que JQL: la clave (`RM`) o el nombre (`revolucionmusic`).
+    pub fn resolve_project(&self, project_key: &str) -> Result<Project, JiraError> {
+        let url = format!("{}{}{}", self.base, API_BASE, PROJECT_SEARCH_PATH);
+        let req = self
+            .agent
+            .get(&url)
+            .header("Authorization", self.auth.expose())
+            .header("Accept", "application/json")
+            .query("query", project_key)
+            .query("maxResults", PAGE_SIZE);
+
+        let mut resp = self.send(req, &url, project_key)?;
+        let page: ProjectPage =
+            resp.body_mut()
+                .read_json::<ProjectPage>()
+                .map_err(|e| JiraError::BadResponse {
+                    url: url.clone(),
+                    source: e.to_string(),
+                })?;
+
+        // `query` hace coincidencia PARCIAL: buscar "vortextual" devuelve el
+        // proyecto "vortextual.com". Aceptar cualquier resultado convertiria una
+        // clave truncada en un acierto silencioso sobre otro proyecto, que es
+        // justo el fallo que este metodo existe para evitar. Exigimos igualdad
+        // exacta con la clave o con el nombre.
+        page.values
+            .into_iter()
+            .find(|p| {
+                p.key.eq_ignore_ascii_case(project_key)
+                    || p.name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(project_key))
+            })
+            .ok_or_else(|| JiraError::ProjectNotFound {
+                project: project_key.to_string(),
+            })
+    }
+
     /// Todas las stories de un proyecto.
     ///
     /// En T07 "story" es TODO issue del proyecto, sin filtrar por tipo ni por
@@ -290,19 +353,19 @@ impl JiraClient {
             });
         }
 
-        let body = resp.body_mut().read_to_string().unwrap_or_default();
-
-        // Jira responde 400 (no 404) a un JQL que nombra un proyecto
-        // inexistente. Sin esta traduccion, una clave mal escrita en el
-        // config.toml se veria como un error de sintaxis incomprensible.
-        let unknown_project = status == 404
-            || (status == 400
-                && (body.contains("does not exist") || body.contains("No project could be found")));
-        if unknown_project && !project_key.is_empty() {
+        // Un 404 sobre un endpoint de proyecto es la respuesta limpia a "esa
+        // clave no existe". NO se intenta deducir lo mismo del cuerpo de un 400
+        // de `/search/jql`: MEDIDO contra el Jira real, una busqueda sobre un
+        // proyecto inexistente devuelve 200 con la lista vacia, no un 400, asi
+        // que esa deduccion era codigo muerto que aparentaba cubrir el caso.
+        // Quien discrimina de verdad es `resolve_project`.
+        if status == 404 && !project_key.is_empty() {
             return Err(JiraError::ProjectNotFound {
                 project: project_key.to_string(),
             });
         }
+
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
 
         Err(JiraError::Http {
             status,
@@ -319,6 +382,22 @@ pub struct Account {
     pub display_name: Option<String>,
     #[serde(rename = "emailAddress", default)]
     pub email: Option<String>,
+}
+
+/// Un proyecto tal y como lo identificamos. Solo los campos que mostramos.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Project {
+    /// La clave real (`RM`), que puede no ser lo que hay en el config.toml: el
+    /// usuario mapea nombres (`revolucionmusic`) y Jira los resuelve.
+    pub key: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectPage {
+    #[serde(default)]
+    values: Vec<Project>,
 }
 
 /// Solo los campos que usamos. La respuesta real de Jira trae decenas mas y
@@ -510,6 +589,68 @@ mod tests {
                 status: "To Do".into(),
             }]
         );
+    }
+
+    /// Reproduce el criterio de `resolve_project` sobre una respuesta ya
+    /// deserializada, que es la parte con logica; el HTTP se prueba ejecutando.
+    fn pick<'a>(page: &'a ProjectPage, query: &str) -> Option<&'a Project> {
+        page.values.iter().find(|p| {
+            p.key.eq_ignore_ascii_case(query)
+                || p.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(query))
+        })
+    }
+
+    /// Forma real (recortada) de `/project/search`, medida contra el Jira real.
+    fn project_page() -> ProjectPage {
+        let raw = r#"{
+            "isLast": true,
+            "total": 1,
+            "values": [
+                {
+                    "id": "10003",
+                    "key": "RM",
+                    "name": "revolucionmusic",
+                    "projectTypeKey": "software",
+                    "simplified": true
+                }
+            ]
+        }"#;
+        serde_json::from_str(raw).expect("must deserialise")
+    }
+
+    #[test]
+    fn a_project_resolves_by_its_name() {
+        // El config.toml del usuario mapea nombres, no claves: "revolucionmusic"
+        // tiene que resolver al proyecto cuya clave real es "RM".
+        let page = project_page();
+        let p = pick(&page, "revolucionmusic").expect("must resolve");
+        assert_eq!(p.key, "RM");
+    }
+
+    #[test]
+    fn a_project_resolves_by_its_key() {
+        let page = project_page();
+        let p = pick(&page, "RM").expect("must resolve");
+        assert_eq!(p.key, "RM");
+    }
+
+    #[test]
+    fn a_partial_match_is_not_accepted() {
+        // Jira hace coincidencia parcial: "vortextual" devuelve "vortextual.com".
+        // Aceptarlo convertiria una clave truncada en un acierto silencioso
+        // sobre otro proyecto, que es justo lo que hay que evitar.
+        let page = project_page();
+        assert!(pick(&page, "revolucion").is_none());
+        assert!(pick(&page, "R").is_none());
+    }
+
+    #[test]
+    fn a_missing_project_does_not_resolve() {
+        let empty: ProjectPage =
+            serde_json::from_str(r#"{"values": []}"#).expect("must deserialise");
+        assert!(pick(&empty, "PROYECTOQUENOEXISTE").is_none());
     }
 
     #[test]
