@@ -10,7 +10,11 @@
 //!     comentarios (`#`).
 //!   - Solo es error fatal lo que impide operar: que falte `[jira].url`,
 //!     `[jira].email` o `[jira].token`, o un `[[mapping]]` sin `jira_project`
-//!     o sin `repo`.
+//!     o sin `repo`; que `[jira].url` no sea `https://`; y que dos
+//!     `[[mapping]]` repitan proyecto o repo.
+//!   - Una clave CONOCIDA repetida NO entra en "lo desconocido que se ignora":
+//!     es casi siempre una errata de edicion, asi que se avisa por stderr
+//!     (aunque gane la ultima, como haria un TOML de verdad).
 //!   - Se aceptan pares `clave = "valor"` con espacios opcionales alrededor
 //!     del `=` (el fichero real mezcla `url= "..."` y `email="..."`).
 //!   - NO se soportan comillas simples, strings multilinea, valores no-string
@@ -34,6 +38,17 @@ const CONFIG_NAME: &str = "ckan/config.toml";
 const ENV_URL: &str = "CKAN_JIRA_URL";
 const ENV_EMAIL: &str = "CKAN_JIRA_EMAIL";
 const ENV_TOKEN: &str = "CKAN_JIRA_TOKEN";
+
+/// Unico esquema admitido en `[jira].url`.
+///
+/// No es una preferencia estetica: la autenticacion de Jira Cloud viaja en una
+/// cabecera `Basic <base64>`, y base64 es reversible. Con `http://`, cualquiera
+/// en la ruta lee el token en claro, y todo el trabajo de `Secret` (Debug
+/// manual, sin Serialize, `expose()` como senal de alarma) queda anulado por la
+/// red. No hay opt-in para saltarselo a proposito: el goal fija Jira Cloud, que
+/// es HTTPS siempre, asi que un `http://` aqui solo puede ser una errata, y una
+/// valvula de escape no protege de una errata, solo la legitima.
+const REQUIRED_SCHEME: &str = "https://";
 
 /// Un valor que nunca debe acabar en un log, un mensaje de error ni un fichero
 /// de estado.
@@ -107,6 +122,29 @@ pub enum ConfigError {
     },
     /// Falta una clave sin la que no se puede operar.
     MissingKey { path: PathBuf, key: String },
+    /// `[jira].url` no usa https. `origin` dice de donde salio el valor,
+    /// porque la variable de entorno no tiene numero de linea que citar.
+    InsecureUrl { origin: UrlOrigin, url: String },
+    /// Dos `[[mapping]]` comparten proyecto o repo. El mapeo tiene que ser uno
+    /// a uno: es el invariante del que cuelgan el worktree por tarea y el
+    /// limite de tareas activas por proyecto.
+    DuplicateMapping {
+        path: PathBuf,
+        /// `jira_project` o `repo`.
+        field: String,
+        value: String,
+        first_line: usize,
+        second_line: usize,
+    },
+}
+
+/// De donde salio la url que resulto no ser https. Determina que se le puede
+/// decir al usuario para arreglarla: una linea del fichero, o la variable de
+/// entorno que la piso.
+#[derive(Debug)]
+pub enum UrlOrigin {
+    File { path: PathBuf, line: usize },
+    Env { var: &'static str },
 }
 
 impl fmt::Display for ConfigError {
@@ -136,6 +174,40 @@ and one [[mapping]] block per project with jira_project and repo.",
                 "{} is missing {}. Add it and run again.",
                 path.display(),
                 key
+            ),
+            ConfigError::InsecureUrl { origin, url } => {
+                match origin {
+                    UrlOrigin::File { path, line } => write!(
+                        f,
+                        "{}:{}: [jira].url must use https:// — an API token sent over http travels in clear text. \
+Change it to https://{}",
+                        path.display(),
+                        line,
+                        url.trim_start_matches("http://")
+                    ),
+                    UrlOrigin::Env { var } => write!(
+                        f,
+                        "{} must use https:// — an API token sent over http travels in clear text. \
+Unset {} or point it at an https:// site.",
+                        var, var
+                    ),
+                }
+            }
+            ConfigError::DuplicateMapping {
+                path,
+                field,
+                value,
+                first_line,
+                second_line,
+            } => write!(
+                f,
+                "{}:{}: {} \"{}\" is already mapped on line {}. Each Jira project maps to exactly one repo \
+and each repo to exactly one project. Remove or fix one of the two [[mapping]] blocks.",
+                path.display(),
+                second_line,
+                field,
+                value,
+                first_line
             ),
         }
     }
@@ -224,11 +296,18 @@ impl Pending {
 
     /// Valida y cierra el bloque. Un mapeo a medias es error fatal: apuntaria
     /// trabajo al repo equivocado, y eso es peor que no arrancar.
-    fn finish(self, path: &Path) -> Result<Mapping, ConfigError> {
-        Ok(Mapping {
-            jira_project: value_of(&self.project, "jira_project", path, self.header_line)?,
-            repo: value_of(&self.repo, "repo", path, self.header_line)?,
-        })
+    ///
+    /// Devuelve tambien la linea de la cabecera: la comprobacion de duplicados
+    /// la necesita para poder senalar los dos bloques implicados.
+    fn finish(self, path: &Path) -> Result<(Mapping, usize), ConfigError> {
+        let header_line = self.header_line;
+        Ok((
+            Mapping {
+                jira_project: value_of(&self.project, "jira_project", path, header_line)?,
+                repo: value_of(&self.repo, "repo", path, header_line)?,
+            },
+            header_line,
+        ))
     }
 }
 
@@ -240,8 +319,9 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
     let mut token: Option<Entry> = None;
 
     // Cada `[[mapping]]` acumula en `pending` hasta que llega el siguiente
-    // bloque o se acaba el fichero; entonces se valida y se vuelca aqui.
-    let mut mappings: Vec<Mapping> = Vec::new();
+    // bloque o se acaba el fichero; entonces se valida y se vuelca aqui, con la
+    // linea de su cabecera para poder citarla si resulta ser un duplicado.
+    let mut mappings: Vec<(Mapping, usize)> = Vec::new();
     let mut pending: Option<Pending> = None;
 
     for (i, line) in raw.lines().enumerate() {
@@ -278,16 +358,18 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
 
         match section {
             Section::Jira => match key {
-                "url" => url = Some(entry),
-                "email" => email = Some(entry),
-                "token" => token = Some(entry),
+                "url" => replace_key(&mut url, entry, "[jira].url", path),
+                "email" => replace_key(&mut email, entry, "[jira].email", path),
+                "token" => replace_key(&mut token, entry, "[jira].token", path),
                 _ => {}
             },
             Section::Mapping => {
                 if let Some(p) = pending.as_mut() {
                     match key {
-                        "jira_project" => p.project = Some(entry),
-                        "repo" => p.repo = Some(entry),
+                        "jira_project" => {
+                            replace_key(&mut p.project, entry, "jira_project", path)
+                        }
+                        "repo" => replace_key(&mut p.repo, entry, "repo", path),
                         _ => {}
                     }
                 }
@@ -300,9 +382,23 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
         mappings.push(p.finish(path)?);
     }
 
+    let url_entry_line = url.as_ref().map(|e| e.line).unwrap_or(0);
     let url = value_of(&url, "[jira].url", path, 0)?;
     let email = value_of(&email, "[jira].email", path, 0)?;
     let token = value_of(&token, "[jira].token", path, 0)?;
+
+    // La url del fichero se valida ANTES de mirar el entorno, para que el error
+    // cite la linea que hay que arreglar. Si luego una variable la pisa con
+    // algo inseguro, el error saldra de `apply_env` nombrando la variable.
+    require_https(
+        &url,
+        UrlOrigin::File {
+            path: path.to_path_buf(),
+            line: url_entry_line,
+        },
+    )?;
+
+    check_one_to_one(&mappings, path)?;
 
     let mut cfg = Config {
         jira: JiraConfig {
@@ -312,11 +408,87 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
             email,
             token: Secret::new(token),
         },
-        mappings,
+        mappings: mappings.into_iter().map(|(m, _)| m).collect(),
         path: path.to_path_buf(),
     };
-    apply_env(&mut cfg);
+    apply_env(&mut cfg)?;
     Ok(cfg)
+}
+
+/// Guarda una clave conocida avisando si ya venia puesta.
+///
+/// El contrato del parser ignora en silencio "lo desconocido", pero una clave
+/// CONOCIDA repetida no es eso: es casi siempre una errata de edicion (un
+/// copia-pega, una url vieja debajo de la nueva). Gana la ultima, como haria un
+/// TOML de verdad, pero en silencio el usuario editaria la linea que no vale.
+fn replace_key(slot: &mut Option<Entry>, entry: Entry, key: &str, path: &Path) {
+    if let Some(previous) = slot.as_ref() {
+        eprintln!(
+            "ckan: warning: {}:{}: {} was already set on line {}; the value on line {} wins. \
+Remove the one you do not want.",
+            path.display(),
+            entry.line,
+            key,
+            previous.line,
+            entry.line
+        );
+    }
+    *slot = Some(entry);
+}
+
+/// Exige `https://` en la base del sitio de Jira.
+///
+/// Ver `REQUIRED_SCHEME`: sin TLS el token viaja en claro. Se rechaza tambien
+/// el esquema ausente (`revoluciontech.atlassian.net`) y cualquier otro
+/// (`ftp://`), porque nada de eso llega cifrado a Jira.
+fn require_https(url: &str, origin: UrlOrigin) -> Result<(), ConfigError> {
+    // Comparacion sin distinguir mayusculas: el esquema no es sensible a ellas
+    // (`HTTPS://` es igual de valido) y rechazarlo seria un falso positivo.
+    let head: String = url.chars().take(REQUIRED_SCHEME.len()).collect();
+    if head.eq_ignore_ascii_case(REQUIRED_SCHEME) {
+        return Ok(());
+    }
+    Err(ConfigError::InsecureUrl {
+        origin,
+        url: url.to_string(),
+    })
+}
+
+/// Exige que el mapeo repo <-> proyecto sea uno a uno en las dos direcciones.
+///
+/// No es una comprobacion cosmetica: con un proyecto repetido se abririan dos
+/// worktrees sobre el mismo repo, y con un repo repetido el limite de tareas
+/// activas por proyecto contaria mal. Los dos fallos apareceran mucho mas
+/// tarde y como comportamiento erratico, asi que se cortan aqui.
+fn check_one_to_one(mappings: &[(Mapping, usize)], path: &Path) -> Result<(), ConfigError> {
+    for (i, (m, line)) in mappings.iter().enumerate() {
+        for (earlier, earlier_line) in &mappings[..i] {
+            // El proyecto se compara sin distinguir mayusculas porque Jira
+            // tampoco las distingue al resolverlo: "RM" y "rm" son el mismo.
+            if earlier.jira_project.eq_ignore_ascii_case(&m.jira_project) {
+                return Err(ConfigError::DuplicateMapping {
+                    path: path.to_path_buf(),
+                    field: "jira_project".into(),
+                    value: m.jira_project.clone(),
+                    first_line: *earlier_line,
+                    second_line: *line,
+                });
+            }
+            // La ruta se compara tal cual: en Linux el sistema de ficheros si
+            // distingue mayusculas, y normalizarla (resolver symlinks, `..`)
+            // seria tocar disco desde una funcion de parseo.
+            if earlier.repo == m.repo {
+                return Err(ConfigError::DuplicateMapping {
+                    path: path.to_path_buf(),
+                    field: "repo".into(),
+                    value: m.repo.clone(),
+                    first_line: *earlier_line,
+                    second_line: *line,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Extrae el valor de una clave obligatoria distinguiendo los dos fallos:
@@ -357,9 +529,14 @@ fn value_of(
 
 /// Pisa las claves de `[jira]` con las variables de entorno. Permite probar
 /// credenciales distintas sin editar el fichero.
-fn apply_env(cfg: &mut Config) {
+///
+/// El override de la url pasa por la MISMA exigencia de https que el fichero:
+/// si no, la regla se saltaria exportando una variable, que es justo el camino
+/// mas facil de tomar y el mas facil de olvidar puesto.
+fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Ok(v) = std::env::var(ENV_URL) {
         if !v.is_empty() {
+            require_https(&v, UrlOrigin::Env { var: ENV_URL })?;
             cfg.jira.url = v.trim_end_matches('/').to_string();
         }
     }
@@ -373,6 +550,7 @@ fn apply_env(cfg: &mut Config) {
             cfg.jira.token = Secret::new(v);
         }
     }
+    Ok(())
 }
 
 /// Corta la linea en el primer `#`. No intentamos respetar almohadillas dentro
@@ -619,6 +797,142 @@ repo = "/tmp/x"
         let src = "[jira]\nurl = \"https://x.atlassian.net\"\nemail = \"añó@b.c\"\ntoken = \"t\"\n";
         let c = parse(src, &p()).expect("must parse");
         assert_eq!(c.jira.email, "añó@b.c");
+    }
+
+    #[test]
+    fn an_http_url_is_fatal() {
+        // El fallo que motiva la regla: una errata de una sola letra manda el
+        // token en claro por la red.
+        let src = "[jira]\nurl = \"http://x.atlassian.net\"\nemail = \"a@b.c\"\ntoken = \"t\"\n";
+        match parse(src, &p()) {
+            Err(e @ ConfigError::InsecureUrl { .. }) => {
+                let msg = format!("{}", e);
+                assert!(msg.contains("https://"), "must say what to do: {}", msg);
+                assert!(
+                    msg.contains("/test/config.toml:2"),
+                    "must cite the line: {}",
+                    msg
+                );
+            }
+            other => panic!("expected InsecureUrl, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_url_without_a_scheme_is_fatal() {
+        let src = "[jira]\nurl = \"x.atlassian.net\"\nemail = \"a@b.c\"\ntoken = \"t\"\n";
+        assert!(matches!(
+            parse(src, &p()),
+            Err(ConfigError::InsecureUrl { .. })
+        ));
+    }
+
+    #[test]
+    fn an_unknown_scheme_is_fatal() {
+        let src = "[jira]\nurl = \"ftp://x.atlassian.net\"\nemail = \"a@b.c\"\ntoken = \"t\"\n";
+        assert!(matches!(
+            parse(src, &p()),
+            Err(ConfigError::InsecureUrl { .. })
+        ));
+    }
+
+    #[test]
+    fn the_scheme_is_case_insensitive() {
+        let src = "[jira]\nurl = \"HTTPS://x.atlassian.net\"\nemail = \"a@b.c\"\ntoken = \"t\"\n";
+        assert!(parse(src, &p()).is_ok(), "HTTPS:// is a valid scheme");
+    }
+
+    #[test]
+    fn the_env_override_must_also_be_https() {
+        // Mismo camino que recorre `apply_env`, sin tocar el entorno del
+        // proceso: las variables son globales y otro test en paralelo las veria.
+        let e = require_https(
+            "http://127.0.0.1:18099",
+            UrlOrigin::Env { var: ENV_URL },
+        )
+        .expect_err("http:// from the environment must be fatal");
+        let msg = format!("{}", e);
+        assert!(msg.contains(ENV_URL), "must name the variable: {}", msg);
+        assert!(msg.contains("https://"), "must say what to do: {}", msg);
+        assert!(
+            require_https("https://x.atlassian.net", UrlOrigin::Env { var: ENV_URL }).is_ok()
+        );
+    }
+
+    #[test]
+    fn two_repos_for_the_same_project_are_fatal() {
+        let src = r#"[jira]
+url = "https://x.atlassian.net"
+email = "a@b.c"
+token = "t"
+
+[[mapping]]
+jira_project = "revolucionmusic"
+repo = "/home/ubuntu/me/revolucionmusic.com"
+[[mapping]]
+jira_project = "REVOLUCIONMUSIC"
+repo = "/home/ubuntu/me/vortextual.com"
+"#;
+        match parse(src, &p()) {
+            Err(ConfigError::DuplicateMapping { field, value, .. }) => {
+                assert_eq!(field, "jira_project");
+                assert_eq!(value, "REVOLUCIONMUSIC");
+            }
+            other => panic!("expected DuplicateMapping, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn two_projects_for_the_same_repo_are_fatal() {
+        let src = r#"[jira]
+url = "https://x.atlassian.net"
+email = "a@b.c"
+token = "t"
+
+[[mapping]]
+jira_project = "revolucionmusic"
+repo = "/home/ubuntu/me/ckan"
+[[mapping]]
+jira_project = "vortextual.com"
+repo = "/home/ubuntu/me/ckan"
+"#;
+        match parse(src, &p()) {
+            Err(e @ ConfigError::DuplicateMapping { .. }) => {
+                let msg = format!("{}", e);
+                assert!(msg.contains("repo"), "must name the field: {}", msg);
+                assert!(
+                    msg.contains("/home/ubuntu/me/ckan"),
+                    "must name the duplicate: {}",
+                    msg
+                );
+                // Las dos lineas de cabecera implicadas: 6 y 9.
+                assert!(msg.contains(":9:"), "must point at the second block: {}", msg);
+                assert!(msg.contains("line 6"), "must cite the first block: {}", msg);
+            }
+            other => panic!("expected DuplicateMapping, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn distinct_mappings_are_accepted() {
+        // La config real del usuario: dos proyectos distintos, dos repos
+        // distintos. La comprobacion de duplicados no debe estorbarla.
+        let c = parse(REAL, &p()).expect("the real file must still parse");
+        assert_eq!(c.mappings.len(), 2);
+    }
+
+    #[test]
+    fn a_repeated_known_key_keeps_the_last_value() {
+        // Ademas del aviso por stderr (que no capturamos aqui), el
+        // comportamiento tiene que ser el de un TOML de verdad: gana la ultima.
+        let src = r#"[jira]
+url = "https://old.atlassian.net"
+url = "https://new.atlassian.net"
+email = "a@b.c"
+token = "t"
+"#;
+        let c = parse(src, &p()).expect("must parse");
+        assert_eq!(c.jira.url, "https://new.atlassian.net");
     }
 
     #[test]
