@@ -1,4 +1,5 @@
 mod app;
+mod config;
 mod store;
 mod tmux;
 mod ui;
