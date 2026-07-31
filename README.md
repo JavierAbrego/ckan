@@ -207,6 +207,62 @@ Run `ckan --help` for the full list of flags.
 Without the flag, `ckan` behaves exactly as it always has: the board never reads
 this file, so a missing or broken config cannot stop it from starting.
 
+### The Jira board
+
+```bash
+ckan --jira
+```
+
+opens the same swimlane board over your Jira projects instead of your tmux
+sessions: one swimlane per mapped project, one card per story. It is
+**read-only** — it shows what is in Jira, and does not create worktrees, open
+panes, or move cards. Plain `ckan` keeps its manual swimlanes untouched; the two
+are separate boards, not a mixed one.
+
+The keys are the ones you already know — arrows to navigate, `q` to quit, `?`
+for help — plus `r` to reload from Jira. There is no background polling: the
+board is fetched once at start and again whenever you press `r`.
+
+Each card shows the story key, the real name of its Jira state in brackets, and
+the state of the pane working on it:
+
+```
+RM-11  [In Progress]
+Migrar la portada a la API nueva
+⏳ working  0:2.1
+```
+
+Stories are grouped into the three existing columns by the **name** of their
+state:
+
+| Column | Jira states |
+|---|---|
+| TODO | `To Do`, `Backlog`, `Open`, `New`, and any state ckan does not know |
+| IN PROGRESS | `In Progress`, `In Dev`, `In Development` |
+| WAITING | `Blocked`, `In Review`, `Review`, `Waiting` |
+
+Stories in a done state are not shown: this is a board of live work, not the
+full history of a project. A state ckan does not recognise lands in TODO rather
+than being dropped — a story you cannot see is worse than one in the wrong
+column.
+
+The grouping is by state name and not by Jira's `statusCategory` on purpose.
+Measured against two real projects, `Blocked`, `In Review`, and `To Do` all
+share the category `new` in one of them, so grouping by category would collapse
+exactly the states the board needs to tell apart; and the category of a given
+state is not consistent across projects, with `In Review` being `indeterminate`
+in one and `new` in the other. The category is used for one thing only:
+recognising work that is done, since the *name* of that state is configurable.
+
+The column headers stay generic because a column groups several states and each
+project has its own workflow, so one row of headers cannot name them all. The
+exact state of every story is on its own card.
+
+A project that fails to load keeps its swimlane, with the reason on its bottom
+border, so one broken project does not hide the rest. Without a config or with
+bad credentials, `ckan --jira` explains what is wrong and exits instead of
+opening an empty board.
+
 ## Where state lives
 
 Swimlanes, prompts, and notes are stored in `~/.local/state/ckan/board.json`
@@ -270,6 +326,7 @@ affected.
 | `src/ui.rs` | Rendering and overlays |
 | `src/config.rs` | Reading `config.toml`: Jira credentials and project mappings |
 | `src/jira.rs` | Everything that talks to the Jira REST API. No other module makes HTTP requests |
+| `src/jira_board.rs` | Grouping stories into columns. Pure logic: no network, no drawing |
 | `src/jira_check.rs` | The `--jira-check` diagnostic |
 | `tools/` | Development tooling — screenshot generation, not part of the binary |
 
