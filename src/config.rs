@@ -204,6 +204,34 @@ enum Section {
     None,
 }
 
+/// Un `[[mapping]]` a medio leer.
+struct Pending {
+    /// Linea de la cabecera `[[mapping]]`, para senalar el bloque si le falta
+    /// alguna clave.
+    header_line: usize,
+    project: Option<Entry>,
+    repo: Option<Entry>,
+}
+
+impl Pending {
+    fn new(header_line: usize) -> Pending {
+        Pending {
+            header_line,
+            project: None,
+            repo: None,
+        }
+    }
+
+    /// Valida y cierra el bloque. Un mapeo a medias es error fatal: apuntaria
+    /// trabajo al repo equivocado, y eso es peor que no arrancar.
+    fn finish(self, path: &Path) -> Result<Mapping, ConfigError> {
+        Ok(Mapping {
+            jira_project: value_of(&self.project, "jira_project", path, self.header_line)?,
+            repo: value_of(&self.repo, "repo", path, self.header_line)?,
+        })
+    }
+}
+
 fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
     let mut section = Section::None;
 
@@ -211,32 +239,10 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
     let mut email: Option<Entry> = None;
     let mut token: Option<Entry> = None;
 
-    // Cada `[[mapping]]` acumula aqui hasta que llega el siguiente bloque o se
-    // acaba el fichero; entonces se valida y se vuelca a `mappings`.
+    // Cada `[[mapping]]` acumula en `pending` hasta que llega el siguiente
+    // bloque o se acaba el fichero; entonces se valida y se vuelca aqui.
     let mut mappings: Vec<Mapping> = Vec::new();
-    let mut cur_project: Option<Entry> = None;
-    let mut cur_repo: Option<Entry> = None;
-    let mut cur_line = 0usize;
-    let mut in_mapping = false;
-
-    // Cierra el `[[mapping]]` en curso. Un bloque abierto al que le falte
-    // cualquiera de las dos claves es error fatal: un mapeo a medias apuntaria
-    // trabajo al repo equivocado, y eso es peor que no arrancar.
-    macro_rules! flush_mapping {
-        () => {
-            if in_mapping {
-                let project = value_of(&cur_project, "jira_project", path, cur_line)?;
-                let repo = value_of(&cur_repo, "repo", path, cur_line)?;
-                mappings.push(Mapping {
-                    jira_project: project,
-                    repo,
-                });
-                cur_project = None;
-                cur_repo = None;
-                in_mapping = false;
-            }
-        };
-    }
+    let mut pending: Option<Pending> = None;
 
     for (i, line) in raw.lines().enumerate() {
         let n = i + 1;
@@ -246,22 +252,18 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
         }
 
         if let Some(header) = section_header(t) {
-            match header {
-                "[[mapping]]" => {
-                    flush_mapping!();
-                    in_mapping = true;
-                    cur_line = n;
-                    section = Section::Mapping;
-                }
-                "[jira]" => {
-                    flush_mapping!();
-                    section = Section::Jira;
-                }
-                _ => {
-                    flush_mapping!();
-                    section = Section::Other;
-                }
+            // Cualquier cabecera cierra el `[[mapping]]` que estuviera abierto.
+            if let Some(p) = pending.take() {
+                mappings.push(p.finish(path)?);
             }
+            section = match header {
+                "[[mapping]]" => {
+                    pending = Some(Pending::new(n));
+                    Section::Mapping
+                }
+                "[jira]" => Section::Jira,
+                _ => Section::Other,
+            };
             continue;
         }
 
@@ -281,16 +283,22 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
                 "token" => token = Some(entry),
                 _ => {}
             },
-            Section::Mapping => match key {
-                "jira_project" => cur_project = Some(entry),
-                "repo" => cur_repo = Some(entry),
-                _ => {}
-            },
+            Section::Mapping => {
+                if let Some(p) = pending.as_mut() {
+                    match key {
+                        "jira_project" => p.project = Some(entry),
+                        "repo" => p.repo = Some(entry),
+                        _ => {}
+                    }
+                }
+            }
             Section::Other | Section::None => {}
         }
     }
 
-    flush_mapping!();
+    if let Some(p) = pending.take() {
+        mappings.push(p.finish(path)?);
+    }
 
     let url = value_of(&url, "[jira].url", path, 0)?;
     let email = value_of(&email, "[jira].email", path, 0)?;

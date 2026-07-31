@@ -1,5 +1,7 @@
 mod app;
 mod config;
+mod jira;
+mod jira_check;
 mod store;
 mod tmux;
 mod ui;
@@ -21,6 +23,15 @@ const TICK: Duration = Duration::from_millis(250);
 const REFRESH: Duration = Duration::from_secs(2);
 
 fn main() -> io::Result<()> {
+    // El diagnostico va ANTES de exigir tmux: es una herramienta de linea de
+    // comandos para depurar credenciales, no necesita terminal ni sesion. Que
+    // el resto del arranque quede intacto es lo que garantiza que `ckan` sin
+    // flag se comporte exactamente igual que antes.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a.as_str()) == Some("--jira-check") {
+        std::process::exit(jira_check::run(args.get(1).map(|s| s.as_str())));
+    }
+
     if std::env::var("TMUX").is_err() {
         eprintln!("ckan must run inside tmux. Start a tmux session and run it there.");
         std::process::exit(1);
