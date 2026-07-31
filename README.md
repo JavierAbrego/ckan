@@ -149,6 +149,45 @@ you can tell at a glance which notes still reflect reality.
 
 ![The help screen](docs/img/help.png)
 
+## Jira
+
+`ckan` can read the stories of the Jira Cloud projects you work on. Configuration
+lives in `~/.config/ckan/config.toml` (or `$XDG_CONFIG_HOME/ckan/config.toml`):
+
+```toml
+[jira]
+url = "https://your-site.atlassian.net"
+email = "you@example.com"
+token = "your-atlassian-api-token"
+
+[[mapping]]
+jira_project = "YOURPROJECT"
+repo = "/path/to/the/repo"
+```
+
+Create the API token at
+[id.atlassian.com](https://id.atlassian.com/manage-profile/security/api-tokens).
+The file holds a credential, so restrict it: `chmod 600 ~/.config/ckan/config.toml`.
+
+`url`, `email`, and `token` can be overridden with `CKAN_JIRA_URL`,
+`CKAN_JIRA_EMAIL`, and `CKAN_JIRA_TOKEN` if you would rather not keep them on
+disk.
+
+Check that it all works with:
+
+```bash
+ckan --jira-check              # every mapped project
+ckan --jira-check YOURPROJECT  # just one
+```
+
+It prints the account it authenticated as and the stories of each mapped
+project. It needs neither tmux nor a terminal, so it is the place to debug
+credentials when something looks wrong. If one project fails it reports it and
+carries on with the rest. The token is never printed, not even partially.
+
+Without the flag, `ckan` behaves exactly as it always has: the board never reads
+this file, so a missing or broken config cannot stop it from starting.
+
 ## Where state lives
 
 Swimlanes, prompts, and notes are stored in `~/.local/state/ckan/board.json`
@@ -167,6 +206,13 @@ and a braille spinner while working, and `ckan` classifies on that. It is
 presentation, not a stable API: if a future version changes the format, every
 card lands in the wrong column. The patterns are isolated at the top of
 `src/tmux.rs` so fixing it is a one-line change.
+
+**Jira reports invalid credentials as an empty result.** Searching with a
+revoked token answers `200` with zero issues instead of `401`, which is
+indistinguishable from a project that has no stories. `ckan` therefore checks
+the credentials against a different endpoint before listing anything, so
+`--jira-check` says the token was rejected rather than claiming the project is
+empty.
 
 **Timers start at zero when you launch the board.** tmux does not record when a
 pane last changed title, so transitions have to be observed live. Close and
@@ -197,6 +243,9 @@ affected.
 | `src/store.rs` | Persistence of swimlanes, prompts, and notes |
 | `src/app.rs` | In-memory state, navigation, actions |
 | `src/ui.rs` | Rendering and overlays |
+| `src/config.rs` | Reading `config.toml`: Jira credentials and project mappings |
+| `src/jira.rs` | Everything that talks to the Jira REST API. No other module makes HTTP requests |
+| `src/jira_check.rs` | The `--jira-check` diagnostic |
 | `tools/` | Development tooling — screenshot generation, not part of the binary |
 
 Source comments are in Spanish; they are the author's working notes. Everything
