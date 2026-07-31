@@ -1,12 +1,14 @@
 mod app;
 mod config;
 mod jira;
+mod jira_board;
 mod jira_check;
 mod store;
 mod tmux;
 mod ui;
 
 use app::{App, Mode};
+use jira_board::{JiraBoard, ProjectLane};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers,
@@ -28,7 +30,23 @@ fn main() -> io::Result<()> {
     // Sin argumentos NO se toca nada y el arranque sigue siendo el de siempre,
     // que es lo que garantiza que `ckan` a secas se comporte igual que antes.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(|a| a.as_str()) {
+    // Que tablero se abre. El despacho devuelve la fuente en vez de fijar un
+    // flag suelto: el resto del arranque solo tiene que saber que tablero pintar.
+    let source = match args.first().map(|a| a.as_str()) {
+        Some("--jira") => {
+            if args.len() > 1 {
+                eprintln!(
+                    "ckan: --jira takes no arguments; got: {}. Run ckan --help.",
+                    args[1..].join(" ")
+                );
+                std::process::exit(1);
+            }
+            // La carga va ANTES de tomar la terminal: un fallo de configuracion
+            // o de credenciales tiene que salir por stderr con la pantalla aun
+            // normal. Resuelto tras el alternate screen, el usuario veria una
+            // pantalla en negro y el mensaje se perderia al salir.
+            Some(load_jira_board_or_exit())
+        }
         Some("--jira-check") => {
             // Solo se acepta un argumento posicional. Se aborta en vez de
             // seguir con el primero, que haria creer al usuario que su filtro se
@@ -52,9 +70,7 @@ fn main() -> io::Result<()> {
         }
         // Cualquier otro flag se rechaza aqui en vez de caer al camino de la
         // TUI, que respondia con un mensaje sobre terminales que no tenia nada
-        // que ver con lo que el usuario habia escrito. Incluye `--jira`, que
-        // llegara mas adelante: hasta entonces es una opcion desconocida, no
-        // una invitacion a arrancar el tablero.
+        // que ver con lo que el usuario habia escrito.
         Some(other) if other.starts_with('-') => {
             eprintln!("ckan: unknown option: {}. Run ckan --help.", other);
             std::process::exit(1);
@@ -68,8 +84,9 @@ fn main() -> io::Result<()> {
             );
             std::process::exit(1);
         }
-        None => {}
-    }
+        // Sin argumentos NO se toca nada: el tablero de sesiones de siempre.
+        None => None,
+    };
 
     if std::env::var("TMUX").is_err() {
         eprintln!("ckan must run inside tmux. Start a tmux session and run it there.");
@@ -89,7 +106,7 @@ fn main() -> io::Result<()> {
     execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
     let mut term = Terminal::new(CrosstermBackend::new(out))?;
 
-    let res = run(&mut term);
+    let res = run(&mut term, source);
 
     disable_raw_mode()?;
     execute!(
@@ -101,6 +118,72 @@ fn main() -> io::Result<()> {
     res
 }
 
+/// Carga el tablero de Jira para el arranque, o aborta con un mensaje que diga
+/// que hacer.
+///
+/// Se sale por stderr y no se abre la TUI: sin configuracion o sin credenciales
+/// no hay tablero que pintar, y una pantalla en blanco dentro del alternate
+/// screen esconderia el motivo.
+fn load_jira_board_or_exit() -> JiraBoard {
+    match load_jira_board() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("ckan: {}", e);
+            eprintln!("Run ckan --jira-check for a detailed diagnostic.");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Trae las stories de cada proyecto mapeado y las agrupa en swimlanes.
+///
+/// El error que devuelve es el que impide montar el tablero ENTERO (no hay
+/// config, las credenciales no valen, no hay ningun mapeo). El fallo de UN
+/// proyecto no llega aqui: se queda dentro de su swimlane, para que un proyecto
+/// roto no borre a los demas.
+fn load_jira_board() -> Result<JiraBoard, String> {
+    let cfg = config::load().map_err(|e| e.to_string())?;
+    if cfg.mappings.is_empty() {
+        return Err(format!(
+            "{} has no [[mapping]] blocks. Add one per project with jira_project and repo.",
+            cfg.path.display()
+        ));
+    }
+
+    let client = jira::JiraClient::new(&cfg.jira);
+    // Autenticar primero y abortar si falla. No es ceremonial: una busqueda con
+    // token invalido devuelve 200 y cero issues (ver MYSELF_PATH en jira.rs), y
+    // sin esto el tablero se pintaria vacio como si no hubiera trabajo.
+    client.verify_credentials().map_err(|e| e.to_string())?;
+
+    let mut lanes = Vec::with_capacity(cfg.mappings.len());
+    for m in &cfg.mappings {
+        // La clave real puede no ser lo que hay en el fichero: el usuario mapea
+        // nombres (`revolucionmusic`) y Jira los resuelve a su clave (`RM`).
+        let key = match client.resolve_project(&m.jira_project) {
+            Ok(p) => p.key,
+            Err(e) => {
+                lanes.push(ProjectLane::failed(
+                    m.jira_project.clone(),
+                    m.jira_project.clone(),
+                    e.to_string(),
+                ));
+                continue;
+            }
+        };
+        match client.list_stories(&m.jira_project) {
+            Ok(stories) => lanes.push(ProjectLane::new(key, m.jira_project.clone(), stories)),
+            Err(e) => lanes.push(ProjectLane::failed(
+                key,
+                m.jira_project.clone(),
+                e.to_string(),
+            )),
+        }
+    }
+
+    Ok(JiraBoard { lanes })
+}
+
 /// Uso breve. Va a stdout porque `--help` pedido a proposito es la salida que
 /// el usuario quiere, no un error, y asi se puede pasar por `less`.
 fn print_usage() {
@@ -109,6 +192,7 @@ fn print_usage() {
     println!();
     println!("Usage:");
     println!("  ckan                          open the board (must run inside tmux)");
+    println!("  ckan --jira                   open the read-only Jira board: one swimlane per project");
     println!("  ckan --jira-check [PROJECT]   check the Jira config, credentials and mappings");
     println!("  ckan --help, -h               show this help");
     println!("  ckan --version, -V            show the version");
@@ -119,8 +203,11 @@ fn print_usage() {
     println!("Jira settings live in {}", config::config_path().display());
 }
 
-fn run<B: Backend>(term: &mut Terminal<B>) -> io::Result<()> {
-    let mut app = App::new();
+fn run<B: Backend>(term: &mut Terminal<B>, board: Option<JiraBoard>) -> io::Result<()> {
+    let mut app = match board {
+        Some(b) => App::new_jira(b),
+        None => App::new(),
+    };
     let mut last = Instant::now();
 
     loop {
@@ -138,6 +225,26 @@ fn run<B: Backend>(term: &mut Terminal<B>) -> io::Result<()> {
                     on_key(&mut app, k);
                 }
             }
+        }
+
+        // Servimos la recarga JUSTO despues de dibujar: el frame de arriba ya
+        // muestra "loading from Jira…", asi que la espera tiene explicacion en
+        // pantalla. La llamada bloquea el bucle, que es el precio acordado de no
+        // meter concurrencia en un bucle de eventos sincrono.
+        if app.jira_reload_pending {
+            app.jira_reload_pending = false;
+            match load_jira_board() {
+                Ok(b) => {
+                    let n = b.lanes.len();
+                    app.set_jira_board(b);
+                    app.status = format!("reloaded · {}", ui::projects(n));
+                }
+                // El fallo NO tira el tablero que ya se veia: se conserva lo
+                // ultimo bueno y se dice que la recarga no pudo ser. Vaciar la
+                // pantalla por un timeout perderia informacion valida.
+                Err(e) => app.status = format!("reload failed: {}", e),
+            }
+            last = Instant::now();
         }
 
         if last.elapsed() >= REFRESH {
@@ -307,7 +414,33 @@ fn on_key(app: &mut App, k: KeyEvent) {
     }
 }
 
-fn on_board_key(app: &mut App, k: KeyEvent, _ctrl: bool) {
+fn on_board_key(app: &mut App, k: KeyEvent, ctrl: bool) {
+    // El tablero de Jira es de solo lectura y tiene su propio juego de teclas:
+    // no se atan las que crean, editan o envian, para que no haya forma de
+    // llegar a ellas desde esta vista.
+    if app.is_read_only() {
+        on_jira_board_key(app, k);
+        return;
+    }
+    on_tmux_board_key(app, k, ctrl);
+}
+
+/// Teclas del tablero de Jira: navegar, recargar, ayuda y salir.
+fn on_jira_board_key(app: &mut App, k: KeyEvent) {
+    match k.code {
+        KeyCode::Char('q') => app.should_quit = true,
+        KeyCode::Char('?') => app.mode = Mode::Help,
+        KeyCode::Left | KeyCode::Char('h') => app.move_col(-1),
+        KeyCode::Right | KeyCode::Char('l') => app.move_col(1),
+        KeyCode::Up | KeyCode::Char('k') => app.move_row(-1),
+        KeyCode::Down | KeyCode::Char('j') => app.move_row(1),
+        // Solo se pide: la carga la sirve el bucle, despues de pintar el aviso.
+        KeyCode::Char('r') => app.request_jira_reload(),
+        _ => {}
+    }
+}
+
+fn on_tmux_board_key(app: &mut App, k: KeyEvent, _ctrl: bool) {
     let shift = k.modifiers.contains(KeyModifiers::SHIFT);
     match k.code {
         KeyCode::Char('q') => app.should_quit = true,

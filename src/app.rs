@@ -1,5 +1,6 @@
 //! Estado en memoria del tablero y la logica de navegacion.
 
+use crate::jira_board::JiraBoard;
 use crate::store::{now, Note, Prompt, Store};
 use crate::tmux::{self, Pane, State};
 use std::collections::HashMap;
@@ -38,6 +39,23 @@ impl Col {
     }
 }
 
+/// De donde salen las tarjetas del tablero.
+///
+/// Es un enum y no un flag suelto ni un `Option<Vec<Story>>` a proposito: el
+/// compilador obliga a cubrir los dos casos en cada `match`, asi que anadir una
+/// fuente no puede olvidarse en un rincon de la navegacion o del dibujado.
+///
+/// Las lanes de `Tmux` son las 9 lanes manuales del store; las de `Jira` son
+/// los proyectos configurados. En los dos casos, lo que la navegacion maneja es
+/// la POSICION de la lane en el orden de pintado.
+pub enum Source {
+    /// El tablero de siempre: prompts en TODO y panes de Claude por estado.
+    Tmux,
+    /// Solo lectura: una swimlane por proyecto de Jira. No crea worktrees, no
+    /// abre panes y no mueve tarjetas; muestra lo que hay en Jira.
+    Jira(JiraBoard),
+}
+
 /// En que esta el usuario ahora mismo.
 pub enum Mode {
     Board,
@@ -72,6 +90,8 @@ pub enum Mode {
 }
 
 pub struct App {
+    /// De donde salen las tarjetas. Ver `Source`.
+    pub source: Source,
     pub store: Store,
     pub panes: Vec<Pane>,
     /// pane_id -> epoch en que entro en su estado actual.
@@ -92,11 +112,37 @@ pub struct App {
     /// dibujado segun el ancho de pantalla; la navegacion ←→ lo consulta para
     /// moverse entre sub-columnas antes de saltar de seccion.
     pub section_cols: usize,
+    /// Hay una recarga de Jira pedida y sin servir.
+    ///
+    /// La peticion se separa de la ejecucion a proposito: la llamada a la API
+    /// bloquea el bucle de eventos varios segundos, y `main.rs` la sirve DESPUES
+    /// de pintar el aviso, para que el usuario vea que se esta cargando en vez
+    /// de una interfaz congelada sin explicacion. Ademas el HTTP se queda en
+    /// `main.rs`, que es de donde no puede salir.
+    pub jira_reload_pending: bool,
 }
 
 impl App {
     pub fn new() -> App {
-        let mut a = App {
+        let mut a = App::empty(Source::Tmux);
+        a.refresh();
+        a
+    }
+
+    /// El tablero de Jira. La carga de stories NO se hace aqui: viene ya hecha
+    /// desde `main.rs`, porque `app.rs` no habla con la red ni con `jira.rs`.
+    pub fn new_jira(board: JiraBoard) -> App {
+        let mut a = App::empty(Source::Jira(board));
+        // Refrescamos igual: en modo Jira la marca de estado del pane que va
+        // dentro de cada tarjeta sale de tmux, asi que la lista de panes hace
+        // falta tambien aqui.
+        a.refresh();
+        a
+    }
+
+    fn empty(source: Source) -> App {
+        App {
+            source,
             store: Store::load(),
             panes: Vec::new(),
             since: HashMap::new(),
@@ -108,9 +154,28 @@ impl App {
             status: "ready".into(),
             should_quit: false,
             section_cols: 1,
-        };
-        a.refresh();
-        a
+            jira_reload_pending: false,
+        }
+    }
+
+    /// Pide una recarga del tablero de Jira. No la ejecuta: la sirve `main.rs`,
+    /// que es el unico que puede llamar a la API.
+    pub fn request_jira_reload(&mut self) {
+        self.jira_reload_pending = true;
+        self.status = "loading from Jira…".into();
+    }
+
+    /// Sustituye el tablero de Jira por uno recien cargado, conservando la
+    /// posicion del cursor en lo posible. Lo llama `main.rs` tras releer la API.
+    pub fn set_jira_board(&mut self, board: JiraBoard) {
+        self.source = Source::Jira(board);
+        self.clamp();
+    }
+
+    /// Si el tablero es de solo lectura. En modo Jira lo es: T08 muestra lo que
+    /// hay en Jira y no mueve tarjetas ni escribe en ningun pane.
+    pub fn is_read_only(&self) -> bool {
+        matches!(self.source, Source::Jira(_))
     }
 
     /// Relee tmux y actualiza los contadores de tiempo por estado.
@@ -138,7 +203,13 @@ impl App {
         self.prev_state.retain(|k, _| seen.contains(k));
         self.cont_armed.retain(|k, _| seen.contains(k));
 
-        self.drive_continuous();
+        // El modo continuous escribe en panes vivos. En la vista de Jira, que
+        // es de solo lectura, no se conduce: el usuario abrio un tablero para
+        // MIRAR sus stories y no espera que eso teclee en sus sesiones.
+        match self.source {
+            Source::Tmux => self.drive_continuous(),
+            Source::Jira(_) => {}
+        }
         self.clamp();
     }
 
@@ -229,6 +300,23 @@ impl App {
         self.panes.iter().map(|p| p.id.clone()).collect()
     }
 
+    /// El pane de Claude que esta atendiendo una story, si lo hay.
+    ///
+    /// SUPUESTO FRAGIL, y aislado aqui por eso: hoy la unica pista observable de
+    /// que un pane trabaja en una story es que su nombre de ventana o su titulo
+    /// mencionen la clave (`RM-9`). No hay todavia un vinculo explicito porque
+    /// quien lo creara es el arranque de tarea (worktree + pane), que no es de
+    /// T08: esta vista es de solo lectura y no abre panes. Cuando ese vinculo
+    /// exista, se sustituye esta funcion y nada mas.
+    ///
+    /// La clave se busca como palabra completa: sin eso, `RM-1` casaria dentro
+    /// de `RM-12` y la tarjeta equivocada se marcaria como atendida.
+    pub fn pane_for_story(&self, key: &str) -> Option<&Pane> {
+        self.panes
+            .iter()
+            .find(|p| mentions_key(&p.window, key) || mentions_key(&p.title, key))
+    }
+
     pub fn elapsed(&self, pane_id: &str) -> Option<u64> {
         self.since.get(pane_id).map(|&s| now().saturating_sub(s))
     }
@@ -257,19 +345,61 @@ impl App {
         v
     }
 
+    /// Lanes en el orden en que se pintan.
+    ///
+    /// El valor identifica la lane para el resto del codigo: en `Tmux` es el
+    /// indice de lane del store (que NO coincide con su posicion, porque las
+    /// lanes se reordenan sin cambiar de indice); en `Jira` es la posicion del
+    /// proyecto, que ahi si son lo mismo.
+    pub fn lanes(&self) -> Vec<usize> {
+        match &self.source {
+            Source::Tmux => self.store.lane_order.clone(),
+            Source::Jira(b) => (0..b.lanes.len()).collect(),
+        }
+    }
+
+    /// Cuantas tarjetas tiene una lane en una columna. Es lo unico que la
+    /// navegacion necesita saber de una seccion: que hay dentro es cosa del
+    /// dibujado.
+    pub fn cards_in(&self, lane: usize, col: Col) -> usize {
+        match &self.source {
+            Source::Tmux => {
+                if col == Col::Todo {
+                    self.prompts_in(lane).len()
+                } else {
+                    self.panes_in(lane, col).len()
+                }
+            }
+            Source::Jira(b) => b.stories(lane, col).len(),
+        }
+    }
+
     /// Todas las celdas de la columna activa, aplanadas lane por lane.
-    /// Devuelve (lane, indice dentro de prompts/panes).
+    /// Devuelve (lane, indice de la tarjeta dentro de esa lane y columna).
     pub fn column_cells(&self, col: Col) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         // En el orden de pintado, para que ↑↓ siga lo que se ve en pantalla.
-        for lane in self.store.lane_order.clone() {
-            let items = if col == Col::Todo {
-                self.prompts_in(lane)
-            } else {
-                self.panes_in(lane, col)
-            };
-            for i in items {
-                out.push((lane, i));
+        for lane in self.lanes() {
+            match &self.source {
+                // En tmux el indice apunta a `store.prompts` / `self.panes`, que
+                // no es el orden de pintado: hay que resolverlo.
+                Source::Tmux => {
+                    let items = if col == Col::Todo {
+                        self.prompts_in(lane)
+                    } else {
+                        self.panes_in(lane, col)
+                    };
+                    for i in items {
+                        out.push((lane, i));
+                    }
+                }
+                // En Jira las stories ya vienen agrupadas por lane y columna,
+                // asi que el indice es la posicion dentro de esa seccion.
+                Source::Jira(b) => {
+                    for i in 0..b.stories(lane, col).len() {
+                        out.push((lane, i));
+                    }
+                }
             }
         }
         out
@@ -298,16 +428,11 @@ impl App {
         let ncol = self.section_cols.max(1);
         let mut out = Vec::new();
         let mut row = 0usize; // indice lineal, en el mismo orden que column_cells
-        for (lane_pos, lane) in self.store.lane_order.iter().copied().enumerate() {
-            let items = if self.col == Col::Todo {
-                self.prompts_in(lane)
-            } else {
-                self.panes_in(lane, self.col)
-            };
-            let n = items.len();
+        for (lane_pos, lane) in self.lanes().into_iter().enumerate() {
+            let n = self.cards_in(lane, self.col);
             // Corte izquierda/derecha, igual que el dibujado.
             let split = if ncol >= 2 { n.div_ceil(2) } else { n };
-            for (k, _) in items.iter().enumerate() {
+            for k in 0..n {
                 let (subcol, vrow) = if k < split {
                     (0usize, k)
                 } else {
@@ -377,10 +502,28 @@ impl App {
         }
     }
 
+    /// Corta en seco una accion que muta el tablero cuando la fuente es de solo
+    /// lectura, y lo dice. Devuelve `true` si hay que abortar.
+    ///
+    /// `main.rs` ya no ata esas teclas en modo Jira, asi que esto es la segunda
+    /// linea. Vale la pena: el indice de la seleccion apunta a las stories de la
+    /// lane, no a `self.panes`, asi que una accion que se colase indexaria una
+    /// lista que no es la suya. Un mensaje es mejor que un panico.
+    fn deny_if_read_only(&mut self) -> bool {
+        if self.is_read_only() {
+            self.status = "the Jira board is read-only — [r] reloads it, [q] quits".into();
+            return true;
+        }
+        false
+    }
+
     /// Manda la tarjeta seleccionada a la lane que ocupa esa POSICION.
     /// La tecla 1 siempre lleva a la lane de arriba, la 2 a la siguiente, etc.,
     /// independientemente de como se hayan reordenado.
     pub fn assign_lane(&mut self, pos: usize) {
+        if self.deny_if_read_only() {
+            return;
+        }
         let lane = self.store.lane_at_position(pos);
         let Some((_, i)) = self.selected() else { return };
         match self.col {
@@ -404,6 +547,9 @@ impl App {
     /// contenido (nombre, prompts, panes). No cambia el indice de la lane, asi
     /// que las teclas 1-9 siguen llevando a la misma lane de siempre.
     pub fn move_lane(&mut self, down: bool) {
+        if self.deny_if_read_only() {
+            return;
+        }
         let Some((lane, item)) = self.selected() else {
             self.status = "nothing selected".into();
             return;
@@ -433,6 +579,13 @@ impl App {
     }
 
     pub fn persist(&mut self) {
+        // La vista de Jira no escribe el board: sus stories son estado remoto y
+        // no se persisten. Guardar aqui solo podria podar entradas de panes que
+        // ahora mismo no existen, que es un efecto que quien solo queria MIRAR
+        // sus stories no ha pedido.
+        if self.is_read_only() {
+            return;
+        }
         let ids = self.live_ids();
         self.store.save(&ids);
     }
@@ -440,6 +593,9 @@ impl App {
     // ---- acciones ----
 
     pub fn start_new_prompt(&mut self) {
+        if self.deny_if_read_only() {
+            return;
+        }
         self.mode = Mode::PromptEdit {
             idx: None,
             buf: String::new(),
@@ -448,6 +604,9 @@ impl App {
     }
 
     pub fn start_edit(&mut self) {
+        if self.deny_if_read_only() {
+            return;
+        }
         let Some((_, i)) = self.selected() else { return };
         match self.col {
             Col::Todo => {
@@ -514,6 +673,9 @@ impl App {
     }
 
     pub fn delete_selected(&mut self) {
+        if self.deny_if_read_only() {
+            return;
+        }
         let Some((_, i)) = self.selected() else { return };
         if self.col == Col::Todo {
             self.store.prompts.remove(i);
@@ -526,6 +688,9 @@ impl App {
     }
 
     pub fn copy_selected(&mut self) {
+        if self.deny_if_read_only() {
+            return;
+        }
         let Some((_, i)) = self.selected() else { return };
         if self.col == Col::Todo {
             tmux::copy(&self.store.prompts[i].text);
@@ -537,6 +702,9 @@ impl App {
 
     /// Prepara el envio: lista de panes destino para que elijas y confirmes.
     pub fn start_send(&mut self) {
+        if self.deny_if_read_only() {
+            return;
+        }
         let Some((_, i)) = self.selected() else { return };
         if self.col != Col::Todo {
             self.status = "only TODO prompts can be sent".into();
@@ -609,6 +777,9 @@ impl App {
     }
 
     pub fn focus_selected(&mut self) {
+        if self.deny_if_read_only() {
+            return;
+        }
         let Some((_, i)) = self.selected() else { return };
         if self.col == Col::Todo {
             self.status = "[s] sends the prompt to a pane".into();
@@ -621,6 +792,9 @@ impl App {
     /// Alterna el modo continuous de la sesion seleccionada. Solo aplica a
     /// panes de Claude (IN PROGRESS / WAITING), no a los prompts de TODO.
     pub fn toggle_continuous(&mut self) {
+        if self.deny_if_read_only() {
+            return;
+        }
         let Some((_, i)) = self.selected() else { return };
         if self.col == Col::Todo {
             self.status = "continuous mode applies to sessions, not TODO prompts".into();
@@ -648,6 +822,9 @@ impl App {
     }
 
     pub fn start_rename(&mut self) {
+        if self.deny_if_read_only() {
+            return;
+        }
         let lane = self.selected().map(|(l, _)| l).unwrap_or(0);
         let buf = self.store.lane_names[lane].clone();
         self.mode = Mode::LaneRename { lane, buf };
@@ -658,5 +835,52 @@ impl App {
         self.mode = Mode::Board;
         self.status = "swimlane renamed".into();
         self.persist();
+    }
+}
+
+/// Si un texto menciona la clave de una story como palabra completa.
+///
+/// El corte por caracteres no alfanumericos es lo que impide que `RM-1` case
+/// dentro de `RM-12`. Se compara sin distinguir mayusculas porque el usuario
+/// escribe el nombre de la ventana a mano.
+fn mentions_key(text: &str, key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    text.split(|c: char| !c.is_alphanumeric() && c != '-')
+        .any(|w| w.eq_ignore_ascii_case(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_matches_as_a_whole_word() {
+        assert!(mentions_key("RM-9 arreglar el player", "RM-9"));
+        assert!(mentions_key("worktree/RM-9", "RM-9"));
+        assert!(mentions_key("rm-9", "RM-9"));
+        assert!(mentions_key("[RM-9]", "RM-9"));
+    }
+
+    #[test]
+    fn a_key_does_not_match_a_longer_one() {
+        // El fallo que la comparacion por palabra existe para evitar: marcar la
+        // tarjeta equivocada como atendida.
+        assert!(!mentions_key("RM-12 otra cosa", "RM-1"));
+        assert!(!mentions_key("VT-100", "VT-10"));
+    }
+
+    #[test]
+    fn an_empty_key_matches_nothing() {
+        assert!(!mentions_key("cualquier cosa", ""));
+        assert!(!mentions_key("", ""));
+    }
+
+    #[test]
+    fn a_key_survives_accented_neighbours() {
+        // El titulo lo escribe Claude y puede llevar acentos: cortar por
+        // caracteres no alfanumericos tiene que tolerar multibyte.
+        assert!(mentions_key("añadir RM-9 al índice", "RM-9"));
     }
 }

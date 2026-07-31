@@ -84,8 +84,22 @@ pub struct Story {
     pub key: String,
     pub summary: String,
     /// Nombre del estado ("To Do", "In Progress"). Texto libre configurable
-    /// por proyecto: sirve para mostrar, no para decidir logica.
+    /// por proyecto: es lo que se muestra, y tambien por lo que se agrupa en
+    /// columnas (ver `jira_board.rs`).
     pub status: String,
+    /// Categoria del estado segun Jira (`new` / `indeterminate` / `done`).
+    ///
+    /// Se usa para UNA sola cosa: saber si el estado es terminal, porque el
+    /// nombre "Done" es configurable y cada proyecto puede llamarlo distinto.
+    /// NO se usa para repartir en columnas: MEDIDO contra los proyectos
+    /// reales, `Blocked`, `In Review` y `To Do` comparten categoria `new`, que
+    /// es justo lo que el tablero necesita distinguir, y ademas la categoria de
+    /// un mismo estado cambia entre proyectos (`In Review` es `indeterminate`
+    /// en RM y `new` en VT).
+    ///
+    /// No cuesta una peticion extra: el `fields=summary,status` que ya se pide
+    /// trae el objeto `statusCategory` anidado.
+    pub status_category: String,
 }
 
 #[derive(Debug)]
@@ -479,20 +493,35 @@ struct Fields {
 struct Status {
     #[serde(default)]
     name: Option<String>,
+    #[serde(rename = "statusCategory", default)]
+    category: Option<StatusCategory>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusCategory {
+    #[serde(default)]
+    key: Option<String>,
 }
 
 impl From<Issue> for Story {
     fn from(i: Issue) -> Story {
+        let status = i.fields.status;
         Story {
             key: i.key,
             // Un issue sin summary es raro pero posible (permisos de campo).
             // Degradamos con un texto visible en vez de fallar la lista entera.
             summary: i.fields.summary.unwrap_or_else(|| "(no summary)".into()),
-            status: i
-                .fields
-                .status
-                .and_then(|s| s.name)
+            status: status
+                .as_ref()
+                .and_then(|s| s.name.clone())
                 .unwrap_or_else(|| "(unknown)".into()),
+            // Sin categoria nos quedamos con la cadena vacia, que no casa con
+            // ninguna categoria conocida. Es deliberado: quien decide si un
+            // estado es terminal preferira mostrar la story a esconderla.
+            status_category: status
+                .and_then(|s| s.category)
+                .and_then(|c| c.key)
+                .unwrap_or_default(),
         }
     }
 }
@@ -667,6 +696,7 @@ mod tests {
                 key: "RM-1".into(),
                 summary: "Arreglar el reproductor".into(),
                 status: "To Do".into(),
+                status_category: "new".into(),
             }]
         );
     }
@@ -748,5 +778,29 @@ mod tests {
         assert_eq!(s.key, "RM-2");
         assert_eq!(s.summary, "(no summary)");
         assert_eq!(s.status, "(unknown)");
+        assert_eq!(s.status_category, "");
+    }
+
+    #[test]
+    fn a_status_without_category_degrades_to_empty() {
+        // Un estado sin `statusCategory` no debe perder el nombre: se sigue
+        // pudiendo mostrar y agrupar, que es por nombre.
+        let raw = r#"{"issues": [{"key": "VT-3", "fields": {"status": {"name": "Blocked"}}}]}"#;
+        let page: SearchPage = serde_json::from_str(raw).expect("must deserialise");
+        let s = Story::from(page.issues.into_iter().next().expect("one issue"));
+        assert_eq!(s.status, "Blocked");
+        assert_eq!(s.status_category, "");
+    }
+
+    #[test]
+    fn the_status_category_is_read_from_the_nested_object() {
+        let raw = r#"{"issues": [{"key": "RM-7", "fields": {
+            "summary": "Cerrar el sprint",
+            "status": {"name": "Done", "statusCategory": {"key": "done", "name": "Done"}}
+        }}]}"#;
+        let page: SearchPage = serde_json::from_str(raw).expect("must deserialise");
+        let s = Story::from(page.issues.into_iter().next().expect("one issue"));
+        assert_eq!(s.status, "Done");
+        assert_eq!(s.status_category, "done");
     }
 }

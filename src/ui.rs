@@ -1,6 +1,6 @@
 //! Dibujado del tablero.
 
-use crate::app::{App, Col, Mode};
+use crate::app::{App, Col, Mode, Source};
 use crate::store::{fmt_dur, now, N_LANES};
 use crate::tmux::State;
 use ratatui::prelude::*;
@@ -43,14 +43,21 @@ const STALE_SECS: u64 = 3600;
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
 
+    // El titulo dice de que tablero se trata. En modo Jira es lo que distingue
+    // de un vistazo una vista de solo lectura del tablero de sesiones, que
+    // comparten esqueleto justo para no obligar a aprender otra interfaz.
+    let title = match &app.source {
+        Source::Tmux => format!(" CLAUDE KANBAN · {} sessions ", app.panes.len()),
+        Source::Jira(b) => format!(
+            " JIRA BOARD · {} · read-only ",
+            projects(b.lanes.len())
+        ),
+    };
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .title(Span::styled(
-            format!(
-                " CLAUDE KANBAN · {} sessions ",
-                app.panes.len()
-            ),
+            title,
             Style::default().add_modifier(Modifier::BOLD),
         ));
     let inner = outer.inner(area);
@@ -74,7 +81,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         } => draw_note_editor(f, area, doing, next, *field),
         Mode::LaneRename { lane, buf } => draw_rename(f, area, *lane, buf, app),
         Mode::SendConfirm { targets, sel, .. } => draw_send(f, area, targets, *sel),
-        Mode::Help => draw_help(f, area),
+        Mode::Help => draw_help(f, area, app),
         Mode::Board => {}
     }
 }
@@ -107,28 +114,51 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
+/// Lineas que ocupa una tarjeta, para reservar el alto de la lane.
+///
+/// Una tarjeta de pane gasta ~6 (cabecera + titulo + nota + pie + blanca); una
+/// de story gasta 4 (cabecera + summary + marca de pane + blanca). Reservar 6
+/// para las stories dejaria huecos y sacaria lanes de pantalla antes de tiempo.
+fn card_height(app: &App) -> u16 {
+    match app.source {
+        Source::Tmux => 6,
+        Source::Jira(_) => 4,
+    }
+}
+
 fn draw_lanes(f: &mut Frame, area: Rect, app: &App) {
-    // Mostramos toda lane con contenido en CUALQUIER columna, mas la lane de
-    // la seleccion actual (para poder moverte a una vacia y verla).
-    // Recorremos en el orden de pintado del usuario, no por indice de lane.
     let sel_lane = app.selected().map(|(l, _)| l);
-    let visible: Vec<usize> = app
-        .store
-        .lane_order
-        .iter()
-        .copied()
-        .filter(|&l| {
-            !app.prompts_in(l).is_empty()
-                || !app.panes_in(l, Col::InProgress).is_empty()
-                || !app.panes_in(l, Col::Waiting).is_empty()
-                || sel_lane == Some(l)
-        })
-        .collect();
+    let visible: Vec<usize> = match &app.source {
+        // Mostramos toda lane con contenido en CUALQUIER columna, mas la lane de
+        // la seleccion actual (para poder moverte a una vacia y verla).
+        // Recorremos en el orden de pintado del usuario, no por indice de lane.
+        Source::Tmux => app
+            .store
+            .lane_order
+            .iter()
+            .copied()
+            .filter(|&l| {
+                !app.prompts_in(l).is_empty()
+                    || !app.panes_in(l, Col::InProgress).is_empty()
+                    || !app.panes_in(l, Col::Waiting).is_empty()
+                    || sel_lane == Some(l)
+            })
+            .collect(),
+        // En Jira se pintan TODAS: un proyecto configurado sin stories tiene que
+        // seguir viendose con sus columnas vacias. Esconderlo dejaria al usuario
+        // sin saber si el proyecto esta vacio o si su mapeo no se leyo.
+        Source::Jira(_) => app.lanes(),
+    };
 
     if visible.is_empty() {
+        let msg = match &app.source {
+            Source::Tmux => "\n  Empty board. [n] creates your first prompt.",
+            Source::Jira(_) => {
+                "\n  No Jira projects configured. Add a [[mapping]] block per project\n  with jira_project and repo, then press [r]."
+            }
+        };
         f.render_widget(
-            Paragraph::new("\n  Empty board. [n] creates your first prompt.")
-                .style(Style::default().fg(FAINT)),
+            Paragraph::new(msg).style(Style::default().fg(FAINT)),
             area,
         );
         return;
@@ -152,12 +182,13 @@ fn draw_lanes(f: &mut Frame, area: Rect, app: &App) {
         .map(|&l| {
             // Filas de tarjeta de la seccion mas cargada: en dos columnas, N
             // tarjetas caben en ceil(N/2) filas, asi la lane no reserva de mas.
-            let rows = section_rows(app.prompts_in(l).len(), sec_w)
-                .max(section_rows(app.panes_in(l, Col::InProgress).len(), sec_w))
-                .max(section_rows(app.panes_in(l, Col::Waiting).len(), sec_w));
-            // ~6 lineas por tarjeta de pane (cabecera + titulo + nota + pie +
-            // blanca) y 2 de borde. Suelo de 5 para que una lane vacia se vea.
-            ((rows as u16 * 6) + 2).clamp(5, 26)
+            let rows = section_rows(app.cards_in(l, Col::Todo), sec_w)
+                .max(section_rows(app.cards_in(l, Col::InProgress), sec_w))
+                .max(section_rows(app.cards_in(l, Col::Waiting), sec_w));
+            // Lineas por tarjeta y 2 de borde. Suelo de 5 para que una lane
+            // vacia se vea igualmente, que es el caso de un proyecto de Jira sin
+            // stories.
+            ((rows as u16 * card_height(app)) + 2).clamp(5, 26)
         })
         .collect();
 
@@ -267,15 +298,38 @@ fn draw_lane(f: &mut Frame, area: Rect, app: &App, lane: usize) {
 /// Pinta una lane sobre un buffer arbitrario. Separado de `draw_lane` para
 /// poder reutilizarlo tanto contra el frame como contra el lienzo de scroll.
 fn draw_lane_buf(buf: &mut Buffer, area: Rect, app: &App, lane: usize) {
-    let color = LANE_COLORS[lane];
-    let block = Block::default()
+    // El color agrupa por lane. En Jira el indice de lane es su posicion, y hay
+    // un proyecto por `[[mapping]]`: el modulo evita desbordar la paleta si
+    // algun dia hay mas proyectos que colores.
+    let color = LANE_COLORS[lane % LANE_COLORS.len()];
+    let label = match &app.source {
+        Source::Tmux => app.store.lane_label(lane),
+        Source::Jira(b) => match b.lanes.get(lane) {
+            Some(l) => l.label(),
+            None => String::new(),
+        },
+    };
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Plain)
         .border_style(Style::default().fg(color))
         .title(Span::styled(
-            format!(" {} ", app.store.lane_label(lane)),
+            format!(" {} ", label),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
+
+    // Un proyecto que no se pudo cargar sigue pintando su swimlane, con el
+    // motivo en el borde inferior. Desaparecer seria peor: el usuario no sabria
+    // que ese proyecto existe y esta fallando, solo que no lo ve.
+    if let Source::Jira(b) = &app.source {
+        if let Some(err) = b.lanes.get(lane).and_then(|l| l.error.as_deref()) {
+            block = block.title_bottom(Span::styled(
+                format!(" failed: {} ", err),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+    }
+
     let inner = block.inner(area);
     block.render(area, buf);
 
@@ -331,18 +385,25 @@ pub fn section_rows(n: usize, width: u16) -> usize {
 /// el recorrido visual coincide con el orden lineal de navegacion ↑↓.
 fn draw_section(buf: &mut Buffer, area: Rect, app: &App, lane: usize, col: Col, color: Color) {
     // Indices de las tarjetas de esta seccion, en el mismo orden que usa la
-    // navegacion (column_cells recorre prompts_in / panes_in en este orden).
-    let idxs: Vec<usize> = if col == Col::Todo {
-        app.prompts_in(lane)
-    } else {
-        app.panes_in(lane, col)
+    // navegacion (column_cells recorre las mismas listas en este orden).
+    let idxs: Vec<usize> = match &app.source {
+        Source::Tmux => {
+            if col == Col::Todo {
+                app.prompts_in(lane)
+            } else {
+                app.panes_in(lane, col)
+            }
+        }
+        // Las stories ya vienen agrupadas por lane y columna: aqui el indice es
+        // la posicion dentro de la seccion.
+        Source::Jira(b) => (0..b.stories(lane, col).len()).collect(),
     };
 
     let render_card = |i: usize, w: u16| -> Vec<Line<'static>> {
-        if col == Col::Todo {
-            prompt_card(app, lane, i, color, w)
-        } else {
-            pane_card(app, lane, i, col, color, w)
+        match &app.source {
+            Source::Tmux if col == Col::Todo => prompt_card(app, lane, i, color, w),
+            Source::Tmux => pane_card(app, lane, i, col, color, w),
+            Source::Jira(b) => story_card(app, b, lane, i, col, color, w),
         }
     };
 
@@ -552,9 +613,136 @@ fn pane_card(app: &App, lane: usize, i: usize, col: Col, color: Color, w: u16) -
     out
 }
 
+/// Tarjeta de una story de Jira. Hermana de `pane_card`: misma estructura de
+/// `Vec<Line>` y mismo `wrap()`, para que `draw_section` las pinte igual y no
+/// haya dos maneras de dibujar una tarjeta.
+///
+/// Muestra las tres cosas que el usuario necesita: la clave (que es como se
+/// llama a la story en cualquier otro sitio), el NOMBRE REAL del estado (porque
+/// la cabecera de columna es generica y agrupa varios) y la marca del pane.
+#[allow(clippy::too_many_arguments)]
+fn story_card(
+    app: &App,
+    board: &crate::jira_board::JiraBoard,
+    lane: usize,
+    i: usize,
+    col: Col,
+    color: Color,
+    w: u16,
+) -> Vec<Line<'static>> {
+    let Some(s) = board.stories(lane, col).get(i) else {
+        return Vec::new();
+    };
+    let sel = is_sel(app, lane, i, col);
+    let inner_w = w.saturating_sub(3) as usize;
+
+    let key_style = if sel {
+        Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(TEXT)
+    };
+
+    // Cabecera: clave bien visible y el nombre real del estado a su lado.
+    let head = vec![
+        bar(sel, color),
+        Span::raw(" "),
+        Span::styled(s.key.clone(), key_style),
+        Span::styled(
+            format!("  [{}]", s.status),
+            Style::default().fg(status_color(col)),
+        ),
+    ];
+    let mut out = vec![Line::from(head)];
+
+    let base = if sel {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(DIM)
+    };
+    for l in wrap(&s.summary, inner_w).into_iter().take(2) {
+        out.push(Line::from(vec![
+            bar(sel, color),
+            Span::raw(" "),
+            Span::styled(l, base),
+        ]));
+    }
+
+    // Marca del pane: la informacion que da valor a ckan hoy (saber de un
+    // vistazo que sesion te necesita) y que no se puede perder ahora que las
+    // columnas las ocupa el workflow de Jira.
+    out.push(Line::from(pane_mark(app, &s.key, sel, color)));
+    out.push(Line::from(""));
+    out
+}
+
+/// Color del nombre del estado, por la columna en la que cae. Repite el codigo
+/// de color de la cabecera para que el ojo relacione tarjeta y columna sin leer.
+fn status_color(col: Col) -> Color {
+    match col {
+        Col::Todo => FAINT,
+        Col::InProgress => Color::Cyan,
+        Col::Waiting => Color::Yellow,
+    }
+}
+
+/// Los spans de la marca de estado del pane de una story.
+///
+/// "no pane yet" no es un fallo: en esta vista, que es de solo lectura, todavia
+/// no hay nada que abra sesiones. Se dice tal cual para que el usuario sepa que
+/// esa story no tiene trabajo en marcha, en vez de dejar la linea en blanco y
+/// que parezca un dato que falta.
+fn pane_mark(app: &App, key: &str, sel: bool, color: Color) -> Vec<Span<'static>> {
+    let mut out = vec![bar(sel, color), Span::raw(" ")];
+    match app.pane_for_story(key) {
+        Some(p) if app.store.is_blocked(&p.id) => out.push(Span::styled(
+            "⚑ needs you",
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )),
+        Some(p) if p.state == State::Working => {
+            out.push(Span::styled(
+                "⏳ working",
+                Style::default().fg(Color::Cyan),
+            ));
+            out.push(Span::styled(
+                format!("  {}", p.loc),
+                Style::default().fg(FAINT),
+            ));
+        }
+        Some(p) => {
+            out.push(Span::styled(
+                "✳ waiting for you",
+                Style::default().fg(Color::Green),
+            ));
+            out.push(Span::styled(
+                format!("  {}", p.loc),
+                Style::default().fg(FAINT),
+            ));
+        }
+        None => out.push(Span::styled(
+            "· no pane yet",
+            Style::default().fg(FAINT),
+        )),
+    }
+    out
+}
+
+/// "1 project" / "3 projects". Mismo criterio que el "1 story" de
+/// `--jira-check`: un plural mal puesto resta credibilidad a lo demas.
+pub fn projects(n: usize) -> String {
+    if n == 1 {
+        "1 project".to_string()
+    } else {
+        format!("{} projects", n)
+    }
+}
+
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
-    let keys = match app.mode {
-        Mode::Board => "[←→↑↓] nav  [J/K] move swimlane  [1-9] assign  [n]ew [e]dit [d]el  [y] copy  [s] send  [c]ontinuous  [enter] jump  [R] rename  [?] help  [q] quit",
+    // En Jira solo se anuncian las teclas que hacen algo. Prometer [n]ew o
+    // [s]end en un tablero de solo lectura seria decirle al usuario que puede
+    // hacer cosas que no puede.
+    let keys = match (&app.mode, &app.source) {
+        (Mode::Board, Source::Tmux) => "[←→↑↓] nav  [J/K] move swimlane  [1-9] assign  [n]ew [e]dit [d]el  [y] copy  [s] send  [c]ontinuous  [enter] jump  [R] rename  [?] help  [q] quit",
+        (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [r] reload from Jira  [?] help  [q] quit",
         _ => "[esc] cancel",
     };
     let line = Line::from(vec![
@@ -568,6 +756,56 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
 }
 
 // ---- overlays ----
+
+/// Ayuda del tablero de Jira. Explica lo unico que no se deduce mirando: por
+/// que una columna agrupa varios estados y por que no esta el trabajo cerrado.
+const JIRA_HELP: &str = "\
+ JIRA BOARD (read-only)
+
+   One swimlane per Jira project from your [[mapping]]
+   blocks, one card per story. This view shows what is in
+   Jira: it does not create worktrees, open panes or move
+   cards.
+
+ NAVIGATE
+   ←  →        move between cards; at the edge of a section
+               it switches column (TODO / IN PROGRESS / WAITING)
+   ↑  ↓        move up/down within the card column
+   r           reload the stories from Jira
+   q           quit
+
+ COLUMNS
+   The headers are generic on purpose. A column groups
+   several Jira states, and each project has its own
+   workflow, so one row of headers cannot name them all.
+   The REAL state of each story is on its card, in
+   brackets: RM-9 [In Review].
+
+   TODO         To Do, Backlog, Open, New, and any state
+                this board does not know about — a story is
+                never dropped, only placed in TODO
+   IN PROGRESS  In Progress, In Dev, In Development
+   WAITING      Blocked, In Review, Review, Waiting — the
+                work is stopped waiting for someone, the
+                same thing WAITING already means in the
+                session board
+
+   Stories in a done state are not shown: this is a board
+   of live work, not the whole history of the project.
+
+ CARDS
+   Each card shows the story key, its real Jira state and
+   the state of the pane working on it (working / waiting
+   for you / needs you). 'no pane yet' means no session is
+   on that story.
+
+ NOTES
+   The board is loaded once at start and whenever you press
+   r; it does not poll Jira in the background.
+
+   A project that fails to load keeps its swimlane, with
+   the reason on its bottom border, so one broken project
+   does not hide the rest.";
 
 fn centered(area: Rect, pw: u16, ph: u16) -> Rect {
     let v = Layout::vertical([
@@ -749,7 +987,7 @@ fn draw_send(f: &mut Frame, area: Rect, targets: &[(String, String)], sel: usize
     f.render_widget(List::new(items), rows[1]);
 }
 
-fn draw_help(f: &mut Frame, area: Rect) {
+fn draw_help(f: &mut Frame, area: Rect, app: &App) {
     let a = centered(area, 62, 75);
     f.render_widget(Clear, a);
     let block = Block::default()
@@ -765,6 +1003,13 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ));
     let inner = block.inner(a);
     f.render_widget(block, a);
+
+    // La ayuda del tablero de Jira es la suya: repetir la del tablero de tmux
+    // describiria teclas que ahi no hacen nada.
+    if let Source::Jira(_) = app.source {
+        f.render_widget(Paragraph::new(JIRA_HELP), inner);
+        return;
+    }
 
     let t = "\
  NAVIGATE
