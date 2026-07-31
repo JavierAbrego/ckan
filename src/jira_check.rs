@@ -12,6 +12,7 @@
 
 use crate::config::{self, Config, ConfigError};
 use crate::jira::JiraClient;
+use std::path::Path;
 
 /// Codigos de salida. `--jira-check` es un comando de shell, asi que su valor
 /// de retorno tiene que poder encadenarse en un script.
@@ -63,11 +64,7 @@ pub fn run(only: Option<&str>) -> i32 {
     }
 
     let targets: Vec<&config::Mapping> = match only {
-        Some(key) => cfg
-            .mappings
-            .iter()
-            .filter(|m| m.jira_project.eq_ignore_ascii_case(key))
-            .collect(),
+        Some(key) => select(&cfg, &client, key),
         None => cfg.mappings.iter().collect(),
     };
 
@@ -75,8 +72,8 @@ pub fn run(only: Option<&str>) -> i32 {
         match only {
             Some(key) => {
                 eprintln!(
-                    "ckan: no [[mapping]] block for project {} in {}. Add one with jira_project and repo, \
-or run without arguments to check every mapped project.",
+                    "ckan: no [[mapping]] block matches project {} in {}, by configured name or by real key. \
+Add one with jira_project and repo, or run without arguments to check every mapped project.",
                     key,
                     cfg.path.display()
                 );
@@ -96,6 +93,13 @@ or run without arguments to check every mapped project.",
     for m in targets {
         println!();
         println!("project {}  ->  {}", m.jira_project, m.repo);
+
+        // La mitad local del mapeo se revisa siempre, pase lo que pase con
+        // Jira: son dos fallos independientes y el usuario quiere ver los dos
+        // en una sola pasada, no arreglar uno para descubrir el otro.
+        if !check_repo(&m.repo) {
+            failed += 1;
+        }
 
         // Resolver el proyecto ANTES de listar. Una busqueda sobre una clave
         // inexistente devuelve 200 y cero issues (ver PROJECT_SEARCH_PATH en
@@ -145,6 +149,65 @@ or run without arguments to check every mapped project.",
     } else {
         EXIT_OK
     }
+}
+
+/// Elige los mapeos que casan con lo que el usuario escribio.
+///
+/// Acepta las DOS formas de nombrar un proyecto, porque las dos aparecen en la
+/// pantalla: el valor de `jira_project` del fichero (`revolucionmusic`) y la
+/// clave real que este mismo comando imprime como `resolved to RM`. Un usuario
+/// que ve `RM` en la salida teclea `RM`, y rechazarselo mandandole a anadir un
+/// `[[mapping]]` que ya existe es el peor consejo posible.
+///
+/// La comparacion por cadena cruda va primero porque no cuesta red. Solo si no
+/// encuentra nada se resuelven los proyectos contra Jira para comparar por
+/// clave real; el fallo de resolver uno no aborta la busqueda, que para eso
+/// esto es un diagnostico.
+fn select<'a>(cfg: &'a Config, client: &JiraClient, key: &str) -> Vec<&'a config::Mapping> {
+    let raw: Vec<&config::Mapping> = cfg
+        .mappings
+        .iter()
+        .filter(|m| m.jira_project.eq_ignore_ascii_case(key))
+        .collect();
+    if !raw.is_empty() {
+        return raw;
+    }
+
+    cfg.mappings
+        .iter()
+        .filter(|m| match client.resolve_project(&m.jira_project) {
+            Ok(p) => p.key.eq_ignore_ascii_case(key),
+            Err(_) => false,
+        })
+        .collect()
+}
+
+/// Comprueba la mitad LOCAL del mapeo: que el repo existe y es un repo de git.
+///
+/// El mapeo tiene dos mitades y hasta ahora el diagnostico solo revisaba la de
+/// Jira. Un repo que no esta es un mapeo roto igual que un proyecto que no
+/// existe: quien vaya a crear el worktree fallara, y este es el sitio donde eso
+/// tiene que salir. Devuelve `false` si el mapeo esta roto.
+fn check_repo(repo: &str) -> bool {
+    let path = Path::new(repo);
+    if !path.exists() {
+        eprintln!(
+            "  failed: repo path not found: {}. Fix the repo path in this [[mapping]] block.",
+            repo
+        );
+        return false;
+    }
+    // `.git` es un directorio en un clon normal y un FICHERO en un worktree,
+    // asi que se comprueba la existencia, no que sea un directorio: ckan crea
+    // worktrees, y rechazarlos aqui seria rechazar su propio resultado.
+    if !path.join(".git").exists() {
+        eprintln!(
+            "  failed: {} is not a git repository (no .git). Point the repo path at a git clone.",
+            repo
+        );
+        return false;
+    }
+    true
 }
 
 /// "1 story" / "3 stories". Un "1 stories" en la salida de una herramienta de

@@ -23,13 +23,51 @@ const TICK: Duration = Duration::from_millis(250);
 const REFRESH: Duration = Duration::from_secs(2);
 
 fn main() -> io::Result<()> {
-    // El diagnostico va ANTES de exigir tmux: es una herramienta de linea de
-    // comandos para depurar credenciales, no necesita terminal ni sesion. Que
-    // el resto del arranque quede intacto es lo que garantiza que `ckan` sin
-    // flag se comporte exactamente igual que antes.
+    // El despacho de argumentos va ANTES de exigir tmux: los flags de linea de
+    // comandos (diagnostico, ayuda, version) no necesitan terminal ni sesion.
+    // Sin argumentos NO se toca nada y el arranque sigue siendo el de siempre,
+    // que es lo que garantiza que `ckan` a secas se comporte igual que antes.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(|a| a.as_str()) == Some("--jira-check") {
-        std::process::exit(jira_check::run(args.get(1).map(|s| s.as_str())));
+    match args.first().map(|a| a.as_str()) {
+        Some("--jira-check") => {
+            // Solo se acepta un argumento posicional. Ignorar el resto en
+            // silencio haria creer al usuario que su filtro se aplico.
+            if args.len() > 2 {
+                eprintln!(
+                    "ckan: --jira-check takes at most one project; ignoring {}. Run ckan --help.",
+                    args[2..].join(" ")
+                );
+                std::process::exit(1);
+            }
+            std::process::exit(jira_check::run(args.get(1).map(|s| s.as_str())));
+        }
+        Some("--help") | Some("-h") => {
+            print_usage();
+            std::process::exit(0);
+        }
+        Some("--version") | Some("-V") => {
+            println!("ckan {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        // Cualquier otro flag se rechaza aqui en vez de caer al camino de la
+        // TUI, que respondia con un mensaje sobre terminales que no tenia nada
+        // que ver con lo que el usuario habia escrito. Incluye `--jira`, que
+        // llegara mas adelante: hasta entonces es una opcion desconocida, no
+        // una invitacion a arrancar el tablero.
+        Some(other) if other.starts_with('-') => {
+            eprintln!("ckan: unknown option: {}. Run ckan --help.", other);
+            std::process::exit(1);
+        }
+        // Un argumento suelto sin guion tampoco es la TUI: es casi siempre un
+        // flag mal escrito o un proyecto sin su `--jira-check` delante.
+        Some(other) => {
+            eprintln!(
+                "ckan: unexpected argument: {}. Run ckan --help, or ckan --jira-check {} to check that project.",
+                other, other
+            );
+            std::process::exit(1);
+        }
+        None => {}
     }
 
     if std::env::var("TMUX").is_err() {
@@ -60,6 +98,24 @@ fn main() -> io::Result<()> {
     )?;
     term.show_cursor()?;
     res
+}
+
+/// Uso breve. Va a stdout porque `--help` pedido a proposito es la salida que
+/// el usuario quiere, no un error, y asi se puede pasar por `less`.
+fn print_usage() {
+    println!("ckan {}", env!("CARGO_PKG_VERSION"));
+    println!("A terminal kanban board for the Claude Code sessions in your tmux panes.");
+    println!();
+    println!("Usage:");
+    println!("  ckan                          open the board (must run inside tmux)");
+    println!("  ckan --jira-check [PROJECT]   check the Jira config, credentials and mappings");
+    println!("  ckan --help, -h               show this help");
+    println!("  ckan --version, -V            show the version");
+    println!();
+    println!("Example:");
+    println!("  ckan --jira-check RM");
+    println!();
+    println!("Jira settings live in {}", config::config_path().display());
 }
 
 fn run<B: Backend>(term: &mut Terminal<B>) -> io::Result<()> {

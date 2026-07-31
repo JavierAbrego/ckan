@@ -124,7 +124,10 @@ Check the project key in the [[mapping]] block and that the account can browse t
             ),
             JiraError::Http { status, url, body } => write!(
                 f,
-                "Jira answered {} for {}{}",
+                "{} answered {} for {}{}",
+                // Cuando el cuerpo no es de Jira, decir "Jira answered" seria
+                // afirmar justo lo que esta en duda.
+                if body == NOT_A_JIRA { "the server" } else { "Jira" },
                 status,
                 url,
                 if body.is_empty() {
@@ -164,7 +167,9 @@ impl JiraClient {
     pub fn new(cfg: &JiraConfig) -> JiraClient {
         // Auth basica de Jira Cloud: email + API token. El par va en base64,
         // que NO protege nada; es solo el transporte que exige el estandar.
-        // Lo que protege de verdad es el TLS de la conexion.
+        // Lo que protege de verdad es el TLS, y por eso `config.rs` rechaza al
+        // parsear cualquier url que no sea https:// (ver REQUIRED_SCHEME): sin
+        // esa garantia previa, esta cabecera saldria en claro por la red.
         let raw = format!("{}:{}", cfg.email, cfg.token.expose());
         let auth = format!("Basic {}", base64(raw.as_bytes()));
 
@@ -370,9 +375,51 @@ impl JiraClient {
         Err(JiraError::Http {
             status,
             url: url.to_string(),
-            body: truncate(&body, 300),
+            body: explain_error_body(&body),
         })
     }
+}
+
+/// Cuanto de un mensaje de error de Jira cabe en el terminal sin inundarlo.
+const MAX_ERROR_BODY: usize = 300;
+
+/// Traduce el cuerpo de una respuesta de error a algo que se pueda leer.
+///
+/// Si la url apunta a un sitio que responde pero no es un Jira (un servidor web
+/// cualquiera, un portal de login corporativo), el cuerpo es una pagina HTML
+/// entera. Volcar 300 caracteres de `<!doctype html>` no dice nada al usuario y
+/// esconde el diagnostico util, que es que la url esta mal. Solo se muestra el
+/// cuerpo cuando de verdad es el JSON de error de Jira.
+fn explain_error_body(body: &str) -> String {
+    if body.trim().is_empty() {
+        return String::new();
+    }
+    match serde_json::from_str::<ErrorBody>(body) {
+        Ok(e) => {
+            let mut parts = e.error_messages;
+            parts.extend(e.errors.into_values());
+            if parts.is_empty() {
+                // JSON valido y sin campos de error de Jira: puede ser la API
+                // de otro producto. Sigue siendo mas util que un volcado.
+                return NOT_A_JIRA.to_string();
+            }
+            truncate(&parts.join("; "), MAX_ERROR_BODY)
+        }
+        Err(_) => NOT_A_JIRA.to_string(),
+    }
+}
+
+/// Lo que se dice cuando la url responde pero no habla como un Jira.
+const NOT_A_JIRA: &str =
+    "that URL responded, but it does not look like a Jira site. Check [jira].url";
+
+/// Forma del error de la API de Jira. `errors` es un mapa campo -> motivo.
+#[derive(Debug, Deserialize)]
+struct ErrorBody {
+    #[serde(rename = "errorMessages", default)]
+    error_messages: Vec<String>,
+    #[serde(default)]
+    errors: std::collections::BTreeMap<String, String>,
 }
 
 /// La cuenta con la que estamos autenticados. Solo los campos que mostramos.
@@ -532,6 +579,39 @@ mod tests {
     fn base64_handles_non_ascii() {
         // El email puede llevar acentos; codificamos bytes, no caracteres.
         assert_eq!(base64("ñ".as_bytes()), "w7E=");
+    }
+
+    #[test]
+    fn an_html_error_body_is_not_dumped() {
+        let html = format!(
+            "<!doctype html><html lang=\"en\"><head><title>Not Jira</title></head><body>{}</body></html>",
+            "x".repeat(500)
+        );
+        let out = explain_error_body(&html);
+        assert_eq!(out, NOT_A_JIRA);
+        assert!(!out.contains("doctype"), "the HTML leaked: {}", out);
+    }
+
+    #[test]
+    fn a_jira_error_body_is_shown() {
+        let raw = r#"{"errorMessages":["Issue does not exist"],"errors":{}}"#;
+        assert_eq!(explain_error_body(raw), "Issue does not exist");
+    }
+
+    #[test]
+    fn field_errors_are_shown_too() {
+        let raw = r#"{"errorMessages":[],"errors":{"project":"project is required"}}"#;
+        assert_eq!(explain_error_body(raw), "project is required");
+    }
+
+    #[test]
+    fn json_that_is_not_a_jira_error_is_not_dumped() {
+        assert_eq!(explain_error_body(r#"{"status":"nope"}"#), NOT_A_JIRA);
+    }
+
+    #[test]
+    fn an_empty_error_body_stays_empty() {
+        assert_eq!(explain_error_body("   "), "");
     }
 
     #[test]
