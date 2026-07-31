@@ -30,9 +30,10 @@ fn main() -> io::Result<()> {
     // Sin argumentos NO se toca nada y el arranque sigue siendo el de siempre,
     // que es lo que garantiza que `ckan` a secas se comporte igual que antes.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Que tablero se abre. El despacho devuelve la fuente en vez de fijar un
-    // flag suelto: el resto del arranque solo tiene que saber que tablero pintar.
-    let source = match args.first().map(|a| a.as_str()) {
+    // Que tablero se pide. Solo la INTENCION: las stories se cargan mas abajo,
+    // cuando ya se sabe que hay tmux y terminal. Al reves, un usuario fuera de
+    // tmux esperaria a la red para que al final le dijeran que le falta tmux.
+    let want_jira = match args.first().map(|a| a.as_str()) {
         Some("--jira") => {
             if args.len() > 1 {
                 eprintln!(
@@ -41,11 +42,7 @@ fn main() -> io::Result<()> {
                 );
                 std::process::exit(1);
             }
-            // La carga va ANTES de tomar la terminal: un fallo de configuracion
-            // o de credenciales tiene que salir por stderr con la pantalla aun
-            // normal. Resuelto tras el alternate screen, el usuario veria una
-            // pantalla en negro y el mensaje se perderia al salir.
-            Some(load_jira_board_or_exit())
+            true
         }
         Some("--jira-check") => {
             // Solo se acepta un argumento posicional. Se aborta en vez de
@@ -85,7 +82,7 @@ fn main() -> io::Result<()> {
             std::process::exit(1);
         }
         // Sin argumentos NO se toca nada: el tablero de sesiones de siempre.
-        None => None,
+        None => false,
     };
 
     if std::env::var("TMUX").is_err() {
@@ -100,6 +97,17 @@ fn main() -> io::Result<()> {
         eprintln!("ckan needs an interactive terminal: stdout is not one. Run it directly in a tmux pane, without redirecting output.");
         std::process::exit(1);
     }
+
+    // La carga va despues de las comprobaciones locales (baratas) y ANTES de
+    // tomar la terminal: un fallo de configuracion o de credenciales tiene que
+    // salir por stderr con la pantalla aun normal. Resuelto tras el alternate
+    // screen, el usuario veria una pantalla en negro y el mensaje se perderia
+    // al salir.
+    let source = if want_jira {
+        Some(load_jira_board_or_exit())
+    } else {
+        None
+    };
 
     enable_raw_mode()?;
     let mut out = io::stdout();
