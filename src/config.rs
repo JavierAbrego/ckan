@@ -476,8 +476,19 @@ fn require_https(url: &str, origin: UrlOrigin) -> Result<(), ConfigError> {
 /// activas por proyecto contaria mal. Los dos fallos apareceran mucho mas
 /// tarde y como comportamiento erratico, asi que se cortan aqui.
 fn check_one_to_one(mappings: &[(Mapping, usize)], path: &Path) -> Result<(), ConfigError> {
+    // Se compara la ruta CANONICA, no la cadena escrita: la regla uno a uno es
+    // sobre el repositorio fisico, y `/x/ckan`, `/x/ckan/` y `/x/../x/ckan` son
+    // el mismo repo. Comparando cadenas, una barra final del autocompletado del
+    // shell colaria un duplicado que luego abre dos worktrees sobre el mismo
+    // clon. Se resuelve una sola vez por mapeo para no canonicalizar lo mismo
+    // dentro del bucle.
+    let repos: Vec<String> = mappings
+        .iter()
+        .map(|(m, _)| canonical_repo(&m.repo))
+        .collect();
+
     for (i, (m, line)) in mappings.iter().enumerate() {
-        for (earlier, earlier_line) in &mappings[..i] {
+        for (j, (earlier, earlier_line)) in mappings[..i].iter().enumerate() {
             // El proyecto se compara sin distinguir mayusculas porque Jira
             // tampoco las distingue al resolverlo: "RM" y "rm" son el mismo.
             if earlier.jira_project.eq_ignore_ascii_case(&m.jira_project) {
@@ -489,10 +500,7 @@ fn check_one_to_one(mappings: &[(Mapping, usize)], path: &Path) -> Result<(), Co
                     second_line: *line,
                 });
             }
-            // La ruta se compara tal cual: en Linux el sistema de ficheros si
-            // distingue mayusculas, y normalizarla (resolver symlinks, `..`)
-            // seria tocar disco desde una funcion de parseo.
-            if earlier.repo == m.repo {
+            if repos[j] == repos[i] {
                 return Err(ConfigError::DuplicateMapping {
                     path: path.to_path_buf(),
                     field: "repo".into(),
@@ -504,6 +512,23 @@ fn check_one_to_one(mappings: &[(Mapping, usize)], path: &Path) -> Result<(), Co
         }
     }
     Ok(())
+}
+
+/// La ruta del repo en forma comparable: canonica si existe, la cadena tal cual
+/// si no.
+///
+/// `canonicalize` resuelve de una vez la barra final, los `..` y los symlinks,
+/// que es exactamente lo que separa "dos rutas escritas distinto" de "dos repos
+/// distintos". Que no exista NO es un error aqui: `config.rs` valida la forma de
+/// la configuracion y es `check_repo()` en `jira_check.rs` quien reporta la
+/// inexistencia al ejecutar. Cayendo a la cadena, un duplicado literal sobre una
+/// ruta inexistente se sigue detectando y dos rutas inexistentes distintas
+/// siguen pasando.
+fn canonical_repo(repo: &str) -> String {
+    match std::fs::canonicalize(repo) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(_) => repo.to_string(),
+    }
 }
 
 /// Extrae el valor de una clave obligatoria distinguiendo los dos fallos:
@@ -951,6 +976,60 @@ repo = "/home/ubuntu/me/ckan"
                 assert!(msg.contains(":9:"), "must point at the second block: {}", msg);
                 assert!(msg.contains("line 6"), "must cite the first block: {}", msg);
             }
+            other => panic!("expected DuplicateMapping, got {:?}", other),
+        }
+    }
+
+    /// Dos `[[mapping]]` con proyectos distintos y las rutas que se le pasen.
+    fn two_repos(a: &str, b: &str) -> String {
+        format!(
+            "[jira]\nurl = \"https://x.atlassian.net\"\nemail = \"a@b.c\"\ntoken = \"t\"\n\n\
+[[mapping]]\njira_project = \"revolucionmusic\"\nrepo = \"{}\"\n\
+[[mapping]]\njira_project = \"vortextual.com\"\nrepo = \"{}\"\n",
+            a, b
+        )
+    }
+
+    #[test]
+    fn the_same_repo_written_differently_is_still_a_duplicate() {
+        // El caso que se colaba: la regla uno a uno es sobre el repo fisico, y
+        // una barra final del autocompletado del shell o un `..` no lo cambian.
+        // Se usa el propio repo de ckan porque tiene que EXISTIR para que la
+        // canonicalizacion tenga algo que resolver.
+        let dir = std::env::current_dir().expect("test needs a working directory");
+        let name = dir
+            .file_name()
+            .expect("the working directory has a name")
+            .to_string_lossy()
+            .into_owned();
+        let here = dir.to_string_lossy().into_owned();
+        for equivalent in [format!("{}/", here), format!("{}/../{}", here, name)] {
+            let src = two_repos(&here, &equivalent);
+            match parse(&src, &p()) {
+                Err(ConfigError::DuplicateMapping { field, .. }) => assert_eq!(field, "repo"),
+                other => panic!("{} must duplicate {}, got {:?}", equivalent, here, other),
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_missing_repos_are_not_a_duplicate() {
+        // Una ruta inexistente no puede canonicalizarse, y ese caso NO es de
+        // este modulo: lo reporta `check_repo()` al ejecutar el diagnostico.
+        let src = two_repos("/nonexistent/ckan-test/a", "/nonexistent/ckan-test/b");
+        assert!(
+            parse(&src, &p()).is_ok(),
+            "a missing path must not be turned into a duplicate here"
+        );
+    }
+
+    #[test]
+    fn identical_missing_repos_are_still_a_duplicate() {
+        // Sin canonicalizacion posible se compara la cadena, asi que el
+        // duplicado literal se sigue viendo.
+        let src = two_repos("/nonexistent/ckan-test/a", "/nonexistent/ckan-test/a");
+        match parse(&src, &p()) {
+            Err(ConfigError::DuplicateMapping { field, .. }) => assert_eq!(field, "repo"),
             other => panic!("expected DuplicateMapping, got {:?}", other),
         }
     }

@@ -30,11 +30,12 @@ fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|a| a.as_str()) {
         Some("--jira-check") => {
-            // Solo se acepta un argumento posicional. Ignorar el resto en
-            // silencio haria creer al usuario que su filtro se aplico.
+            // Solo se acepta un argumento posicional. Se aborta en vez de
+            // seguir con el primero, que haria creer al usuario que su filtro se
+            // aplico; y el mensaje dice que se aborta, no que se ignora algo.
             if args.len() > 2 {
                 eprintln!(
-                    "ckan: --jira-check takes at most one project; ignoring {}. Run ckan --help.",
+                    "ckan: --jira-check takes at most one project; got extra argument(s): {}. Run ckan --help.",
                     args[2..].join(" ")
                 );
                 std::process::exit(1);
