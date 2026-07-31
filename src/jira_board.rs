@@ -59,7 +59,7 @@ pub struct ProjectLane {
     pub name: String,
     /// Stories por columna, en el mismo orden que `Col`: Todo, InProgress,
     /// Waiting. Un `Vec` fijo de 3 y no un mapa: `Col` tiene tres variantes
-    /// cableadas en el resto de la TUI y generalizarlo seria rediseñarla.
+    /// cableadas en el resto de la TUI y generalizarlo seria un rediseno.
     pub cols: [Vec<Story>; 3],
     /// Por que fallo la carga de este proyecto, si fallo. Un proyecto roto
     /// sigue pintando su swimlane con el error dentro: desaparecer seria peor,
@@ -129,7 +129,6 @@ impl JiraBoard {
             None => &[],
         }
     }
-
 }
 
 /// En que columna cae una story, o `None` si no se muestra.
