@@ -165,10 +165,18 @@ jira_project = "YOURPROJECT"
 repo = "/path/to/the/repo"
 ```
 
+`url` must start with `https://`. The credential travels as a `Basic` header,
+which is reversible, so an `http://` site would put your API token on the wire in
+clear text; `ckan` refuses to start rather than let that happen, and there is no
+flag to override it.
+
 `jira_project` accepts either the project key (`RM`) or its name
 (`revolucionmusic`); `--jira-check` prints the key it resolved to when the two
 differ. A value that matches no project is reported as an error, not as an empty
 project.
+
+Each Jira project maps to exactly one repo, and each repo to exactly one
+project. A duplicate on either side is a configuration error.
 
 Create the API token at
 [id.atlassian.com](https://id.atlassian.com/manage-profile/security/api-tokens).
@@ -185,10 +193,16 @@ ckan --jira-check              # every mapped project
 ckan --jira-check YOURPROJECT  # just one
 ```
 
+The project argument accepts either form too, so `ckan --jira-check RM` works
+even though the file says `revolucionmusic`.
+
 It prints the account it authenticated as and the stories of each mapped
-project. It needs neither tmux nor a terminal, so it is the place to debug
-credentials when something looks wrong. If one project fails it reports it and
-carries on with the rest. The token is never printed, not even partially.
+project, and checks that each mapped repo exists and is a git repository. It
+needs neither tmux nor a terminal, so it is the place to debug credentials when
+something looks wrong. If one project fails it reports it and carries on with
+the rest. The token is never printed, not even partially.
+
+Run `ckan --help` for the full list of flags.
 
 Without the flag, `ckan` behaves exactly as it always has: the board never reads
 this file, so a missing or broken config cannot stop it from starting.
