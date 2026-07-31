@@ -183,7 +183,7 @@ and one [[mapping]] block per project with jira_project and repo.",
 Change it to https://{}",
                         path.display(),
                         line,
-                        url.trim_start_matches("http://")
+                        host_and_path(url)
                     ),
                     UrlOrigin::Env { var } => write!(
                         f,
@@ -210,6 +210,21 @@ and each repo to exactly one project. Remove or fix one of the two [[mapping]] b
                 first_line
             ),
         }
+    }
+}
+
+/// La url sin su esquema, para poder sugerir la version https de lo que el
+/// usuario escribio.
+///
+/// Corta por el primer `://` en vez de recortar el prefijo `http://`: el
+/// esquema rechazado puede ser cualquiera (`ftp://`, `httpx://`, `HTTP://`) y
+/// recortar solo uno producia consejos imposibles del estilo
+/// `https://ftp://sitio`. Sin `://` no hay esquema que quitar y se devuelve tal
+/// cual, que es justo lo que hay que anteponer.
+fn host_and_path(url: &str) -> &str {
+    match url.find("://") {
+        Some(i) => &url[i + 3..],
+        None => url,
     }
 }
 
@@ -834,6 +849,33 @@ repo = "/tmp/x"
             parse(src, &p()),
             Err(ConfigError::InsecureUrl { .. })
         ));
+    }
+
+    #[test]
+    fn the_suggested_url_drops_whatever_scheme_was_written() {
+        // El consejo se construia recortando solo "http://", asi que con
+        // cualquier otro esquema salia un "https://ftp://..." imposible de
+        // teclear. El mensaje tiene que decir que hacer, y bien.
+        for written in ["ftp://x.atlassian.net", "httpx://x.atlassian.net", "HTTP://x.atlassian.net"] {
+            let src = format!(
+                "[jira]\nurl = \"{}\"\nemail = \"a@b.c\"\ntoken = \"t\"\n",
+                written
+            );
+            let e = parse(&src, &p()).expect_err("must be fatal");
+            let msg = format!("{}", e);
+            assert!(
+                msg.contains("Change it to https://x.atlassian.net"),
+                "must suggest a usable url for {}: {}",
+                written,
+                msg
+            );
+            assert!(
+                !msg.contains("https://ftp") && !msg.contains("https://http"),
+                "must not suggest a doubled scheme for {}: {}",
+                written,
+                msg
+            );
+        }
     }
 
     #[test]
