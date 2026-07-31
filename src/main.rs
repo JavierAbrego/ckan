@@ -227,12 +227,16 @@ fn run<B: Backend>(term: &mut Terminal<B>, board: Option<JiraBoard>) -> io::Resu
             }
         }
 
-        // Servimos la recarga JUSTO despues de dibujar: el frame de arriba ya
-        // muestra "loading from Jira…", asi que la espera tiene explicacion en
-        // pantalla. La llamada bloquea el bucle, que es el precio acordado de no
-        // meter concurrencia en un bucle de eventos sincrono.
+        // La recarga bloquea el bucle mientras Jira responde (hasta decenas de
+        // segundos si no contesta), que es el precio acordado de no meter
+        // concurrencia en un bucle de eventos sincrono. Lo que NO se acepta es
+        // que la interfaz se quede congelada sin explicacion: dibujamos aqui,
+        // despues de que la tecla haya puesto el aviso y ANTES de llamar, para
+        // que el "loading from Jira…" este en pantalla durante toda la espera.
+        // El `draw` de arriba del bucle no sirve: es anterior a leer la tecla.
         if app.jira_reload_pending {
             app.jira_reload_pending = false;
+            term.draw(|f| ui::draw(f, &app))?;
             match load_jira_board() {
                 Ok(b) => {
                     let n = b.lanes.len();

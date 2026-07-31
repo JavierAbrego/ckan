@@ -116,13 +116,15 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 
 /// Lineas que ocupa una tarjeta, para reservar el alto de la lane.
 ///
-/// Una tarjeta de pane gasta ~6 (cabecera + titulo + nota + pie + blanca); una
-/// de story gasta 4 (cabecera + summary + marca de pane + blanca). Reservar 6
-/// para las stories dejaria huecos y sacaria lanes de pantalla antes de tiempo.
+/// Una tarjeta de pane gasta ~6 (cabecera + titulo + nota + pie + blanca). Una
+/// de story gasta 4 con el summary en una linea y 5 cuando se parte en dos, que
+/// es lo normal en terminal estrecho: reservamos 5. MEDIDO a 90 columnas — con
+/// 4 la ultima tarjeta de la lane perdia justo la marca del pane, que es uno de
+/// los tres datos que la tarjeta existe para dar.
 fn card_height(app: &App) -> u16 {
     match app.source {
         Source::Tmux => 6,
-        Source::Jira(_) => 4,
+        Source::Jira(_) => 5,
     }
 }
 
