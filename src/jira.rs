@@ -84,6 +84,22 @@ const TRANSITIONS_PATH: &str = "/transitions";
 /// Prefijo del endpoint de un issue concreto (`/issue/{key}`).
 const ISSUE_PATH: &str = "/issue";
 
+/// Sufijo del endpoint de comentarios de un issue (`/issue/{key}/comment`).
+///
+/// Solo se usa para ESCRIBIR. Leer los comentarios de una tarjeta es el mismo
+/// endpoint por GET, pero eso no se hace aqui: quien lea tendra ademas que
+/// decidir cuales van dirigidos a ckan y recordar cuales ya consumio, y nada de
+/// eso existe todavia.
+const COMMENT_PATH: &str = "/comment";
+
+/// Marca con la que ckan firma los comentarios que escribe.
+///
+/// No es decoracion: quien lea comentarios mas adelante tendra que separar los
+/// suyos de los que escribe el equipo, y sin una marca puesta desde el primer
+/// comentario habria que tratar dos formatos — los de antes de la marca y los de
+/// despues. Ponerla ya sale gratis.
+const COMMENT_PREFIX: &str = "ckan · ";
+
 /// Campos que pedimos explicitamente. Sin esto Jira devuelve el issue entero
 /// (decenas de campos, incluido el ADF de la descripcion): kilobytes por story
 /// que ni deserializamos.
@@ -676,6 +692,56 @@ fn cut_at_char_boundary(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// Construye el ADF de un comentario a partir de texto plano.
+///
+/// Es el camino INVERSO de `flatten_adf`, que desmonta un ADF para leerlo. Aqui
+/// hay que montarlo: la API de comentarios no acepta un string en `body`, quiere
+/// un documento (`type: "doc"`, `version: 1`) con nodos dentro.
+///
+/// Se monta con `paragraph` y `text` a secas, sin marcas ni paneles, y es
+/// deliberado: cuanto menos ADF se genere, menos hay que mantener cuando el
+/// formato cambie. Un parrafo por linea del texto, porque un `text` con `\n`
+/// dentro Jira lo pinta como una linea sola y el salto se perderia — que es
+/// perder informacion en silencio.
+///
+/// Las lineas vacias se descartan al partir, y no se convierten en parrafos
+/// vacios: un `paragraph` sin `content` es valido, pero Jira lo pinta como un
+/// hueco y aqui no separa nada.
+///
+/// El prefijo `ckan · ` va en el PRIMER parrafo y no en uno propio: es la firma
+/// de la primera frase, no una linea aparte, y gastar un renglon en ella haria
+/// mas alto cada comentario en la tarjeta.
+fn comment_doc(text: &str) -> serde_json::Value {
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    // Un texto vacio tiene que dar igualmente un documento valido: `content`
+    // vacio lo rechaza la API con un 400, y quien llama recibiria un error de
+    // Jira por algo que se decidio aqui.
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines[0] = format!("{}{}", COMMENT_PREFIX, lines[0]);
+
+    let content: Vec<serde_json::Value> = lines
+        .into_iter()
+        .map(|l| {
+            serde_json::json!({
+                "type": "paragraph",
+                "content": [{ "type": "text", "text": l }],
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "type": "doc",
+        "version": 1,
+        "content": content,
+    })
+}
+
 /// Una transicion tal y como la ofrece Jira DESDE EL ESTADO ACTUAL de la story.
 ///
 /// Los tres campos son distintos y confundirlos es el bug clasico de esta API:
@@ -1167,6 +1233,87 @@ impl JiraClient {
         // El exito es 204 No Content: no hay cuerpo que deserializar, e
         // intentarlo convertiria un acierto en un BadResponse.
         Ok(chosen)
+    }
+
+    /// Escribe un comentario en la tarjeta, firmado por ckan.
+    ///
+    /// ESCRIBE en el Jira del usuario, igual que `transition_to`, y con la misma
+    /// regla: SIN REINTENTOS. Un fallo de red durante el POST puede haber dejado
+    /// el comentario puesto, y reintentar a ciegas dejaria la tarjeta con el
+    /// mismo texto dos veces — que es justo lo que hace ilegible una tarjeta.
+    ///
+    /// El cuerpo va en ADF y no en texto plano: es el mismo formato que
+    /// `flatten_adf` desmonta al leer una descripcion, y este es el camino
+    /// inverso. Mandar un string donde la API espera un documento se rechaza con
+    /// un 400.
+    ///
+    /// El texto del usuario NO se interpola en ninguna plantilla: viaja como el
+    /// valor de un campo `text` de un nodo, y `serde_json` lo escapa al
+    /// serializar. Da igual lo que traiga —comillas, `$(id)`, backticks, CJK—:
+    /// para Jira es texto y para el JSON es una cadena.
+    ///
+    /// Devuelve `()`: la respuesta trae el comentario creado entero (id, autor,
+    /// fechas, el ADF de vuelta) y nada de eso le hace falta a quien llama, que
+    /// solo necesita saber si quedo escrito.
+    pub fn add_comment(&self, key: &str, text: &str) -> Result<(), JiraError> {
+        let url = self.comment_url(key);
+        let body = serde_json::json!({ "body": comment_doc(text) });
+
+        let resp = self
+            .agent
+            .post(&url)
+            .header("Authorization", self.auth.expose())
+            .header("Accept", "application/json")
+            .send_json(&body);
+
+        let mut resp = match resp {
+            Ok(r) => r,
+            // Mismo trato que en `transition_to` y por el mismo motivo: un fallo
+            // de transporte en una ESCRITURA no es un fallo de lectura, porque
+            // no se sabe si llego a aplicarse. `target` nombra la accion, que es
+            // lo que el usuario reconoce en el mensaje.
+            Err(e) => {
+                return Err(JiraError::WriteNetwork {
+                    key: key.to_string(),
+                    target: "comment".to_string(),
+                    url,
+                    source: e.to_string(),
+                })
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            if status == 401 || status == 403 {
+                return Err(JiraError::Unauthorized { status, url });
+            }
+            let raw = resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(issue_404(
+                JiraError::Http {
+                    status,
+                    url,
+                    body: explain_error_body(&raw),
+                },
+                key,
+            ));
+        }
+
+        // El exito es 201 con el comentario creado en el cuerpo. No se
+        // deserializa: leerlo solo podria convertir un acierto en un
+        // `BadResponse` por un campo que no nos importa.
+        Ok(())
+    }
+
+    /// La url de comentarios de un issue.
+    fn comment_url(&self, key: &str) -> String {
+        format!(
+            "{}{}{}/{}{}",
+            self.base,
+            API_BASE,
+            ISSUE_PATH,
+            encode_path_segment(key),
+            COMMENT_PATH
+        )
     }
 
     /// La url de transiciones de un issue. GET y POST comparten ruta.
@@ -1711,6 +1858,71 @@ mod tests {
     #[test]
     fn an_empty_error_body_stays_empty() {
         assert_eq!(explain_error_body("   "), "");
+    }
+
+    #[test]
+    fn a_comment_is_an_adf_document_and_not_a_string() {
+        // La API rechaza con un 400 un `body` que sea texto plano. Esto es el
+        // camino inverso de `flatten_adf`: alli se desmonta un ADF, aqui se
+        // monta.
+        let doc = comment_doc("blocked: falta la API key");
+        assert_eq!(doc["type"], "doc");
+        assert_eq!(doc["version"], 1);
+        assert_eq!(doc["content"][0]["type"], "paragraph");
+        assert_eq!(doc["content"][0]["content"][0]["type"], "text");
+    }
+
+    #[test]
+    fn every_comment_carries_the_ckan_prefix() {
+        // La marca no es decoracion: es lo que permitira distinguir los
+        // comentarios de ckan de los del equipo. Va en el PRIMER parrafo, no en
+        // uno propio, para no gastar un renglon de la tarjeta.
+        let doc = comment_doc("blocked: falta la API key");
+        assert_eq!(
+            doc["content"][0]["content"][0]["text"],
+            "ckan · blocked: falta la API key"
+        );
+        assert_eq!(doc["content"].as_array().map(|a| a.len()), Some(1));
+    }
+
+    #[test]
+    fn each_line_becomes_its_own_paragraph() {
+        // Un `text` con `\n` dentro lo pinta Jira como una linea sola: el salto
+        // se perderia, que es perder informacion en silencio.
+        let doc = comment_doc("primera\nsegunda");
+        let c = doc["content"].as_array().expect("hay parrafos");
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0]["content"][0]["text"], "ckan · primera");
+        assert_eq!(c[1]["content"][0]["text"], "segunda");
+    }
+
+    #[test]
+    fn an_empty_comment_is_still_a_valid_document() {
+        // `content` vacio lo rechaza la API con un 400, y quien llama recibiria
+        // un error de Jira por algo que se decidio aqui.
+        let doc = comment_doc("");
+        let c = doc["content"].as_array().expect("hay parrafos");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0]["content"][0]["text"], "ckan · ");
+    }
+
+    #[test]
+    fn a_comment_never_interprets_what_the_session_wrote() {
+        // El motivo lo redacta Claude: llevara comillas, backticks y `$(...)`.
+        // Aqui todo eso es el VALOR de un campo `text`, y serde lo escapa al
+        // serializar. Nada se ejecuta ni se reinterpreta como estructura.
+        let raw = "blocked: falta $(id), `whoami` y \"comillas\" — 需要密钥";
+        let doc = comment_doc(raw);
+        assert_eq!(
+            doc["content"][0]["content"][0]["text"],
+            format!("ckan · {}", raw)
+        );
+        // Y serializado sigue siendo un solo nodo de texto: si el contenido
+        // hubiera roto la estructura, esto traeria mas nodos.
+        let s = serde_json::to_string(&doc).expect("serializa");
+        assert_eq!(s.matches("\"type\":\"text\"").count(), 1);
+        // La comilla del motivo viaja escapada, no cerrando la cadena JSON.
+        assert!(s.contains("\\\"comillas\\\""), "{}", s);
     }
 
     #[test]
