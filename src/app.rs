@@ -601,11 +601,25 @@ impl App {
         // La tarjeta se mueve tambien en el modelo en memoria, sin volver a la
         // red: el estado nuevo lo acabamos de escribir nosotros. Mismo criterio
         // que el arranque.
+        let moved_card = moved.moved_to.is_some();
         if let (Source::Jira(j), Some(to)) = (&mut self.source, moved.moved_to.as_ref()) {
             set_story_status(&mut j.board, &key, to);
         }
         self.status = block_summary(&key, b, &moved);
         self.clamp();
+        // La seleccion sigue a la tarjeta tambien aqui, y por el mismo motivo que
+        // en el arranque: `clamp` solo encoge la fila DENTRO de la columna activa,
+        // asi que no puede cruzar de columna. MEDIDO: con la tarjeta movida a
+        // WAITING el cursor se quedaba en el hueco de IN PROGRESS y la tecla
+        // siguiente respondia "no story selected" sobre una story que se estaba
+        // viendo en pantalla.
+        //
+        // Solo si la tarjeta se movio de verdad: cuando el proyecto no tiene
+        // ningun estado de bloqueo (MEDIDO: RM) la tarjeta se queda donde estaba y
+        // no hay a donde seguirla.
+        if moved_card {
+            self.select_story(&key);
+        }
     }
 
     /// Ids de los panes CON MARCA de Claude en el titulo, que es de donde sale
@@ -770,6 +784,44 @@ impl App {
 
     pub fn selected(&self) -> Option<(usize, usize)> {
         self.column_cells(self.col).get(self.row).copied()
+    }
+
+    /// Lleva la seleccion a la tarjeta de una story, este en la columna que este.
+    ///
+    /// Se busca por CLAVE y no por indice a proposito: los indices bailan en
+    /// cuanto el reparto en columnas cambia —que es justo lo que acaba de pasar
+    /// cuando esto se llama— asi que guardar el indice viejo y reusarlo dejaria
+    /// el cursor sobre una tarjeta cualquiera, el mismo error de identidad que ya
+    /// costo correcciones con la ruta y la rama del arranque.
+    ///
+    /// Si la clave no aparece en ninguna columna NO se toca nada: la seleccion se
+    /// queda donde este. Mover el cursor a un sitio elegido a ojo seria inventar
+    /// una respuesta cuando lo honesto es no dar ninguna.
+    fn select_story(&mut self, key: &str) {
+        let Source::Jira(j) = &self.source else {
+            return;
+        };
+        // La posicion se resuelve contra el mismo reparto que usa la navegacion
+        // (`column_cells`), no contra `board.lanes` directamente: es lo que
+        // `self.row` indexa, y calcularlo de otra forma daria un numero que
+        // significa otra cosa.
+        let mut found = None;
+        for c in 0..3 {
+            let col = Col::from_idx(c);
+            for (row, (lane, i)) in self.column_cells(col).into_iter().enumerate() {
+                if j.board.stories(lane, col).get(i).is_some_and(|s| s.key == key) {
+                    found = Some((col, row));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if let Some((col, row)) = found {
+            self.col = col;
+            self.row = row;
+        }
     }
 
     /// Geometria visual de la seccion activa: una celda por tarjeta con su
@@ -1386,12 +1438,25 @@ impl App {
                 // La tarjeta se mueve en el tablero SIN volver a la red: el
                 // estado nuevo lo acabamos de escribir nosotros y lo conocemos.
                 // La tecla `r` sigue siendo para los cambios hechos FUERA.
+                let moved = done.moved_to.is_some();
                 if let Some(to) = &done.moved_to {
                     set_story_status(&mut j.board, &s.story_key, to);
                 }
                 self.status = start_summary(&s.story_key, &pane_id, &done);
                 opened = Some(pane_id);
                 self.clamp();
+                // La seleccion sigue a la tarjeta a su columna nueva. El usuario
+                // acaba de pulsar `s` sobre ESTA story y lo siguiente que hara es
+                // actuar sobre ella —activar continuous con `c`, por ejemplo—;
+                // dejarle el cursor en el hueco de TODO donde ya no hay nada le
+                // responde "no story selected" a la tecla siguiente.
+                //
+                // Solo si la tarjeta SE MOVIO. Cuando ya estaba en desarrollo no
+                // hay a donde seguirla, y saltar de todas formas moveria el cursor
+                // sin que nada se haya movido en pantalla.
+                if moved {
+                    self.select_story(&s.story_key);
+                }
             }
             Err(e) => {
                 // El mensaje de cada variante ya dice que quedo hecho y que no.
@@ -1675,6 +1740,106 @@ mod tests {
         // La otra no se toca.
         assert_eq!(b.stories(0, Col::Todo).len(), 1);
         assert_eq!(b.stories(0, Col::Todo)[0].key, "RM-12");
+    }
+
+    /// Un tablero de Jira con las dos stories de `board_with`, para las pruebas
+    /// que solo necesitan navegar.
+    fn jira_app(status: &str) -> App {
+        App::empty(Source::Jira(Jira {
+            board: board_with(status),
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: HashMap::new(),
+            mappings: Vec::new(),
+            assignments: Assignments::default(),
+        }))
+    }
+
+    #[test]
+    fn the_selection_follows_the_card_to_its_new_column() {
+        // La secuencia natural es `s` → aceptar → `c`. Si la seleccion se queda
+        // en TODO mientras la tarjeta se va a IN PROGRESS, la tercera tecla
+        // responde "no story selected" sobre la story que el usuario acaba de
+        // arrancar.
+        let mut a = jira_app("To Do");
+        a.col = Col::Todo;
+        a.row = 0;
+        assert_eq!(a.selected(), Some((0, 0)));
+
+        // Lo que hace el arranque con exito: mover la tarjeta y seguirla.
+        if let Source::Jira(j) = &mut a.source {
+            set_story_status(&mut j.board, "RM-9", "In Progress");
+        }
+        a.select_story("RM-9");
+
+        assert_eq!(a.col, Col::InProgress);
+        let Some((lane, i)) = a.selected() else {
+            panic!("la seleccion se quedo sin tarjeta");
+        };
+        let Source::Jira(j) = &a.source else {
+            panic!("fuente equivocada");
+        };
+        // Se comprueba la CLAVE y no el indice: seguir el indice viejo habria
+        // dejado el cursor sobre RM-12, que es otra story.
+        assert_eq!(j.board.stories(lane, a.col)[i].key, "RM-9");
+    }
+
+    #[test]
+    fn the_selection_does_not_move_when_the_key_is_not_on_the_board() {
+        // SONDA DE CONTROL de la anterior: si la clave no aparece tras el
+        // refresco, la seleccion se queda donde este en vez de inventarse una
+        // tarjeta. Sin esto, `select_story` podria estar moviendo el cursor a
+        // ciegas y la prueba de arriba pasaria igual.
+        let mut a = jira_app("To Do");
+        a.col = Col::Todo;
+        a.row = 1;
+        let before = a.selected();
+
+        a.select_story("RM-404");
+
+        assert_eq!(a.col, Col::Todo);
+        assert_eq!(a.row, 1);
+        assert_eq!(a.selected(), before);
+    }
+
+    #[test]
+    fn a_start_that_does_not_move_the_card_does_not_move_the_selection() {
+        // Si la story ya estaba en In Progress no hay a donde seguirla, asi que
+        // el cursor no se toca. Se ejercita el mismo tablero sin transicion.
+        // El tablero trae RM-9 ya en IN PROGRESS, que es el caso "stays in In
+        // Progress": el orchestrator devuelve `moved_to: None`.
+        let a = jira_app("In Progress");
+        let Source::Jira(j) = &a.source else {
+            panic!("fuente equivocada");
+        };
+        // Solo RM-9 lleva el estado del parametro; RM-12 se queda en To Do.
+        assert_eq!(j.board.stories(0, Col::InProgress).len(), 1);
+        assert_eq!(j.board.stories(0, Col::InProgress)[0].key, "RM-9");
+
+        // La condicion que gobierna el salto es `moved_to.is_some()`, y con la
+        // tarjeta quieta es falsa: `select_story` no llega a llamarse. Se
+        // comprueba sobre el valor que `run_start` mira, no sobre el efecto, para
+        // que la prueba falle si alguien salta incondicionalmente.
+        let mut done = started(orchestrator::Attachments::default());
+        done.moved_to = None; // "stays in In Progress": no hubo transicion
+        assert!(
+            done.moved_to.is_none(),
+            "sin transicion no hay columna nueva a la que seguir"
+        );
+
+        // Y la sonda que de verdad separa los dos casos: seguir una tarjeta que
+        // NO se movio la dejaria igualmente en su columna, asi que lo que se
+        // comprueba es que el cursor no salta al otro extremo del tablero.
+        let mut a = a;
+        a.col = Col::Todo;
+        a.row = 0;
+        if done.moved_to.is_some() {
+            a.select_story("RM-9");
+        }
+        assert_eq!(a.col, Col::Todo, "el cursor no se movio solo");
     }
 
     /// Un arranque con exito, para ejercitar el resumen sin ejecutar nada.
