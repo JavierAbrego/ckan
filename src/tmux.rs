@@ -64,6 +64,15 @@ const SIGNAL_HEREDOC_TAG: &str = "CKAN_SIGNAL_EOF";
 /// equipo si la sesion se callo o si el motivo se perdio por el camino.
 pub const GENERIC_REASON: &str = "the session signalled it is blocked";
 
+/// El hueco que el comando de `blocked` le deja a la sesion para que escriba el
+/// motivo.
+///
+/// Constante y al principio del modulo, no un literal repetido: lo PONE
+/// `signal_cmd` y lo tiene que RECONOCER `clean_reason`, y si las dos cadenas se
+/// separaran el filtro dejaria de filtrar sin que nada lo dijera. Un test
+/// genera el comando de verdad y lo vuelve a parsear para blindar ese enganche.
+const REASON_PLACEHOLDER: &str = "<aqui, en una linea, que necesitas de mi>";
+
 /// Lo que una sesion puede senalizar para cerrar el modo continuous.
 ///
 /// `Blocked` lleva el motivo DENTRO y `Done` no, y la asimetria es deliberada:
@@ -132,9 +141,16 @@ pub fn read_signal(pane_id: &str) -> Option<Signal> {
 /// directorio de senales del usuario.
 fn parse_signal(raw: &str) -> Option<Signal> {
     let mut parts = raw.splitn(2, '\n');
-    let verb = parts.next().unwrap_or("").trim();
+    // El verbo se compara SIN mayusculas, igual que ya se comparaba sin espacios
+    // de sobra. Lo escribe una sesion de Claude en lenguaje natural y `Blocked`
+    // con mayuscula es una forma tan probable como la otra; con la comparacion
+    // exacta esa senal se ignoraba entera, o sea que el modo seguia encendido y
+    // la sesion seguia recibiendo nudges — el fallo original que esta feature
+    // existe para eliminar. El `trim` ya estaba y esto no: era una
+    // inconsistencia, no una decision.
+    let verb = parts.next().unwrap_or("").trim().to_lowercase();
     let rest = parts.next().unwrap_or("");
-    match verb {
+    match verb.as_str() {
         "done" => Some(Signal::Done),
         "blocked" => Some(Signal::Blocked {
             reason: clean_reason(rest),
@@ -154,11 +170,18 @@ fn parse_signal(raw: &str) -> Option<Signal> {
 /// El recorte es en frontera de CARACTER aunque el tope sea en bytes, mismo
 /// criterio que `jira::flatten_adf`: cortar a medias un acento o un ideograma
 /// daria una cadena que no es UTF-8 valido.
+///
+/// La linea que sigue siendo el HUECO SIN RELLENAR se descarta. El comando se lo
+/// damos hecho a la sesion, asi que ejecutarlo sin editar la linea de en medio
+/// es el fallo de copiar y pegar mas natural que hay, y publicarla dejaria en
+/// Jira un comentario firmado por ckan que no dice nada. Descartada aqui, el
+/// motivo queda vacio y `app.rs` lo rellena con `GENERIC_REASON`, que al menos
+/// dice algo cierto: que la sesion senalizo un bloqueo sin explicarlo.
 fn clean_reason(raw: &str) -> String {
     let joined = raw
         .lines()
         .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && *l != REASON_PLACEHOLDER)
         .collect::<Vec<_>>()
         .join(" ");
     if joined.len() <= MAX_REASON_BYTES {
@@ -194,10 +217,11 @@ pub fn signal_cmd(pane_id: &str, sig: &Signal) -> String {
             path = signal_path(pane_id).display(),
         ),
         Signal::Blocked { .. } => format!(
-            "mkdir -p {dir} && cat > {path} <<'{tag}'\nblocked\n<aqui, en una linea, que necesitas de mi>\n{tag}",
+            "mkdir -p {dir} && cat > {path} <<'{tag}'\nblocked\n{hole}\n{tag}",
             dir = signal_dir().display(),
             path = signal_path(pane_id).display(),
             tag = SIGNAL_HEREDOC_TAG,
+            hole = REASON_PLACEHOLDER,
         ),
     }
 }
@@ -516,6 +540,84 @@ mod tests {
             Some(Signal::Blocked {
                 reason: "primera segunda".into()
             })
+        );
+    }
+
+    #[test]
+    fn the_verb_is_read_whatever_case_the_session_wrote_it_in() {
+        // El verbo lo escribe una sesion de Claude, que redacta en lenguaje
+        // natural: `Blocked` con mayuscula es tan probable como `blocked`. Con
+        // la comparacion exacta esa senal se ignoraba entera, el modo seguia
+        // encendido y la sesion seguia recibiendo nudges — el fallo original que
+        // esta feature existe para eliminar. El `trim` ya estaba, asi que
+        // `"  blocked  "` si funcionaba: era una inconsistencia, no una
+        // decision.
+        assert_eq!(
+            parse_signal("Blocked\nfalta la API key\n"),
+            Some(Signal::Blocked {
+                reason: "falta la API key".into()
+            })
+        );
+        assert_eq!(parse_signal("DONE\n"), Some(Signal::Done));
+        assert_eq!(parse_signal("Done"), Some(Signal::Done));
+        assert_eq!(
+            parse_signal("  BLOCKED  \nfalta algo"),
+            Some(Signal::Blocked {
+                reason: "falta algo".into()
+            })
+        );
+    }
+
+    #[test]
+    fn the_placeholder_nobody_replaced_never_reaches_jira() {
+        // El comando se lo damos hecho a la sesion, asi que ejecutarlo SIN
+        // editar la linea de en medio es el fallo de copiar y pegar mas natural
+        // que hay. Publicarlo dejaria en la tarjeta un comentario firmado por
+        // ckan que no dice nada. Cae a motivo vacio, y `app.rs` lo rellena con
+        // el texto generico, que al menos es cierto.
+        assert_eq!(
+            parse_signal(&format!("blocked\n{}\n", REASON_PLACEHOLDER)),
+            Some(Signal::Blocked {
+                reason: String::new()
+            })
+        );
+        // Y si la sesion escribio el motivo DEBAJO sin borrar el hueco, lo que
+        // se publica es el motivo: descartar la linea buena por culpa de la
+        // otra seria perder informacion del usuario en silencio.
+        assert_eq!(
+            parse_signal(&format!(
+                "blocked\n{}\nnecesito la API key de Stripe\n",
+                REASON_PLACEHOLDER
+            )),
+            Some(Signal::Blocked {
+                reason: "necesito la API key de Stripe".into()
+            })
+        );
+    }
+
+    #[test]
+    fn the_command_we_hand_out_is_the_one_the_filter_recognises() {
+        // El enganche entre las dos mitades. Si el texto del hueco cambiara en
+        // `signal_cmd` y no en el filtro, este dejaria de filtrar sin que nada
+        // lo dijera y el comentario vacio volveria. El comando REAL se genera
+        // aqui en vez de escribirse a mano, que es lo que hace que la prueba
+        // mida el enganche y no una copia.
+        let cmd = signal_cmd("%17", &Signal::Blocked { reason: String::new() });
+        assert!(cmd.contains(REASON_PLACEHOLDER), "{}", cmd);
+        // Y el fichero que ese comando escribe, leido tal cual, no publica nada.
+        let written = cmd
+            .split_once(&format!("<<'{}'\n", SIGNAL_HEREDOC_TAG))
+            .map(|(_, rest)| rest)
+            .and_then(|rest| rest.split_once(&format!("\n{}", SIGNAL_HEREDOC_TAG)))
+            .map(|(body, _)| body.to_string())
+            .expect("el comando lleva un heredoc");
+        assert_eq!(
+            parse_signal(&written),
+            Some(Signal::Blocked {
+                reason: String::new()
+            }),
+            "el comando sin editar no puede producir un motivo: {}",
+            written
         );
     }
 
