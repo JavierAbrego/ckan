@@ -51,7 +51,12 @@ const ORPHAN_TAIL: &str = " restarts";
 /// Marca de una sesion viva que aun no ha pintado estado en su titulo. Vive
 /// junto a la pista huerfana y por el mismo motivo: es el texto que sale en su
 /// lugar, y tiene que caber en la misma seccion estrecha.
-const SILENT_MARK: &str = "· session starting";
+///
+/// Dice "open" y no "starting" porque eso es TODO lo que se sabe: el pane existe
+/// y no tiene marca en el titulo. Arrancar es solo el caso comun; un pane que
+/// perdio la marca —o uno donde el usuario salio de Claude a la shell— seguiria
+/// aqui indefinidamente, y "starting" estaria mintiendo todo ese rato.
+const SILENT_MARK: &str = "· session open";
 
 /// Ancho de la seccion mas estrecha que llega a dibujarse, en columnas.
 ///
@@ -1333,13 +1338,29 @@ mod tests {
     /// La marca de la sesion que aun no ha pintado estado sale en el MISMO sitio
     /// que la pista huerfana, asi que tiene el mismo presupuesto.
     #[test]
-    fn the_starting_session_mark_fits_in_the_narrowest_section() {
+    fn the_silent_session_mark_fits_in_the_narrowest_section() {
         let budget = NARROWEST_SECTION - 2;
         assert!(
             columns(SILENT_MARK) <= budget,
             "la marca mide {} columnas y solo caben {}",
             columns(SILENT_MARK),
             budget
+        );
+    }
+
+    /// La marca de `Silent` no puede afirmar que la sesion arranca.
+    ///
+    /// `Silent` significa exactamente "el pane existe y su titulo no lleva
+    /// marca". Arrancar es la causa comun, no la unica: un pane que perdio la
+    /// marca, o uno donde el usuario salio de Claude a la shell, se queda en
+    /// este caso para siempre, y "session starting" lo estaria anunciando como
+    /// recien nacido indefinidamente.
+    #[test]
+    fn the_silent_mark_claims_existence_and_nothing_more() {
+        assert!(
+            !SILENT_MARK.contains("starting"),
+            "la marca de Silent afirma que arranca, y eso no se sabe: {}",
+            SILENT_MARK
         );
     }
 
