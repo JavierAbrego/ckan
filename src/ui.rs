@@ -40,6 +40,29 @@ const LANE_COLORS: [Color; N_LANES] = [
 /// Una nota mas vieja que esto ya no es de fiar: la marcamos.
 const STALE_SECS: u64 = 3600;
 
+// Pista de la tarjeta huerfana (en desarrollo y sin pane), partida en tres
+// trozos solo para poder resaltar la tecla. Va aqui, y no incrustada en
+// `pane_mark`, porque su longitud es un supuesto fragil: tiene que caber en la
+// seccion mas estrecha que dibujamos.
+const ORPHAN_MARK: &str = "· no pane";
+const ORPHAN_KEY: &str = " · s";
+const ORPHAN_TAIL: &str = " restarts";
+
+/// Ancho de la seccion mas estrecha que llega a dibujarse, en columnas.
+///
+/// A 80x24, que es el minimo que soportamos y el tamano tipico de un pane de
+/// tmux, la cadena de recortes es: terminal 80 → outer block 78 → lane block 76
+/// → un tercio por seccion = 25. La tarjeta gasta 2 columnas en la barra
+/// lateral y su espacio, asi que al texto le quedan 23. Si la pista no cabe ahi
+/// se corta a media palabra, que es peor que no decirla.
+///
+/// Solo lo usan las pruebas: el dibujado recibe el ancho real del `Layout`, y
+/// cablearlo aqui seria duplicar una medida que ya existe. Vive de todos modos
+/// porque es el supuesto que hace corta a la pista, y un test lo comprueba
+/// contra el `Layout` de verdad para que no se quede obsoleto.
+#[cfg(test)]
+const NARROWEST_SECTION: usize = 25;
+
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
 
@@ -670,7 +693,12 @@ fn story_card(
     // Marca del pane: la informacion que da valor a ckan hoy (saber de un
     // vistazo que sesion te necesita) y que no se puede perder ahora que las
     // columnas las ocupa el workflow de Jira.
-    out.push(Line::from(pane_mark(app, &s.key, sel, color)));
+    //
+    // El dato de "este estado ya es de desarrollo" se calcula AQUI, donde esta
+    // la story, y se le pasa hecho a `pane_mark`: dibujar no es sitio para
+    // decidir nada sobre el workflow.
+    let dev = crate::orchestrator::is_dev_state(&s.status);
+    out.push(Line::from(pane_mark(app, &s.key, dev, sel, color)));
     out.push(Line::from(""));
     out
 }
@@ -690,7 +718,15 @@ fn status_color(col: Col) -> Color {
 /// "no pane yet" no es un fallo: significa que esa story no tiene trabajo en
 /// marcha todavia, y se dice tal cual en vez de dejar la linea en blanco, que
 /// pareceria un dato que falta. Es ademas la invitacion a pulsar `s`.
-fn pane_mark(app: &App, key: &str, sel: bool, color: Color) -> Vec<Span<'static>> {
+///
+/// `dev` dice si el estado de la story ya es de desarrollo. Sin pane y en un
+/// estado de desarrollo la tarjeta esta huerfana: alguien rechazo el dialogo de
+/// confianza o cerro el pane, y Jira se quedo movido. Ese caso lleva la pista de
+/// `s` PEGADA A LA TARJETA y no solo en la ayuda, porque la ayuda se trunca a
+/// 80x24 y ckan vive dentro de tmux, donde los panes son estrechos. En `To Do`
+/// no tener pane es lo normal y no se dice nada: convertir el caso corriente en
+/// un aviso quitaria valor al aviso de verdad.
+fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Span<'static>> {
     let mut out = vec![bar(sel, color), Span::raw(" ")];
     match app.pane_for_story(key) {
         Some(p) if app.store.is_blocked(&p.id) => out.push(Span::styled(
@@ -716,6 +752,18 @@ fn pane_mark(app: &App, key: &str, sel: bool, color: Color) -> Vec<Span<'static>
                 format!("  {}", p.loc),
                 Style::default().fg(FAINT),
             ));
+        }
+        // Sin pane y ya en desarrollo: la tarjeta esta huerfana y `s` la
+        // re-arranca sin volver a mover nada en Jira.
+        None if dev => {
+            out.push(Span::styled(ORPHAN_MARK, Style::default().fg(Color::Yellow)));
+            out.push(Span::styled(
+                ORPHAN_KEY,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            out.push(Span::styled(ORPHAN_TAIL, Style::default().fg(Color::Yellow)));
         }
         None => out.push(Span::styled(
             "· no pane yet",
@@ -781,13 +829,14 @@ const JIRA_HELP: &str = "\
      2. a tmux pane with a Claude session inside it
      3. the card moves to the in-progress state
 
-   A card in progress with 'no pane yet' is normal, not a
+   A card in progress marked 'no pane' is normal, not a
    bug: it moves in step 3 because the pane opened, so if
    the session inside it does not survive (you declined
    Claude's trust prompt, or closed the pane) the card
    stays in progress with nothing running. Press s on it
    to open a new session: it is already in progress, so
-   the card is not moved again.
+   the card is not moved again. The card says so itself,
+   so you do not need this page to get out of it.
 
    The order is not arbitrary: a worktree can be removed and
    a pane killed, but a Jira transition leaves a permanent
@@ -1224,4 +1273,49 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
    record since when a pane has been in its state, so on open
    they all start at zero.";
     f.render_widget(Paragraph::new(t), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La pista de la tarjeta huerfana tiene que caber ENTERA en la seccion mas
+    /// estrecha que dibujamos. Es la prueba que faltaba: el parrafo que la ayuda
+    /// dedicaba a este mismo estado se truncaba a 80x24 y a 100x30, asi que no
+    /// existia para quien mas probable era que se topase con el.
+    #[test]
+    fn the_orphan_hint_fits_in_the_narrowest_section() {
+        let hint: String = format!("{}{}{}", ORPHAN_MARK, ORPHAN_KEY, ORPHAN_TAIL);
+        // 2 columnas se las come la barra lateral de la tarjeta y su espacio.
+        let budget = NARROWEST_SECTION - 2;
+        assert!(
+            hint.chars().count() <= budget,
+            "la pista mide {} y solo caben {}",
+            hint.chars().count(),
+            budget
+        );
+    }
+
+    /// Sonda de control de la prueba anterior: si la medida no estuviera
+    /// mirando, un texto obviamente largo tambien pasaria.
+    #[test]
+    fn the_width_check_rejects_a_hint_that_does_not_fit() {
+        let too_long = "· no pane · press s to restart this story";
+        assert!(too_long.chars().count() > NARROWEST_SECTION - 2);
+    }
+
+    /// El ancho de la seccion mas estrecha no es un numero inventado: sale de la
+    /// misma cadena de `Layout` que usa el dibujado, a 80 columnas.
+    #[test]
+    fn the_narrowest_section_is_what_the_layout_really_gives_at_80_columns() {
+        let inner_lane = 80u16 - 2 - 2;
+        let sec = col_areas(Rect {
+            x: 0,
+            y: 0,
+            width: inner_lane,
+            height: 1,
+        });
+        let narrowest = sec.iter().map(|r| r.width).min().unwrap_or(0);
+        assert_eq!(narrowest as usize, NARROWEST_SECTION);
+    }
 }
