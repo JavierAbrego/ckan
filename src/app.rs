@@ -186,10 +186,10 @@ pub struct App {
     /// Hay un arranque aceptado y sin ejecutar.
     ///
     /// Mismo motivo que `jira_reload_pending`: el arranque bloquea el bucle unos
-    /// segundos (la espera medida a que Claude arranque antes de escribirle el
-    /// contexto), y `main.rs` lo sirve DESPUES de pintar el aviso, para que el
-    /// usuario vea "starting RM-9…" en vez de una interfaz congelada sin
-    /// explicacion.
+    /// segundos por la red (bajar los adjuntos y mover la tarjeta son dos idas a
+    /// Jira) y por git (crear el worktree), y `main.rs` lo sirve DESPUES de
+    /// pintar el aviso, para que el usuario vea "starting RM-9…" en vez de una
+    /// interfaz congelada sin explicacion.
     pub start_pending: Option<Start>,
 }
 
