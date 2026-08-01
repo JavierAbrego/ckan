@@ -1531,8 +1531,17 @@ struct Blocked {
 /// "blocked" a secas no distingue una tarjeta movida de una que se quedo donde
 /// estaba. Y cuando algo no se hizo se dice POR QUE, que es lo que permite
 /// arreglarlo.
+///
+/// EL MOTIVO VA AL FINAL, detras de lo que ckan hizo. Es lo unico de longitud
+/// libre —lo redacta Claude y el tope son 2 KB— y la barra de estado son 78
+/// columnas: puesto delante, empujaba fuera de pantalla justo la parte que el
+/// usuario tiene que leer. MEDIDO a 80x24 con un motivo corriente: el mensaje
+/// media 147 columnas y "card NOT moved" no se veia, o sea que en el unico caso
+/// donde ckan avisa de que la tarjeta sigue donde estaba, el aviso no existia.
+/// El motivo ademas ya viaja al comentario de Jira, asi que cortarse aqui no lo
+/// pierde; "card NOT moved" solo se dice aqui.
 fn block_summary(key: &str, b: &Blocked, done: &orchestrator::BlockedStory) -> String {
-    let mut msg = format!("{} blocked · {} · {}", key, b.loc, b.reason);
+    let mut msg = format!("{} blocked · {}", key, b.loc);
     match &done.moved_to {
         Some(to) => msg.push_str(&format!(" · card moved to {}", to)),
         None => match &done.move_failed {
@@ -1546,6 +1555,7 @@ fn block_summary(key: &str, b: &Blocked, done: &orchestrator::BlockedStory) -> S
         Some(why) => msg.push_str(&format!(" · comment NOT written: {}", why)),
         None => msg.push_str(" · comment written"),
     }
+    msg.push_str(&format!(" · {}", b.reason));
     msg
 }
 
@@ -2069,6 +2079,36 @@ mod tests {
         let b = blocked_at("0:2.1", raw);
         let msg = block_summary("VT-3", &b, &orchestrator::BlockedStory::default());
         assert!(msg.contains(raw), "{}", msg);
+    }
+
+    #[test]
+    fn what_ckan_did_is_readable_before_the_reason_runs_off_the_screen() {
+        // UN FALLO ENCONTRADO EJECUTANDO, a 80x24. El motivo iba DELANTE, y como
+        // es lo unico de longitud libre (lo redacta Claude, tope 2 KB) empujaba
+        // "card NOT moved" fuera de la barra: MEDIDO, 147 columnas de mensaje
+        // para 78 de pantalla. Justo en el caso donde ckan avisa de que la
+        // tarjeta NO se movio, el aviso no se renderizaba — y un texto que no se
+        // renderiza no existe.
+        let long = "necesito la API key de Stripe porque el pago falla en produccion \
+                    y sin ella no puedo reproducir el error del checkout";
+        let b = blocked_at("0:2.1", long);
+        let done = orchestrator::BlockedStory {
+            moved_to: None,
+            move_failed: Some("no blocked-like state available".into()),
+            comment_failed: None,
+        };
+        let msg = block_summary("RM-9", &b, &done);
+        // Lo que ckan hizo cabe en la barra: se mide en COLUMNAS, no en bytes.
+        let head = msg.split(" · ").take(3).collect::<Vec<_>>().join(" · ");
+        assert!(head.chars().count() <= 78, "{} ({})", head, head.len());
+        assert!(head.contains("card NOT moved"), "{}", head);
+        // Y el motivo sigue estando, detras: no se pierde, solo deja de tapar.
+        assert!(msg.contains(long), "{}", msg);
+        assert!(
+            msg.find("card NOT moved") < msg.find(long),
+            "el motivo tiene que ir DETRAS de lo que se hizo: {}",
+            msg
+        );
     }
 
     #[test]
