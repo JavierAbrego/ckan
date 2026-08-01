@@ -1054,6 +1054,17 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
         format!("{}  →  first of: {}", s.status, s.target)
     };
 
+    // Cuando el worktree que se reutiliza no esta en la rama de su slug, se dice
+    // aqui: el usuario esta retomando un worktree que no esta donde esperaba, y
+    // eso hay que saberlo ANTES de aceptar, no despues de que Claude arranque.
+    let mut branch_line = vec![label("branch"), value(s.branch.clone())];
+    if s.branch != s.nominal_branch {
+        branch_line.push(Span::styled(
+            format!("  (existing worktree, not {})", s.nominal_branch),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+
     let lines = vec![
         Line::from(vec![
             label("story"),
@@ -1061,7 +1072,7 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
         ]),
         Line::from(""),
         Line::from(vec![label("worktree"), value(s.worktree_path.display().to_string())]),
-        Line::from(vec![label("branch"), value(s.branch.clone())]),
+        Line::from(branch_line),
         Line::from(vec![label("card"), value(card)]),
         Line::from(""),
         Line::from(Span::styled(

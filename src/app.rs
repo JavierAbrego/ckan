@@ -130,7 +130,13 @@ pub struct Start {
     pub project_key: String,
     pub repo: PathBuf,
     pub worktree_path: PathBuf,
+    /// La rama en la que se va a trabajar de verdad. En un worktree que ya
+    /// existe es la SUYA, que puede no ser `feat/<slug>`.
     pub branch: String,
+    /// La rama que le tocaria por su slug. Solo para poder avisar cuando la real
+    /// no es esa: es lo que el usuario querra saber ANTES de aceptar, porque
+    /// significa que esta retomando un worktree que no esta donde esperaba.
+    pub nominal_branch: String,
     /// Estado destino, para poder ensenarlo antes de aceptar.
     pub target: String,
 }
@@ -166,6 +172,14 @@ pub struct App {
     /// de una interfaz congelada sin explicacion. Ademas el HTTP se queda en
     /// `main.rs`, que es de donde no puede salir.
     pub jira_reload_pending: bool,
+    /// Hay un arranque aceptado y sin ejecutar.
+    ///
+    /// Mismo motivo que `jira_reload_pending`: el arranque bloquea el bucle unos
+    /// segundos (la espera medida a que Claude arranque antes de escribirle el
+    /// contexto), y `main.rs` lo sirve DESPUES de pintar el aviso, para que el
+    /// usuario vea "starting RM-9…" en vez de una interfaz congelada sin
+    /// explicacion.
+    pub start_pending: Option<Start>,
 }
 
 impl App {
@@ -201,6 +215,7 @@ impl App {
             should_quit: false,
             section_cols: 1,
             jira_reload_pending: false,
+            start_pending: None,
         }
     }
 
@@ -979,16 +994,35 @@ impl App {
                 return;
             }
         };
+        let worktree_path = crate::worktree::path_for_slug(&main, &slug);
+        let nominal_branch = crate::worktree::branch_for_slug(&slug);
+        // La rama tambien sale de git y no del slug: si el worktree ya existe y
+        // el usuario lo dejo en otra rama, ahi es donde va a arrancar Claude, y
+        // ensenar la nominal seria prometer algo que no ocurre.
+        let branch = crate::worktree::branch_preview(&repo, &worktree_path, &nominal_branch);
         self.mode = Mode::StartConfirm(Start {
             story_key: story.key.clone(),
             summary: story.summary.clone(),
             status: story.status.clone(),
             project_key,
-            worktree_path: crate::worktree::path_for_slug(&main, &slug),
-            branch: crate::worktree::branch_for_slug(&slug),
+            worktree_path,
+            branch,
+            nominal_branch,
             repo,
             target: orchestrator::dev_state_label(),
         });
+    }
+
+    /// Acepta el arranque, pero NO lo ejecuta: lo deja pedido y pone el aviso.
+    ///
+    /// La ejecucion la sirve `main.rs`, igual que la recarga de Jira y por el
+    /// mismo motivo: arrancar bloquea el bucle unos segundos, y sin pintar antes
+    /// el aviso la interfaz se queda muda y parece colgada justo cuando el
+    /// usuario acaba de pulsar `y`.
+    pub fn confirm_start(&mut self, s: Start) {
+        self.mode = Mode::Board;
+        self.status = format!("starting {}…", s.story_key);
+        self.start_pending = Some(s);
     }
 
     /// Ejecuta el arranque ya confirmado.
@@ -996,8 +1030,7 @@ impl App {
     /// La secuencia entera vive en `orchestrator.rs`; aqui solo se le pasa lo
     /// que necesita y se traduce el resultado a estado de la aplicacion:
     /// registro en disco, tarjeta movida en el modelo en memoria, y mensaje.
-    pub fn confirm_start(&mut self, s: Start) {
-        self.mode = Mode::Board;
+    pub fn run_start(&mut self, s: Start) {
         let Source::Jira(j) = &mut self.source else {
             return;
         };
@@ -1144,6 +1177,41 @@ mod tests {
                 ],
             )],
         }
+    }
+
+    #[test]
+    fn accepting_a_start_leaves_a_notice_on_screen_before_anything_blocks() {
+        // El hallazgo A2: el arranque bloquea el bucle mientras espera a que
+        // Claude arranque, y sin aviso la interfaz parecia colgada. `y` solo
+        // deja el arranque PEDIDO y pone el texto; ejecutar es cosa de `main.rs`,
+        // que dibuja antes. Si esto volviera a ejecutar aqui, el aviso no se
+        // veria nunca.
+        let mut a = App::empty(Source::Jira(Jira {
+            board: board_with("To Do"),
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: HashMap::new(),
+            mappings: Vec::new(),
+            assignments: Assignments::default(),
+        }));
+        a.confirm_start(Start {
+            story_key: "RM-9".into(),
+            summary: "Arreglar el reproductor".into(),
+            status: "To Do".into(),
+            project_key: "RM".into(),
+            repo: PathBuf::from("/nope"),
+            worktree_path: PathBuf::from("/nope-rm-9"),
+            branch: "feat/rm-9".into(),
+            nominal_branch: "feat/rm-9".into(),
+            target: "In Progress".into(),
+        });
+        assert!(a.status.contains("RM-9"));
+        assert!(a.status.contains("starting"));
+        assert!(a.start_pending.is_some());
+        assert!(matches!(a.mode, Mode::Board));
     }
 
     #[test]

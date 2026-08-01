@@ -29,6 +29,9 @@ const MAIN_BRANCH_FALLBACKS: &[&str] = &["main", "master"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worktree {
     pub path: PathBuf,
+    /// La rama en la que el worktree esta DE VERDAD, que en uno reutilizado
+    /// puede no ser `feat/<slug>`. Es la que se ensena y la que se guarda en el
+    /// registro, porque es la que T17 usara para limpiar.
     pub branch: String,
     /// Si ya existia antes de esta llamada. El llamante lo necesita para dos
     /// cosas distintas: contarselo al usuario, y saber que NO debe borrarlo si
@@ -149,6 +152,24 @@ pub fn path_for_slug(main_worktree: &Path, slug: &str) -> PathBuf {
     parent.join(format!("{}-{}", name, slug))
 }
 
+/// La rama que ensena la confirmacion para una ruta de worktree: la REAL si ese
+/// worktree ya existe, y la nominal si todavia hay que crearlo.
+///
+/// Existe para que la vista previa salga de la misma fuente que `ensure_for_key`
+/// usa al reutilizar. Ensenar `feat/<slug>` sobre un worktree que el usuario
+/// dejo en otra rama seria aceptar una cosa y ejecutar otra, que es el defecto
+/// que la ronda 3 ya corrigio para la RUTA.
+///
+/// Ante cualquier fallo de git se cae a la nominal: la confirmacion no es sitio
+/// para abortar por no poder leer un dato accesorio, y `ensure_for_key` volvera
+/// a preguntarlo.
+pub fn branch_preview(repo: &Path, path: &Path, nominal: &str) -> String {
+    match worktree_branch(repo, path) {
+        Ok(Some(real)) => real,
+        _ => nominal.to_string(),
+    }
+}
+
 /// Crea el worktree de una story, o devuelve el que ya hubiera.
 ///
 /// Reutilizar es deliberado y no un atajo: es el caso de RETOMAR una story que
@@ -169,10 +190,12 @@ pub fn ensure_for_key(repo: &Path, key: &str) -> Result<Worktree, WorktreeError>
     let main = main_worktree(repo)?;
     let path = path_for_slug(&main, &slug);
 
-    if worktree_exists(repo, &path)? {
+    // Si ya hay worktree ahi se reutiliza, pero con la rama en la que esta DE
+    // VERDAD y no con la nominal: ver `worktree_branch`.
+    if let Some(real) = worktree_branch(repo, &path)? {
         return Ok(Worktree {
             path,
-            branch,
+            branch: real,
             reused: true,
             branch_created: false,
         });
@@ -267,14 +290,55 @@ fn is_repo(repo: &Path) -> Result<bool, WorktreeError> {
     status_ok(repo, &["rev-parse", "--git-dir"])
 }
 
-/// Si git ya conoce un worktree en esa ruta exacta.
-fn worktree_exists(repo: &Path, path: &Path) -> Result<bool, WorktreeError> {
+/// Como se nombra la rama de un worktree que git no tiene en ninguna.
+///
+/// `HEAD` desatachado es un estado real (`git worktree add --detach`, o un
+/// checkout de un commit suelto) y no se puede callar: el registro que guarda la
+/// asignacion tiene que decir en que esta el worktree, y dejarlo con el nombre
+/// nominal seria la misma mentira que el hallazgo A1 venia a quitar.
+const DETACHED_BRANCH: &str = "(detached HEAD)";
+
+/// La rama en la que git dice que esta el worktree de esa ruta, o `None` si git
+/// no conoce ninguno ahi.
+///
+/// Devuelve la rama REAL y no la nominal a proposito: un worktree que el usuario
+/// dejo en otra rama (retomar trabajo y cambiar de rama es rutina, y el alias
+/// `wt` crea worktrees con este mismo patron de nombre) se reutiliza igual, pero
+/// anunciarlo como `feat/<slug>` mentiria en la confirmacion y meteria una rama
+/// equivocada en el registro, que es justo el dato con el que T17 limpiara.
+///
+/// Se lee del `worktree list --porcelain` que ya se estaba pidiendo, en vez de
+/// gastar otra invocacion de git en `branch --show-current`.
+fn worktree_branch(repo: &Path, path: &Path) -> Result<Option<String>, WorktreeError> {
     let out = run(repo, &["worktree", "list", "--porcelain"])?;
     let want = path.to_string_lossy();
-    Ok(out
-        .lines()
-        .filter_map(|l| l.strip_prefix("worktree "))
-        .any(|p| p == want))
+    // Los registros van separados por una linea en blanco, y la rama viene
+    // DESPUES de su `worktree`: hay que quedarse dentro del bloque que interesa.
+    let mut inside = false;
+    for line in out.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            inside = p == want;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if let Some(r) = line.strip_prefix("branch ") {
+            // `refs/heads/feat/rm-9` -> `feat/rm-9`. Si algun dia no viniera con
+            // ese prefijo, se devuelve tal cual antes que un nombre recortado.
+            return Ok(Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_string()));
+        }
+        if line.trim().is_empty() {
+            // Fin del bloque sin linea `branch`: es un HEAD desatachado.
+            return Ok(Some(DETACHED_BRANCH.to_string()));
+        }
+    }
+    // El ultimo bloque del listado puede no terminar en linea en blanco.
+    Ok(if inside {
+        Some(DETACHED_BRANCH.to_string())
+    } else {
+        None
+    })
 }
 
 /// Si existe una rama local con ese nombre.
@@ -453,6 +517,130 @@ mod tests {
     #[test]
     fn the_branch_carries_the_same_prefix_as_the_wt_script() {
         assert_eq!(branch_for_slug("rm-9"), "feat/rm-9");
+    }
+
+    /// Repo desechable con un commit, en un temporal y NUNCA en un repo del
+    /// usuario. El nombre lo da el llamante, y va bajo un directorio propio del
+    /// proceso para que dos ejecuciones simultaneas no se pisen.
+    fn scratch_repo(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("ckan-wt-tests-{}", std::process::id()));
+        let root = base.join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        // Los worktrees son hermanos del repo, asi que tambien hay que barrer lo
+        // que quedara al lado de una ejecucion anterior.
+        if let Some(parent) = root.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                let prefix = format!("{}-", name);
+                for e in entries.flatten() {
+                    if e.file_name().to_string_lossy().starts_with(&prefix) {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+        }
+        let _ = std::fs::create_dir_all(&root);
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "t"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            let _ = Command::new("git").arg("-C").arg(&root).args(&args).output();
+        }
+        root
+    }
+
+    #[test]
+    fn a_new_worktree_gets_the_branch_of_its_slug() {
+        let repo = scratch_repo("wt-new");
+        let Ok(wt) = ensure_for_key(&repo, "RM-9") else {
+            // Sin git utilizable no hay nada que comprobar; el resto de la suite
+            // ya cubre la parte pura.
+            return;
+        };
+        assert_eq!(wt.branch, "feat/rm-9");
+        assert!(!wt.reused);
+        assert!(wt.branch_created);
+        let _ = remove(&repo, &wt);
+    }
+
+    #[test]
+    fn a_reused_worktree_reports_the_branch_it_is_really_on() {
+        // El hallazgo A1: `worktree_exists` solo comparaba la RUTA, asi que un
+        // worktree al que el usuario le cambio la rama seguia anunciandose como
+        // `feat/<slug>`. Eso mentia en la confirmacion y, peor, guardaba en el
+        // registro una rama que T17 borraria por equivocacion.
+        let repo = scratch_repo("wt-moved");
+        let Ok(first) = ensure_for_key(&repo, "RM-9") else {
+            return;
+        };
+        assert_eq!(first.branch, "feat/rm-9");
+        // El usuario cambia de rama dentro del worktree, que es rutina al
+        // retomar trabajo.
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&first.path)
+            .args(["checkout", "-q", "-b", "otra-rama"])
+            .output();
+        assert!(out.map(|o| o.status.success()).unwrap_or(false));
+
+        let Ok(again) = ensure_for_key(&repo, "RM-9") else {
+            panic!("el worktree existente tendria que reutilizarse");
+        };
+        assert!(again.reused);
+        assert!(!again.branch_created);
+        assert_eq!(again.branch, "otra-rama");
+        assert_eq!(again.path, first.path);
+
+        // Y en su rama de siempre sigue diciendo la nominal: el caso normal no
+        // puede cambiar de comportamiento.
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&again.path)
+            .args(["checkout", "-q", "feat/rm-9"])
+            .output();
+        let Ok(third) = ensure_for_key(&repo, "RM-9") else {
+            panic!("el worktree existente tendria que reutilizarse");
+        };
+        assert!(third.reused);
+        assert_eq!(third.branch, "feat/rm-9");
+
+        let _ = remove(&repo, &third);
+    }
+
+
+    #[test]
+    fn a_detached_worktree_is_never_announced_as_the_nominal_branch() {
+        // Un worktree con HEAD desatachado no esta en ninguna rama. Devolver
+        // `feat/<slug>` ahi seria la misma mentira que el hallazgo A1 quitaba,
+        // asi que se nombra el estado real.
+        let repo = scratch_repo("wt-detached");
+        let path = match repo.parent() {
+            Some(p) => p.join("wt-detached-x"),
+            None => return,
+        };
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                &path.to_string_lossy(),
+                "HEAD",
+            ])
+            .output();
+        if !out.map(|o| o.status.success()).unwrap_or(false) {
+            // Sin git utilizable no hay nada que comprobar aqui.
+            return;
+        }
+        assert_eq!(
+            worktree_branch(&repo, &path).ok().flatten().as_deref(),
+            Some(DETACHED_BRANCH)
+        );
+        // Y una ruta donde git no conoce ningun worktree es "no hay", no una
+        // rama inventada: es lo que decide si se crea o se reutiliza.
+        assert_eq!(worktree_branch(&repo, Path::new("/no/such/wt")).ok().flatten(), None);
     }
 
     #[test]
