@@ -140,6 +140,15 @@ impl StateDir {
     pub fn file(&self, name: &str) -> PathBuf {
         self.dir().join(name)
     }
+
+    /// La base de la que cuelga todo, tal cual se construyo. Solo la usan los
+    /// tests, para recoger su directorio desechable al terminar: produccion
+    /// nunca borra el estado del usuario, y por eso va detras de `cfg(test)` en
+    /// vez de quedarse como API publica que nadie llama.
+    #[cfg(test)]
+    pub fn root(&self) -> &std::path::Path {
+        &self.0
+    }
 }
 
 impl Store {

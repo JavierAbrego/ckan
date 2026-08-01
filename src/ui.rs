@@ -1632,23 +1632,28 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
 mod tests {
     use super::*;
 
-    /// Un directorio de estado propio para cada `App` que se construya aqui.
+    /// Un directorio de estado VACIO para los `App` que se construyan aqui.
     ///
     /// Estos tests solo DIBUJAN y no llegan a escribir, pero `App::empty` lee el
     /// board al construirse: sin esto leerian el del usuario que ejecuta
     /// `cargo test` y mediria cada vez una cosa distinta segun lo que hubiera
-    /// dentro. Es ademas propio de cada llamada, por lo mismo que en `app.rs`:
-    /// nada compartido entre tests que corren en paralelo.
+    /// dentro.
+    ///
+    /// Es UNO solo y compartido, a diferencia del `scratch_state()` de `app.rs`,
+    /// que da uno por test: alli hace falta porque cada test ESCRIBE y dos en
+    /// paralelo se pisarian el fichero. Aqui nadie escribe nunca, asi que el
+    /// directorio esta siempre vacio y compartirlo no acopla a nadie. El nombre
+    /// va sin pid por lo mismo: cada `cargo test` reutiliza el mismo en vez de
+    /// dejar uno nuevo por ejecucion.
     fn scratch_state() -> crate::store::StateDir {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "ckan-ui-tests-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        crate::store::StateDir::at(dir)
+        use std::sync::OnceLock;
+        static DIR: OnceLock<crate::store::StateDir> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = std::env::temp_dir().join("ckan-ui-tests");
+            let _ = std::fs::create_dir_all(&dir);
+            crate::store::StateDir::at(dir)
+        })
+        .clone()
     }
 
     /// Lo que la pista ocupa EN COLUMNAS de terminal, que es la unidad en la que

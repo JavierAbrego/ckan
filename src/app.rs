@@ -2218,7 +2218,8 @@ mod tests {
         // colgada. `y` solo deja el arranque PEDIDO y pone el texto; ejecutar es
         // cosa de `main.rs`, que dibuja antes. Si esto volviera a ejecutar aqui,
         // el aviso no se veria nunca.
-        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
+        let state = scratch_state();
+        let mut a = App::empty(state.dir(), Source::Jira(Jira {
             board: board_with("To Do"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -2269,8 +2270,12 @@ mod tests {
 
     /// Un tablero de Jira con las dos stories de `board_with`, para las pruebas
     /// que solo necesitan navegar.
+    ///
+    /// Estas NO escriben, asi que les basta el directorio compartido y vacio y
+    /// no hace falta devolver un guarda: lo unico que se le pide al `StateDir`
+    /// aqui es que `App::empty` no lea el board del usuario.
     fn jira_app(status: &str) -> App {
-        App::empty(scratch_state(), Source::Jira(Jira {
+        App::empty(shared_empty_state(), Source::Jira(Jira {
             board: board_with(status),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3178,7 +3183,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // que "no se escribio nada en Jira": no habia nada que escribir. Pero SI
         // tiene que anunciarse, y con varios en el mismo refresco tampoco puede
         // pisarse — antes lo escribia el bucle y el ultimo borraba a los demas.
-        let mut a = App::empty(scratch_state(), Source::Tmux);
+        let state = scratch_state();
+        let mut a = App::empty(state.dir(), Source::Tmux);
         let b = Blocked {
             pane_id: "%99".into(),
             loc: "0:3.0".into(),
@@ -3414,8 +3420,9 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let (repo, scratch) = scratch_repo_with_worktree("start");
         let base = a_jira_that_moves_the_card();
 
+        let state = scratch_state();
         let mut a = App::empty(
-            scratch_state(),
+            state.dir(),
             Source::Jira(Jira {
                 board: board_with("To Do"),
                 client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
@@ -3570,14 +3577,15 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// Una app con la story `RM-9` en `Blocked`, su pane avisado y en
     /// continuous apagado, hablando con `base`. Pulsar `c` la reactiva, que es
     /// el camino donde vive el defecto.
-    fn app_with_blocked_card(base: &str) -> App {
+    fn app_with_blocked_card(base: &str) -> (ScratchState, App) {
         // `toggle_continuous` termina en `persist()`, que ESCRIBE en disco: por
         // eso el `App` va contra un `StateDir` desechable y PROPIO, y no contra
         // el `board.json` real del usuario. Ya no hace falta que el `pane_id`
         // sea distinto del de los tests de al lado —antes compartirlo los volvia
         // flaky entre si—, porque ahora cada uno escribe en su directorio; se
         // conserva `%77001` igualmente, que no existe en ningun tmux.
-        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
+        let state = scratch_state();
+        let mut a = App::empty(state.dir(), Source::Jira(Jira {
             board: board_with("Blocked"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: base.to_string(),
@@ -3612,7 +3620,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // produccion para seguir una tarjeta: por defecto el cursor cae en otra
         // y la tecla contestaria sobre ella, que no es lo que se mide.
         a.select_story("RM-9");
-        a
+        // El guarda va delante por lo mismo que en `jira_app_with_assignment`:
+        // asi se suelta DESPUES del `App` y el borrado no se solapa con la
+        // escritura de `persist()`, que volveria a crear el directorio.
+        (state, a)
     }
 
     #[test]
@@ -3633,7 +3644,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             )
             .into_boxed_str(),
         ));
-        let mut a = app_with_blocked_card(&base);
+        let (_state, mut a) = app_with_blocked_card(&base);
         a.toggle_continuous();
         assert!(
             a.store.is_blocked("%77001"),
@@ -3659,7 +3670,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             listener.local_addr().expect("el socket tiene direccion")
         );
         drop(listener); // el puerto queda libre: nadie escucha
-        let mut a = app_with_blocked_card(&base);
+        let (_state, mut a) = app_with_blocked_card(&base);
         a.toggle_continuous();
         assert!(
             a.store.is_blocked("%77001"),
@@ -3688,7 +3699,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             )
             .into_boxed_str(),
         ));
-        let mut a = app_with_blocked_card(&base);
+        let (_state, mut a) = app_with_blocked_card(&base);
         a.toggle_continuous();
         assert!(
             !a.store.is_blocked("%77001"),
@@ -3711,7 +3722,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // nada, porque ahi nunca hay confirmacion de Jira.
         // Aqui tambien se llega a `persist()`: el `StateDir` desechable evita
         // escribir en el board real del usuario.
-        let mut a = App::empty(scratch_state(), Source::Tmux);
+        let state = scratch_state();
+        let mut a = App::empty(state.dir(), Source::Tmux);
         a.store.continuous.clear();
         a.store.blocked.clear();
         a.tmux_answered = true;
@@ -3748,7 +3760,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // sin red. Aqui se relee el disco con `Store::load`, que es lo que hace
         // el arranque siguiente — que es exactamente lo que el usuario perdia.
         let state = scratch_state();
-        let mut a = App::empty(state.clone(), Source::Jira(Jira {
+        let mut a = App::empty(state.dir(), Source::Jira(Jira {
             board: board_with("In Progress"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3810,7 +3822,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // dejar en un directorio propio, asi que el bucle la lee por el camino
         // real.
         let state = scratch_state();
-        let mut a = App::empty(state.clone(), Source::Tmux);
+        let mut a = App::empty(state.dir(), Source::Tmux);
         a.tmux_answered = false;
         // El store se vacia primero: `App::empty` LEE el board del usuario, y un
         // test que dependiera de lo que haya ahi mediria otra cosa cada vez.
@@ -3870,7 +3882,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     fn the_registry_answers_before_the_name_heuristic() {
         // Un pane cuyo titulo menciona OTRA story. Sin registro, la heuristica
         // lo daria por bueno; con registro, la respuesta es la del registro.
-        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
+        let state = scratch_state();
+        let mut a = App::empty(state.dir(), Source::Jira(Jira {
             board: board_with("To Do"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3917,7 +3930,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     fn an_orphan_assignment_reads_as_no_pane_and_never_falls_back() {
         // Si el registro apunta a un pane muerto, la respuesta es "no hay pane".
         // Caer a la heuristica ahi solo podria devolver un pane que NO es suyo.
-        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
+        let state = scratch_state();
+        let mut a = App::empty(state.dir(), Source::Jira(Jira {
             board: board_with("To Do"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3958,7 +3972,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // que `list_claude_panes` no lo devuelve. Decidir la existencia por esa
         // lista daba la story por huerfana y la tarjeta pedia pulsar `s` sobre
         // una sesion viva: obedecerla abre un segundo pane en el mismo worktree.
-        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
+        let state = scratch_state();
+        let mut a = App::empty(state.dir(), Source::Jira(Jira {
             board: board_with("In Progress"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3995,7 +4010,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // La existencia se decide por id, pero el ESTADO que se ensena sigue
         // saliendo de la marca del titulo: para eso sirve. Un pane vivo Y con
         // marca no puede degradarse a `Silent`.
-        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
+        let state = scratch_state();
+        let mut a = App::empty(state.dir(), Source::Jira(Jira {
             board: board_with("In Progress"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -4039,7 +4055,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // la marca, y tienen que hacerlo: un pane anonimo no se puede atar a
         // ninguna story. La existencia por id solo vale con registro delante,
         // que es quien dice de quien es ese pane.
-        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
+        let state = scratch_state();
+        let mut a = App::empty(state.dir(), Source::Jira(Jira {
             board: board_with("In Progress"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -4084,7 +4101,62 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     ///
     /// El nombre lleva un contador ademas del pid porque dos tests del mismo
     /// proceso pedirian el mismo directorio si solo dependiera de el.
-    fn scratch_state() -> StateDir {
+    ///
+    /// Y se RECOGE al terminar. Uno por test en vez de uno por proceso es lo que
+    /// quita la flakiness, pero deja de ser O(1) para ser O(tests): sin borrarlos
+    /// cada `cargo test` abandona medio centenar de directorios en el temporal.
+    /// El borrado va en `Drop` y no al final de cada test para que ocurra tambien
+    /// cuando el test se pone ROJO, que es justo cuando mas se repite.
+    struct ScratchState {
+        state: StateDir,
+    }
+
+    impl ScratchState {
+        /// Una copia del `StateDir` para dar al `App`. El guarda se queda con la
+        /// suya: quien borra el directorio es el, no las copias que reparte.
+        fn dir(&self) -> StateDir {
+            self.state.clone()
+        }
+    }
+
+    impl std::ops::Deref for ScratchState {
+        type Target = StateDir;
+        fn deref(&self) -> &StateDir {
+            &self.state
+        }
+    }
+
+    impl Drop for ScratchState {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.state.root());
+        }
+    }
+
+    /// Un directorio de estado VACIO y compartido por todo el proceso, para los
+    /// tests que solo leen.
+    ///
+    /// Se puede compartir justamente porque nadie escribe dentro: sigue vacio
+    /// pase lo que pase, que es lo unico que necesitan. Los que escriben usan
+    /// `scratch_state()`, que da uno propio y lo recoge; usar este alli haria
+    /// que dos tests en paralelo se pisaran el fichero.
+    ///
+    /// El nombre es fijo y sin pid —al reves que el de `scratch_state()`— para
+    /// que cada `cargo test` REUTILICE el mismo en vez de ir dejando uno nuevo
+    /// por ejecucion. Se puede porque esta siempre vacio: no hay estado de una
+    /// pasada que pueda condicionar a la siguiente. Es la misma convencion que
+    /// `ckan-tmux-tests` en `tmux.rs`.
+    fn shared_empty_state() -> StateDir {
+        use std::sync::OnceLock;
+        static DIR: OnceLock<StateDir> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = std::env::temp_dir().join("ckan-app-tests-ro");
+            let _ = std::fs::create_dir_all(&dir);
+            StateDir::at(dir)
+        })
+        .clone()
+    }
+
+    fn scratch_state() -> ScratchState {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -4093,13 +4165,27 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             N.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::create_dir_all(&dir);
-        StateDir::at(dir)
+        ScratchState {
+            state: StateDir::at(dir),
+        }
     }
 
     /// Un tablero de Jira con una asignacion ya registrada, listo para
     /// refrescar. Los tests de abajo miden que le pasa a esa asignacion.
-    fn jira_app_with_assignment(pane_id: &str) -> App {
-        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
+    ///
+    /// Devuelve tambien el `ScratchState` porque estos tests SI escriben
+    /// (`apply_refresh` guarda el registro de asignaciones): el directorio tiene
+    /// que seguir vivo mientras dure el test, y quien lo mantiene vivo es el
+    /// guarda. Si se soltara aqui, se borraria antes de la primera escritura.
+    ///
+    /// El guarda va PRIMERO en la tupla a proposito. Los locales se sueltan en
+    /// orden inverso al que se declaran, asi que ponerlo delante hace que se
+    /// suelte DETRAS del `App`: al reves, el borrado ocurriria mientras el `App`
+    /// todavia puede escribir, y la escritura recrearia el directorio recien
+    /// borrado. Medido: asi quedaban tres directorios por cada `cargo test`.
+    fn jira_app_with_assignment(pane_id: &str) -> (ScratchState, App) {
+        let state = scratch_state();
+        let mut a = App::empty(state.dir(), Source::Jira(Jira {
             board: board_with("In Progress"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -4119,7 +4205,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 project_key: "RM".into(),
             });
         }
-        a
+        (state, a)
     }
 
     /// Cuantas asignaciones quedan en el registro.
@@ -4140,8 +4226,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // PERMANENTE: el vinculo story<->pane<->worktree no se recupera.
         //
         // `None` es "tmux no contesto". Con eso no se poda ni se olvida nada.
-        scratch_state();
-        let mut a = jira_app_with_assignment("%9999");
+        let (_state, mut a) = jira_app_with_assignment("%9999");
         a.live_panes = vec!["%9999".into()];
 
         a.apply_refresh(Vec::new(), None);
@@ -4169,8 +4254,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         //
         // `Some(vec![])` es tmux diciendo "no queda ningun pane", que es un dato
         // y no una ignorancia: ahi si se poda.
-        scratch_state();
-        let mut a = jira_app_with_assignment("%9999");
+        let (_state, mut a) = jira_app_with_assignment("%9999");
         a.live_panes = vec!["%9999".into()];
 
         a.apply_refresh(Vec::new(), Some(Vec::new()));
@@ -4191,8 +4275,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // en la lista: la story nunca volveria a pintarse huerfana y la pista de
         // `s` no saldria nunca, que es justo lo contrario de lo que arreglo la
         // ronda anterior.
-        scratch_state();
-        let mut a = jira_app_with_assignment("%100");
+        let (_state, mut a) = jira_app_with_assignment("%100");
         a.live_panes = vec!["%100".into(), "%101".into()];
 
         // tmux contesta que solo queda %101: el %100 murio.
@@ -4216,8 +4299,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // de los panes que no estan en `self.panes`, y esa lista se queda vacia
         // cuando el comando falla. Sin la bandera, guardar cualquier cambio con
         // tmux caido borraria las notas de TODAS las sesiones.
-        scratch_state();
-        let mut a = App::empty(scratch_state(), Source::Tmux);
+        let state = scratch_state();
+        let mut a = App::empty(state.dir(), Source::Tmux);
         a.store.notes.insert(
             "%9999".into(),
             crate::store::Note {
