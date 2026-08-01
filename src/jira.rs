@@ -251,20 +251,9 @@ impl Attachment {
 ///
 /// Devuelve el texto ya normalizado y si hubo que recortarlo.
 pub fn flatten_adf(doc: &serde_json::Value) -> (String, bool) {
-    let mut out = String::new();
-    walk_adf(doc, &mut out);
-    let mut text = normalize_text(&out);
-    // Un separador al final no separa nada, igual que uno al principio (que
-    // `walk_adf` ya descarta). Se quita aqui y no alli porque solo al terminar
-    // se sabe que no venia nada detras. Se repite porque un ADF puede traer
-    // varios seguidos, que es lo que deja el editor al borrar entre dos reglas.
-    while let Some(rest) = text.strip_suffix("---") {
-        if !rest.trim().is_empty() && !rest.ends_with('\n') {
-            // "algo---" no es un separador, es texto que acaba en guiones.
-            break;
-        }
-        text = rest.trim_end().to_string();
-    }
+    let mut sink = Sink::default();
+    walk_adf(doc, &mut sink);
+    let text = normalize_text(&sink.finish());
 
     if text.len() <= MAX_DESCRIPTION_BYTES {
         return (text, false);
@@ -276,11 +265,76 @@ pub fn flatten_adf(doc: &serde_json::Value) -> (String, bool) {
     (format!("{}{}", cut.trim_end(), TRUNCATED_MARK), true)
 }
 
+/// El acumulador del recorrido.
+///
+/// Es un `String` y ademas la POSICION en la que empezo el ultimo separador que
+/// emitio un nodo `rule`. Sin ese dato no se puede decidir bien si sobra:
+///
+/// Un separador final no separa nada y hay que quitarlo, pero eso NO se puede
+/// resolver mirando la cadena ya aplanada. Un `---` al final del texto puede
+/// venir de un `rule` o de un parrafo que el usuario escribio literalmente asi
+/// (que es como se teclea un separador a mano), y una vez aplanados los dos son
+/// la misma cadena. Borrar por sufijo perderia texto del usuario EN SILENCIO,
+/// que es justo lo que este aplanador existe para evitar. Por eso la decision se
+/// toma aqui, donde todavia se sabe de que nodo salio cada cosa.
+#[derive(Default)]
+struct Sink {
+    text: String,
+    /// Donde empieza el ultimo `---` puesto por un `rule`, si nada lo ha
+    /// tapado ya. `None` en cuanto se escribe cualquier otra cosa detras.
+    trailing_rule: Option<usize>,
+}
+
+impl Sink {
+    /// Anade texto que NO es un separador: lo que venga detras de una regla la
+    /// convierte en una regla que si separa, y deja de ser candidata a caer.
+    fn push(&mut self, s: &str) {
+        if !s.is_empty() {
+            self.trailing_rule = None;
+        }
+        self.text.push_str(s);
+    }
+
+    /// Marca que lo escrito a partir de `at` fue un separador de un `rule`.
+    fn mark_rule(&mut self, at: usize) {
+        self.trailing_rule = Some(at);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Si no hay nada escrito salvo espacios. Un `rule` con esto a `true` seria
+    /// un separador que no separa nada por delante.
+    fn is_blank(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+
+    /// Donde escribiria el siguiente `push`. Es la marca que necesita `rule`.
+    fn mark(&self) -> usize {
+        self.text.len()
+    }
+
+    fn ends_with(&self, s: &str) -> bool {
+        self.text.ends_with(s)
+    }
+
+    /// El texto sin el separador final, si el ultimo `---` lo puso un `rule` y
+    /// no vino nada detras. Un `---` que escribio el usuario no lleva marca y
+    /// sale intacto.
+    fn finish(self) -> String {
+        match self.trailing_rule {
+            Some(at) => self.text[..at].to_string(),
+            None => self.text,
+        }
+    }
+}
+
 /// El recorrido en si. Anade a `out` lo que cada nodo aporta.
 ///
 /// Separado de `flatten_adf` para que la normalizacion y el tope se apliquen UNA
 /// vez sobre el resultado y no en cada nivel de la recursion.
-fn walk_adf(node: &serde_json::Value, out: &mut String) {
+fn walk_adf(node: &serde_json::Value, out: &mut Sink) {
     // Un array es una lista de nodos hermanos: `content` llega asi.
     if let Some(items) = node.as_array() {
         for item in items {
@@ -303,11 +357,11 @@ fn walk_adf(node: &serde_json::Value, out: &mut String) {
     match kind {
         // --- hojas de texto ---
         "text" => {
-            out.push_str(obj.get("text").and_then(|t| t.as_str()).unwrap_or(""));
+            out.push(obj.get("text").and_then(|t| t.as_str()).unwrap_or(""));
             return;
         }
         "hardBreak" => {
-            out.push('\n');
+            out.push("\n");
             return;
         }
         // --- hojas sin texto pero con significado ---
@@ -315,25 +369,25 @@ fn walk_adf(node: &serde_json::Value, out: &mut String) {
         // del fichero de forma fiable (`attrs.id` es un uuid), asi que la marca
         // generica es lo unico honesto que se puede decir: ahi habia una imagen.
         "media" => {
-            out.push_str("[image]");
+            out.push("[image]");
             return;
         }
         "mention" => {
             // `attrs.text` ya viene con la arroba ("@Javier"). Sin el, la
             // mencion es un id opaco que no le dice nada a nadie.
-            out.push_str(attr("text"));
+            out.push(attr("text"));
             return;
         }
         "emoji" => {
             // El `shortName` (":tada:") y no el `text`: el segundo puede venir
             // vacio, y un nombre corto se lee igual de bien que el glifo.
-            out.push_str(attr("shortName"));
+            out.push(attr("shortName"));
             return;
         }
         "inlineCard" => {
             // La url es TODO lo que la tarjeta lleva: el titulo lo resuelve el
             // navegador contra el servicio, no viaja en el ADF.
-            out.push_str(attr("url"));
+            out.push(attr("url"));
             return;
         }
         "rule" => {
@@ -346,10 +400,16 @@ fn walk_adf(node: &serde_json::Value, out: &mut String) {
             // el editor al borrar el contenido y no el formato) aplanaba a
             // "---" y escribia un `.ckan/story.md` de una linea. La sesion abria
             // un fichero que no dice NADA creyendo que ahi estaba el contexto,
-            // que es justo lo que el caso vacio existe para evitar. Un separador
-            // final se cae solo en `normalize_text`.
-            if !out.trim().is_empty() {
+            // que es justo lo que el caso vacio existe para evitar.
+            //
+            // Y si nada viene DETRAS tampoco separa: se marca donde empieza para
+            // que `Sink::finish` lo pueda quitar. Se marca en vez de mirar el
+            // sufijo del texto final porque solo aqui se sabe que este `---`
+            // salio de un `rule` y no de un parrafo del usuario.
+            if !out.is_blank() {
+                let at = out.mark();
                 push_block(out, "---");
+                out.mark_rule(at);
             }
             return;
         }
@@ -380,15 +440,17 @@ fn walk_adf(node: &serde_json::Value, out: &mut String) {
     // El codigo se envuelve en vallas para que se vea que lo es: en un `.md` un
     // bloque sin marcar se confunde con prosa mal escrita.
     if kind == "codeBlock" {
-        let mut inner = String::new();
+        let mut inner = Sink::default();
         walk_adf(obj.get("content").unwrap_or(&serde_json::Value::Null), &mut inner);
         // El lenguaje, si Jira lo trae, para que el resaltado del `.md` valga.
+        let inner = inner.finish();
         push_block(out, &format!("```{}\n{}\n```", attr("language"), inner.trim_end()));
         return;
     }
 
-    let mut inner = String::new();
+    let mut inner = Sink::default();
     walk_adf(obj.get("content").unwrap_or(&serde_json::Value::Null), &mut inner);
+    let inner = inner.finish();
     let inner = inner.trim_matches('\n');
     if inner.is_empty() {
         // Un nodo que no aporto texto no aporta tampoco su prefijo: un "- "
@@ -415,26 +477,26 @@ fn walk_adf(node: &serde_json::Value, out: &mut String) {
         // `expand`, y lo que Atlassian invente manana): se aporta lo que sus
         // hijos dieron, sin formato propio. Es la regla del doc: perder el
         // formato de una tabla es un mal menor; perder su texto no.
-        _ => out.push_str(&inner),
+        _ => out.push(inner),
     }
 }
 
 /// Anade `s` como bloque: separado del contenido previo por una linea en blanco.
-fn push_block(out: &mut String, s: &str) {
+fn push_block(out: &mut Sink, s: &str) {
     if !out.is_empty() && !out.ends_with("\n\n") {
-        out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
+        out.push(if out.ends_with("\n") { "\n" } else { "\n\n" });
     }
-    out.push_str(s);
-    out.push_str("\n\n");
+    out.push(s);
+    out.push("\n\n");
 }
 
 /// Anade `s` en su propia linea, sin linea en blanco de por medio.
-fn push_line(out: &mut String, s: &str) {
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+fn push_line(out: &mut Sink, s: &str) {
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n");
     }
-    out.push_str(s);
-    out.push('\n');
+    out.push(s);
+    out.push("\n");
 }
 
 /// Deja la salida presentable: sin espacios al final de linea, sin mas de dos
@@ -2345,6 +2407,87 @@ mod tests {
             "firma ---"
         );
     }
+
+    #[test]
+    fn a_paragraph_the_user_wrote_as_dashes_is_not_mistaken_for_a_rule() {
+        // El caso REALISTA del de arriba, y el que un recorte por sufijo no
+        // puede distinguir: un separador escrito A MANO es un parrafo cuyo texto
+        // es exactamente "---", y aplanado es identico al que emite un `rule`.
+        // Solo se puede acertar sabiendo de que NODO salio, que es por lo que la
+        // decision vive en `walk_adf` y no en la cadena final.
+        assert_eq!(
+            flat(
+                r#"{"type":"doc","content":[
+                    {"type":"paragraph","content":[{"type":"text","text":"pasos"}]},
+                    {"type":"paragraph","content":[{"type":"text","text":"---"}]}
+                ]}"#
+            ),
+            "pasos\n\n---"
+        );
+        // Con un `hardBreak` de por medio los guiones abren linea dentro del
+        // mismo parrafo: tampoco son un separador nuestro.
+        assert_eq!(
+            flat(
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[
+                    {"type":"text","text":"firma:"},
+                    {"type":"hardBreak"},
+                    {"type":"text","text":"---"}
+                ]}]}"#
+            ),
+            "firma:\n---"
+        );
+        // Y varios seguidos se conservan TODOS: el bucle que los borraba se
+        // comia tantos como hubiera.
+        assert_eq!(
+            flat(
+                r#"{"type":"doc","content":[
+                    {"type":"paragraph","content":[{"type":"text","text":"importante"}]},
+                    {"type":"paragraph","content":[{"type":"text","text":"---"}]},
+                    {"type":"paragraph","content":[{"type":"text","text":"---"}]}
+                ]}"#
+            ),
+            "importante\n\n---\n\n---"
+        );
+    }
+
+    #[test]
+    fn a_rule_survives_when_what_follows_it_is_text_inside_an_unknown_node() {
+        // El texto que salva a la regla puede venir de un nodo que no sabemos
+        // formatear (una `table`, el formato corriente de Jira). Si la marca se
+        // limpiara solo con los tipos conocidos, la regla caeria y dos secciones
+        // distintas quedarian pegadas.
+        assert_eq!(
+            flat(
+                r#"{"type":"doc","content":[
+                    {"type":"paragraph","content":[{"type":"text","text":"uno"}]},
+                    {"type":"rule"},
+                    {"type":"table","content":[{"type":"tableRow","content":[
+                        {"type":"tableCell","content":[
+                            {"type":"paragraph","content":[{"type":"text","text":"celda"}]}]}]}]}
+                ]}"#
+            ),
+            "uno\n\n---\n\ncelda"
+        );
+    }
+
+    #[test]
+    fn a_rule_followed_only_by_empty_nodes_still_goes_away() {
+        // La otra mitad: lo que va detras de la regla no aporta texto (parrafos
+        // vacios y una tabla sin contenido, lo corriente al borrar en el editor),
+        // asi que la regla sigue sin separar nada y cae igual.
+        assert_eq!(
+            flat(
+                r#"{"type":"doc","content":[
+                    {"type":"paragraph","content":[{"type":"text","text":"lo unico que dice"}]},
+                    {"type":"rule"},
+                    {"type":"paragraph","content":[]},
+                    {"type":"table","content":[]}
+                ]}"#
+            ),
+            "lo unico que dice"
+        );
+    }
+
 
     #[test]
     fn an_absent_description_flattens_to_nothing() {
