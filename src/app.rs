@@ -1220,11 +1220,11 @@ mod tests {
 
     #[test]
     fn accepting_a_start_leaves_a_notice_on_screen_before_anything_blocks() {
-        // El hallazgo A2: el arranque bloquea el bucle mientras espera a que
-        // Claude arranque, y sin aviso la interfaz parecia colgada. `y` solo
-        // deja el arranque PEDIDO y pone el texto; ejecutar es cosa de `main.rs`,
-        // que dibuja antes. Si esto volviera a ejecutar aqui, el aviso no se
-        // veria nunca.
+        // El hallazgo A2: el arranque bloquea el bucle mientras habla con la red
+        // (adjuntos y transicion) y con git, y sin aviso la interfaz parecia
+        // colgada. `y` solo deja el arranque PEDIDO y pone el texto; ejecutar es
+        // cosa de `main.rs`, que dibuja antes. Si esto volviera a ejecutar aqui,
+        // el aviso no se veria nunca.
         let mut a = App::empty(Source::Jira(Jira {
             board: board_with("To Do"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {

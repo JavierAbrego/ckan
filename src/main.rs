@@ -301,11 +301,13 @@ fn run<B: Backend>(term: &mut Terminal<B>, jira: Option<Jira>) -> io::Result<()>
             last = Instant::now();
         }
 
-        // El arranque bloquea por lo mismo que la recarga: la espera medida a
-        // que Claude arranque antes de escribirle el contexto, mas lo que tarde
-        // Jira en mover la tarjeta. Se dibuja aqui, con el "starting …" que puso
-        // la tecla ya en el estado y ANTES de ejecutar, para que la espera tenga
-        // aviso en pantalla en vez de parecer que la interfaz se colgo.
+        // El arranque bloquea por lo mismo que la recarga: la red. Bajar los
+        // adjuntos y mover la tarjeta son dos idas a Jira, y el worktree ademas
+        // pasa por git. Ya no se espera a que Claude arranque — el contexto va
+        // en su `argv` —, pero eso solo quita una parte de la espera, no toda.
+        // Se dibuja aqui, con el "starting …" que puso la tecla ya en el estado
+        // y ANTES de ejecutar, para que la espera tenga aviso en pantalla en vez
+        // de parecer que la interfaz se colgo.
         if let Some(s) = app.start_pending.take() {
             term.draw(|f| ui::draw(f, &app))?;
             app.run_start(s);

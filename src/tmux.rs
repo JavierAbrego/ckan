@@ -224,9 +224,14 @@ pub fn send_text(pane_id: &str, text: &str) {
     let _ = tmux(&["send-keys", "-t", pane_id, "-l", text]);
 }
 
-/// Escribe texto en un pane Y manda Enter. Lo usa el modo continuous, que
-/// automatiza el reenvio sin intervencion. Mandamos el texto literal (`-l`) y
+/// Escribe texto en un pane Y manda Enter. Mandamos el texto literal (`-l`) y
 /// el Enter como pulsacion aparte para que no se interprete el propio texto.
+///
+/// Sirve para hablar con una sesion YA VIVA, que es donde funciona: hay prompt
+/// esperando y nadie compite por las pulsaciones. NO sirve para darle el
+/// contexto inicial a una sesion recien creada — ahi Claude puede estar en el
+/// dialogo de confianza, que se traga el texto y contesta al Enter; eso va en el
+/// `argv` (ver `split_pane`).
 pub fn send_line(pane_id: &str, text: &str) {
     let _ = tmux(&["send-keys", "-t", pane_id, "-l", text]);
     let _ = tmux(&["send-keys", "-t", pane_id, "Enter"]);
@@ -249,8 +254,21 @@ pub fn send_line(pane_id: &str, text: &str) {
 ///
 /// Split en la ventana actual y no ventana nueva: el sentido de ckan es ver a
 /// Claude trabajando AL LADO del tablero; una ventana nueva esconderia el pane.
-pub fn split_pane(cwd: &str, cmd: &str) -> Option<String> {
-    let out = tmux(&[
+///
+/// `args` son los argumentos del propio `cmd`, y viajan en su `argv`. Que sean
+/// una lista y no un string pegado es lo que hace segura la llamada: tmux
+/// documenta que `split-window` con el comando en VARIOS argumentos lo ejecuta
+/// DIRECTAMENTE, sin `sh -c`, y esta MEDIDO — un argumento con `$(id)`,
+/// backticks, comillas, acentos y emoji llega al proceso byte a byte, sin que el
+/// shell lo toque. Con el comando en un solo argumento tmux si mete `sh -c` por
+/// medio y ese mismo texto se ejecutaria.
+///
+/// Por aqui va el contexto inicial de la sesion, y no por `send_line`: al
+/// arrancar, Claude puede estar en su dialogo de confianza ("Is this a project
+/// you trust?"), que se come el texto entero y responde al Enter. En el `argv`
+/// no hay carrera que ganar — el proceso nace con el mensaje puesto.
+pub fn split_pane(cwd: &str, cmd: &str, args: &[&str]) -> Option<String> {
+    let mut argv = vec![
         "split-window",
         "-d",
         "-c",
@@ -259,7 +277,9 @@ pub fn split_pane(cwd: &str, cmd: &str) -> Option<String> {
         "-F",
         "#{pane_id}",
         cmd,
-    ])?;
+    ];
+    argv.extend_from_slice(args);
+    let out = tmux(&argv)?;
     let id = out.trim();
     // tmux puede salir con exito y no imprimir nada si el formato no resuelve.
     // Un id vacio es peor que un fallo: se registraria como pane bueno y

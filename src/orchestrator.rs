@@ -49,27 +49,6 @@ use std::path::Path;
 /// hay que cambiar.
 const CLAUDE_CMD: &str = "claude";
 
-/// Cuanto esperamos a que la sesion arranque antes de escribirle el contexto.
-///
-/// MEDIDO: `send-keys` inmediatamente despues del `split-window` llega mientras
-/// el shell todavia esta arrancando Claude, y el texto se pierde o acaba en el
-/// shell en vez de en el prompt. No hay forma de preguntarle a tmux "ya esta
-/// listo": el pane existe desde el primer instante. Es una espera fija y por eso
-/// esta aqui arriba, marcada.
-///
-/// MEDIDO de nuevo al bajar imagenes: 2500 ms NO basta en un arranque en frio —
-/// el mensaje llega antes de que el prompt exista y se pierde entero. 9000 ms si
-/// resulta fiable. Subio de 2500 a 9000 porque con los adjuntos lo que se pierde
-/// cambia de naturaleza: antes se perdia el contexto (molesto pero recuperable,
-/// la sesion sigue siendo util), ahora se pierden ademas las RUTAS de las
-/// imagenes, y la sesion arrancaria sin saber siquiera que hay capturas en disco.
-/// El coste son 6,5 s mas de arranque, tolerable porque es una accion puntual que
-/// el usuario inicia y hay aviso en pantalla durante toda la espera.
-///
-/// Sustituir la espera fija por un sondeo del pane es otra tarea: exige decidir
-/// como se detecta que el prompt esta listo, con que tope y que pasa al agotarse.
-const CLAUDE_WARMUP: std::time::Duration = std::time::Duration::from_millis(9000);
-
 /// Donde caen las imagenes DENTRO del worktree.
 ///
 /// Dentro y no en un directorio de estado externo: el worktree es el contexto de
@@ -320,21 +299,36 @@ pub fn start(
     }
 }
 
-/// Abre el pane y le cuenta en que story esta.
+/// Abre el pane con el contexto YA PUESTO en el `argv` de Claude.
 ///
 /// Lo que se envia es DESCRIPTIVO: la clave, el summary y el worktree. No se
 /// lanza ningun bucle autonomo (`/manager` y similares): el arranque abre la
 /// sesion, y quien decide cuando empieza el trabajo de verdad es el usuario.
+///
+/// El contexto va como ARGUMENTO (`claude "<contexto>"`) y no escrito despues
+/// con `send-keys`. Antes se esperaba un rato fijo y se tecleaba; se subio esa
+/// espera de 2,5 s a 9 s y NO ARREGLABA NADA, porque el problema nunca fue el
+/// tiempo: a los 9 s el pane no muestra el prompt sino el dialogo de confianza
+/// de Claude ("Is this a project you created or one you trust?"), que se traga
+/// el texto y usa el Enter para responderse a si mismo. El prompt quedaba vacio
+/// y las rutas de las imagenes se perdian ENTERAS.
+///
+/// Y no es un caso raro: Claude guarda la confianza POR RUTA, y cada story
+/// estrena worktree, asi que TODA primera arrancada pasa por el dialogo. Un
+/// dialogo modal no se va esperando mas.
+///
+/// MEDIDO en ese mismo escenario: con el contexto en el `argv` el mensaje
+/// sobrevive al dialogo integro, rutas incluidas, y la sesion empieza sola en
+/// cuanto el usuario acepta la confianza. Ademas el arranque deja de costar
+/// segundos: no hay nada que esperar.
 fn open_pane(
     cwd: &str,
     story: &StoryRef,
     branch: &str,
     attachments: &Attachments,
 ) -> Option<String> {
-    let id = tmux::split_pane(cwd, CLAUDE_CMD)?;
-    std::thread::sleep(CLAUDE_WARMUP);
-    tmux::send_line(&id, &context_msg(story, cwd, branch, attachments));
-    Some(id)
+    let msg = context_msg(story, cwd, branch, attachments);
+    tmux::split_pane(cwd, CLAUDE_CMD, &[&msg])
 }
 
 /// El texto que recibe la sesion recien abierta.
@@ -777,6 +771,28 @@ mod tests {
             &Attachments::default(),
         );
         assert!(msg.contains("Añadir búsqueda 🔎 al índice"));
+    }
+
+    #[test]
+    fn a_summary_that_looks_like_shell_code_travels_as_plain_text() {
+        // El contexto viaja en el `argv` de `claude`, y `split_pane` lo pasa como
+        // un argumento suelto justo para que tmux lo entregue sin `sh -c` por
+        // medio. Este test guarda el lado que le toca a este modulo: el mensaje
+        // sale ENTERO y en UNA linea, sin trocear ni escapar nada por su cuenta.
+        //
+        // Que no se cite el summary aqui es deliberado: unas comillas anadidas a
+        // mano acabarian en el prompt como texto, y ademas invitarian a pegar el
+        // mensaje en una linea de shell, que es exactamente lo que no se hace.
+        let s = StoryRef {
+            key: "RM-13",
+            summary: r#"Fix "login" $(id) `whoami` ñ 🎸"#,
+            status: "To Do",
+            project_key: "RM",
+            attachments: &[],
+        };
+        let msg = context_msg(&s, "/home/me/repo-rm-13", "feat/rm-13", &Attachments::default());
+        assert!(msg.contains(r#"Fix "login" $(id) `whoami` ñ 🎸"#), "{}", msg);
+        assert_eq!(msg.lines().count(), 1);
     }
 
     // ---- adjuntos ----
