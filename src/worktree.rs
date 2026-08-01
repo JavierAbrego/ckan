@@ -225,6 +225,14 @@ pub fn remove(repo: &Path, wt: &Worktree) -> Result<(), WorktreeError> {
 
 /// Raiz del worktree principal del repo.
 ///
+/// Es publica porque la ruta que se ENSENA al confirmar tiene que salir de aqui
+/// tambien: si la vista previa partiera del repo del `[[mapping]]` tal cual y ese
+/// repo fuera un worktree, ensenaria `<repo>-<slug>` anidado y se crearia
+/// `<principal>-<slug>` al lado. MEDIDO sobre un repo desechable apuntado a un
+/// worktree: preview `wtrepo-rm-9-rm-55` contra creacion `wtrepo-rm-55`. Lo que
+/// se acepta tiene que ser lo que ocurre, que es justo para lo que existe la
+/// confirmacion.
+///
 /// Se comprueba PRIMERO que la ruta sea un repo, y no se deduce del fallo de
 /// `worktree list`. MEDIDO: sobre una ruta que no es repo, `worktree list` sale
 /// con 128 y `run` devuelve `Git`, asi que el `NotARepo` del final quedaba
@@ -232,7 +240,7 @@ pub fn remove(repo: &Path, wt: &Worktree) -> Result<(), WorktreeError> {
 /// 128): fatal: not a git repository..." en vez del mensaje que le dice DONDE
 /// arreglarlo (el bloque `[[mapping]]` de su config). Una ruta mal mapeada es el
 /// error mas probable de todo el arranque: merece el mensaje accionable.
-fn main_worktree(repo: &Path) -> Result<PathBuf, WorktreeError> {
+pub fn main_worktree(repo: &Path) -> Result<PathBuf, WorktreeError> {
     if !is_repo(repo)? {
         return Err(WorktreeError::NotARepo {
             repo: repo.to_path_buf(),
@@ -415,6 +423,24 @@ mod tests {
     fn the_worktree_is_a_sibling_of_the_repo() {
         let p = path_for_slug(Path::new("/home/me/revolucionmusic.com"), "rm-9");
         assert_eq!(p, PathBuf::from("/home/me/revolucionmusic.com-rm-9"));
+    }
+
+    #[test]
+    fn the_path_is_a_sibling_of_the_main_worktree_and_not_of_a_worktree() {
+        // Lo que la confirmacion promete tiene que ser lo que se crea. Partir del
+        // repo del `[[mapping]]` cuando ese repo es un worktree daba una ruta
+        // anidada (`...-rm-9-rm-55`) distinta de la que se creaba de verdad
+        // (`...-rm-55`), asi que preview y creacion parten los dos del principal.
+        let main = Path::new("/home/me/repo");
+        let a_worktree = Path::new("/home/me/repo-rm-9");
+        assert_eq!(
+            path_for_slug(main, "rm-55"),
+            PathBuf::from("/home/me/repo-rm-55")
+        );
+        assert_ne!(
+            path_for_slug(a_worktree, "rm-55"),
+            path_for_slug(main, "rm-55")
+        );
     }
 
     #[test]

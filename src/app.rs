@@ -965,12 +965,26 @@ impl App {
             self.status = format!("cannot build a branch name from {}", story.key);
             return;
         }
+        // La ruta se calcula sobre el worktree PRINCIPAL, la misma fuente que usa
+        // `ensure_for_key` al crearlo. Partir del repo del `[[mapping]]` tal cual
+        // ensenaria otra ruta si ese repo fuera un worktree, y el usuario habria
+        // aceptado algo distinto de lo que ocurre.
+        let main = match crate::worktree::main_worktree(&repo) {
+            Ok(p) => p,
+            // Sin ruta no hay confirmacion que ensenar, y seguir con una
+            // inventada seria peor: se dice ya, antes de que el usuario acepte
+            // nada. El mensaje de `WorktreeError` ya apunta al `[[mapping]]`.
+            Err(e) => {
+                self.status = format!("{}: {}", story.key, e);
+                return;
+            }
+        };
         self.mode = Mode::StartConfirm(Start {
             story_key: story.key.clone(),
             summary: story.summary.clone(),
             status: story.status.clone(),
             project_key,
-            worktree_path: crate::worktree::path_for_slug(&repo, &slug),
+            worktree_path: crate::worktree::path_for_slug(&main, &slug),
             branch: crate::worktree::branch_for_slug(&slug),
             repo,
             target: orchestrator::dev_state_label(),
