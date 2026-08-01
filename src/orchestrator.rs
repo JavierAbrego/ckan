@@ -56,7 +56,19 @@ const CLAUDE_CMD: &str = "claude";
 /// shell en vez de en el prompt. No hay forma de preguntarle a tmux "ya esta
 /// listo": el pane existe desde el primer instante. Es una espera fija y por eso
 /// esta aqui arriba, marcada.
-const CLAUDE_WARMUP: std::time::Duration = std::time::Duration::from_millis(2500);
+///
+/// MEDIDO de nuevo al bajar imagenes: 2500 ms NO basta en un arranque en frio —
+/// el mensaje llega antes de que el prompt exista y se pierde entero. 9000 ms si
+/// resulta fiable. Subio de 2500 a 9000 porque con los adjuntos lo que se pierde
+/// cambia de naturaleza: antes se perdia el contexto (molesto pero recuperable,
+/// la sesion sigue siendo util), ahora se pierden ademas las RUTAS de las
+/// imagenes, y la sesion arrancaria sin saber siquiera que hay capturas en disco.
+/// El coste son 6,5 s mas de arranque, tolerable porque es una accion puntual que
+/// el usuario inicia y hay aviso en pantalla durante toda la espera.
+///
+/// Sustituir la espera fija por un sondeo del pane es otra tarea: exige decidir
+/// como se detecta que el prompt esta listo, con que tope y que pasa al agotarse.
+const CLAUDE_WARMUP: std::time::Duration = std::time::Duration::from_millis(9000);
 
 /// Donde caen las imagenes DENTRO del worktree.
 ///
