@@ -3612,7 +3612,15 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
-    fn a_done_whose_publish_failed_is_never_counted_as_published() {
+    fn the_aggregate_counts_a_failed_done_apart_from_a_published_one() {
+        // SOLO EL CUERPO de `refresh_summary`: los dos `Published` se construyen
+        // aqui con el `ok` YA PUESTO, asi que esto mide como se AGREGAN dos
+        // desenlaces distintos y NO quien decide cada desenlace. Mutar
+        // `ok: out.is_ok()` en `publish_done` no lo tumba, y por eso el nombre ya
+        // no promete lo que no cumple: el enganche lo cubre
+        // `a_done_whose_publish_failed_is_never_counted_as_published_end_to_end`,
+        // que atraviesa `publish_done` con dos worktrees de verdad.
+        //
         // LA HERMANA de `a_done_with_no_story_is_never_counted_as_published`, y la
         // que faltaba: alli se tapo la rama HUERFANA (un `Done` sin tarjeta) y se
         // dejo desnuda la que SI tiene tarjeta y FALLA. Es el mismo patron de "la
@@ -5812,6 +5820,192 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         assert!(comment.contains("pull/77"), "{}", comment);
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    /// Como `publishing_app`, pero con DOS sesiones en continuous, cada una con
+    /// su story y su worktree.
+    ///
+    /// Existe para poder medir el AGREGADO atravesando produccion: con un solo
+    /// evento `refresh_summary` devuelve el mensaje detallado tal cual y no llega
+    /// a contar nada, asi que el recuento de publicadas y fallidas solo se puede
+    /// observar con dos.
+    fn publishing_app_with_two(
+        base: &str,
+        first: (&str, &std::path::Path, &str),
+        second: (&str, &std::path::Path, &str),
+        gh: crate::github::Gh,
+    ) -> ScratchApp {
+        use crate::jira::Story;
+        use crate::jira_board::ProjectLane;
+        let base = base.to_string();
+        let assignment = |key: &str, pane: &str, repo: &std::path::Path, branch: &str| {
+            crate::store::Assignment {
+                story_key: key.into(),
+                pane_id: pane.into(),
+                worktree_path: repo.to_string_lossy().into_owned(),
+                branch: branch.into(),
+                project_key: "RM".into(),
+            }
+        };
+        let story = |key: &str| Story {
+            key: key.into(),
+            summary: "Arreglar el reproductor".into(),
+            status: "In Progress".into(),
+            status_category: "new".into(),
+            attachments: Vec::new(),
+            description: String::new(),
+            description_truncated: false,
+        };
+        // Las DOS en desarrollo: asi la columna sirve de sonda: la que publica se
+        // va a revision y la que falla se queda, que es la decision de T12.
+        let board = JiraBoard {
+            lanes: vec![ProjectLane::new(
+                "RM".into(),
+                "revolucionmusic".into(),
+                vec![story(first.0), story(second.0)],
+            )],
+        };
+        let items = vec![
+            assignment(first.0, "%88001", first.1, first.2),
+            assignment(second.0, "%88002", second.1, second.2),
+        ];
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board,
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: base,
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments { items },
+                    gh,
+                }),
+            )
+        });
+        // El store se vacia primero: `App::empty` LEE el board del usuario.
+        a.store.continuous.clear();
+        a.store.blocked.clear();
+        a.tmux_answered = true;
+        a.store.toggle_continuous("%88001");
+        a.store.toggle_continuous("%88002");
+        a
+    }
+
+    #[test]
+    fn a_done_whose_publish_failed_is_never_counted_as_published_end_to_end() {
+        // ESTE test atraviesa `publish_done`, que es donde vive la linea que
+        // decide el `ok`. El hermano de arriba fabrica sus `Published` a mano con
+        // el `ok` ya puesto en el literal, asi que protege el CUERPO de
+        // `refresh_summary` y deja el ENGANCHE desnudo: mutar `ok: out.is_ok()`
+        // a `ok: true` o a `ok: false` no lo tumbaba. MEDIDO antes de escribir
+        // esto: 367 tests en verde con la mutacion puesta.
+        //
+        // Es el defecto numero 2 de este proyecto —el cuerpo protegido y el
+        // enganche desnudo— reaparecido con la forma que ya costo rondas.
+        //
+        // El escenario es el que reprodujo el fallo original, palabra por
+        // palabra: DOS sesiones terminan en el mismo refresco, una publica y la
+        // otra muere con el worktree sucio, y el usuario leia `2 published`.
+        let Some((ok_repo, ok_bare)) = scratch_repo_with_remote("e2e-agg-ok") else {
+            return;
+        };
+        let Some((bad_repo, bad_bare)) = scratch_repo_with_remote("e2e-agg-bad") else {
+            return;
+        };
+        // El worktree de la segunda story, SUCIO: la publicacion aborta antes de
+        // tocar `gh` y antes de escribir en Jira, que es exactamente el caso del
+        // que salio este defecto.
+        std::fs::write(bad_repo.join("a-medias.txt"), "trabajo sin commitear")
+            .expect("el test necesita ensuciar el worktree");
+
+        let (base, seen) = a_jira_that_reviews();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-e2e"));
+        let mut a = publishing_app_with_two(
+            &base,
+            ("RM-9", &ok_repo, "feat/rm-9"),
+            ("RM-12", &bad_repo, "feat/rm-9"),
+            gh,
+        );
+
+        // SONDAS DE CONTROL: las dos tarjetas en desarrollo y ninguna rama en
+        // ningun remoto. Sin esto, un camino que no publicara nada pasaria los
+        // asserts de abajo por casualidad.
+        assert_eq!(a.cards_in(0, Col::InProgress), 2, "las dos empiezan en desarrollo");
+        assert_eq!(a.cards_in(0, Col::Waiting), 0);
+        assert!(commits_in_bare(&ok_bare, "feat/rm-9").is_none());
+        assert!(commits_in_bare(&bad_bare, "feat/rm-9").is_none());
+
+        // Las dos senales en el MISMO refresco: es lo que hace que el mensaje
+        // pase por el agregado en vez de por el detallado.
+        signal_done(a.state(), "%88001");
+        signal_done(a.state(), "%88002");
+        a.drive_continuous();
+
+        // 1. EL EFECTO, medido contra el mundo y no contra el texto: la primera
+        // publico de verdad y la segunda no toco nada.
+        assert!(
+            commits_in_bare(&ok_bare, "feat/rm-9").is_some(),
+            "RM-9 tenia que publicarse: {}",
+            a.status
+        );
+        assert!(
+            commits_in_bare(&bad_bare, "feat/rm-9").is_none(),
+            "un worktree sucio no puede empujarse: {}",
+            a.status
+        );
+        assert_eq!(a.cards_in(0, Col::Waiting), 1, "solo una llega a revision: {}", a.status);
+        assert_eq!(
+            a.cards_in(0, Col::InProgress),
+            1,
+            "la que fallo se queda donde estaba: {}",
+            a.status
+        );
+        // Y en Jira solo se escribio de UNA: la que fallo no llego a hablar.
+        let reqs = seen.lock().expect("el registro del servidor").clone();
+        let comments = reqs
+            .iter()
+            .filter(|r| r.starts_with("POST") && r.contains("/comment"))
+            .count();
+        assert_eq!(comments, 1, "solo la publicada comenta: {:?}", reqs);
+
+        // 2. Y EL RECUENTO, que es lo que la mutacion mueve. El detalle del fallo
+        // no sobrevive —la senal se consume al leerla—, asi que esta linea es el
+        // UNICO rastro que le queda al usuario de que no hay PR.
+        assert!(
+            a.status.contains("1 published"),
+            "solo una publico: {}",
+            a.status
+        );
+        assert!(
+            !a.status.contains("2 published"),
+            "contar como publicada la que fallo es decir 'hecho' sin haberlo \
+             hecho, en su version agregada: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("1 FAILED"),
+            "el fallo tiene que aparecer en el agregado: {}",
+            a.status
+        );
+        assert!(
+            !a.status.contains("2 FAILED"),
+            "la que publico no fallo: {}",
+            a.status
+        );
+        // Y tiene que VERSE en la barra, que no hace wrap.
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{}: {}",
+            a.status.chars().count(),
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(ok_repo.parent().unwrap_or(&ok_repo));
+        let _ = std::fs::remove_dir_all(bad_repo.parent().unwrap_or(&bad_repo));
     }
 
     #[test]
