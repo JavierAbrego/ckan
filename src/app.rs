@@ -1536,30 +1536,61 @@ struct Blocked {
 /// estaba. Y cuando algo no se hizo se dice POR QUE, que es lo que permite
 /// arreglarlo.
 ///
-/// EL MOTIVO VA AL FINAL, detras de lo que ckan hizo. Es lo unico de longitud
-/// libre —lo redacta Claude y el tope son 2 KB— y la barra de estado son 78
-/// columnas: puesto delante, empujaba fuera de pantalla justo la parte que el
-/// usuario tiene que leer. MEDIDO a 80x24 con un motivo corriente: el mensaje
-/// media 147 columnas y "card NOT moved" no se veia, o sea que en el unico caso
-/// donde ckan avisa de que la tarjeta sigue donde estaba, el aviso no existia.
-/// El motivo ademas ya viaja al comentario de Jira, asi que cortarse aqui no lo
-/// pierde; "card NOT moved" solo se dice aqui.
+/// EL TEXTO DE LONGITUD LIBRE VA AL FINAL, detras de lo que ckan hizo. La barra
+/// de estado son 78 columnas de UNA sola linea (`draw_status` pinta un
+/// `Paragraph` sin wrap), asi que lo que no quepa NO se ve: no se parte en otra
+/// linea, se descarta.
+///
+/// Son DOS los campos de longitud libre, no uno, y ese fue el fallo:
+///
+/// - El MOTIVO, que redacta Claude con tope de 2 KB. MEDIDO a 80x24 con un
+///   motivo corriente: puesto delante, el mensaje media 147 columnas y "card NOT
+///   moved" no se veia.
+/// - El ERROR de la transicion, que tambien es libre y resulto ser el LARGO de
+///   verdad. MEDIDO contra RM real: `TransitionUnavailable` mide 199 columnas
+///   porque enumera los estados disponibles y explica como arreglarlo, con lo
+///   que la cabecera se iba a 243 columnas y "comment written" caia en la 246.
+///   O sea que en el caso de RM —tarjeta NO movida, comentario SI escrito— el
+///   usuario leia la mala noticia y NUNCA la buena: se quedaba creyendo que no
+///   se habia escrito nada en Jira.
+///
+/// Por eso el "por que" del fallo se resume a una frase corta y de tamano fijo.
+/// La frase DEPENDE de la causa (`no_blocked_state`), que viene decidida desde
+/// el orchestrator con el error aun tipado: un proyecto sin estado de bloqueo es
+/// el caso normal de RM y no una averia, mientras que un corte de red si lo es y
+/// se cuenta como tal. Afirmar la primera causa para las dos seria un aviso que
+/// miente.
+///
+/// No se pierde nada que el usuario necesite para actuar: que la tarjeta no se
+/// movio es LO ACCIONABLE y se dice entero, y el motivo del bloqueo viaja ademas
+/// al comentario de Jira.
+///
+/// La EXCEPCION es el comentario fallido, y por eso su error si va entero: si el
+/// POST no entro, el motivo NO llego a Jira y este mensaje es el unico sitio
+/// donde queda algo. Ahi el detalle del fallo vale mas que repetir un motivo que
+/// el usuario acaba de leer en el pane, asi que ocupa el hueco del final —el de
+/// longitud libre— en su lugar. Solo uno de los dos puede ir ahi.
 fn block_summary(key: &str, b: &Blocked, done: &orchestrator::BlockedStory) -> String {
     let mut msg = format!("{} blocked · {}", key, b.loc);
     match &done.moved_to {
         Some(to) => msg.push_str(&format!(" · card moved to {}", to)),
-        None => match &done.move_failed {
-            Some(why) => msg.push_str(&format!(" · card NOT moved: {}", why)),
-            // Sin destino y sin motivo no puede pasar, pero afirmar que se movio
-            // seria mentir y callarlo dejaria la frase a medias.
-            None => msg.push_str(" · card not moved"),
-        },
+        // El texto del error NO se interpola: ver arriba. Se dice que no se
+        // movio —lo accionable— y la causa en una frase de tamano acotado.
+        None if done.no_blocked_state => msg.push_str(" · not moved (no blocked state)"),
+        // Una averia de verdad: no se explica aqui de que fue, pero tampoco se
+        // disfraza de la otra causa. Callar que fallo seria peor.
+        None => msg.push_str(" · NOT moved (move failed)"),
     }
     match &done.comment_failed {
-        Some(why) => msg.push_str(&format!(" · comment NOT written: {}", why)),
-        None => msg.push_str(" · comment written"),
+        // El unico texto libre que se interpola, y va AL FINAL: ver arriba. Lo
+        // que se pierde por detras es el motivo, que el usuario tiene delante en
+        // el pane; lo que se salva es por que no hay nada en la tarjeta.
+        Some(why) => msg.push_str(&format!(" · NOT commented · {}", why)),
+        None => {
+            msg.push_str(" · commented");
+            msg.push_str(&format!(" · {}", b.reason));
+        }
     }
-    msg.push_str(&format!(" · {}", b.reason));
     msg
 }
 
@@ -2073,13 +2104,14 @@ mod tests {
         let done = orchestrator::BlockedStory {
             moved_to: Some("Blocked".into()),
             move_failed: None,
+            no_blocked_state: false,
             comment_failed: None,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("VT-3 blocked"), "{}", msg);
         assert!(msg.contains("Necesito la API key de Stripe."), "{}", msg);
         assert!(msg.contains("card moved to Blocked"), "{}", msg);
-        assert!(msg.contains("comment written"), "{}", msg);
+        assert!(msg.contains("· commented"), "{}", msg);
     }
 
     #[test]
@@ -2091,16 +2123,17 @@ mod tests {
         let b = blocked_at("0:2.1", "hace falta una decision");
         let done = orchestrator::BlockedStory {
             moved_to: None,
-            move_failed: Some("no transition to Blocked from To Do".into()),
+            move_failed: Some(real_transition_error()),
+            no_blocked_state: true,
             comment_failed: None,
         };
         let msg = block_summary("RM-9", &b, &done);
-        assert!(msg.contains("card NOT moved"), "{}", msg);
-        // Y con el motivo, que es lo que permite arreglarlo.
-        assert!(msg.contains("no transition to Blocked"), "{}", msg);
+        assert!(msg.contains("not moved"), "{}", msg);
+        // Y con la causa, que es lo que distingue el caso normal de una averia.
+        assert!(msg.contains("no blocked state"), "{}", msg);
         // El comentario SI se escribio, y eso tiene que quedar dicho: es la
         // mitad que no puede perderse.
-        assert!(msg.contains("comment written"), "{}", msg);
+        assert!(msg.contains("· commented"), "{}", msg);
     }
 
     #[test]
@@ -2112,14 +2145,27 @@ mod tests {
         let done = orchestrator::BlockedStory {
             moved_to: Some("Blocked".into()),
             move_failed: None,
+            no_blocked_state: false,
             comment_failed: Some("Jira rejected the credentials (401)".into()),
         };
         let msg = block_summary("VT-3", &b, &done);
-        assert!(msg.contains("comment NOT written"), "{}", msg);
+        assert!(msg.contains("NOT commented"), "{}", msg);
         assert!(msg.contains("401"), "{}", msg);
-        assert!(!msg.contains("· comment written"), "{}", msg);
+        assert!(!msg.contains("· commented"), "{}", msg);
         // Lo que SI se hizo se sigue diciendo: la tarjeta esta movida de verdad.
         assert!(msg.contains("card moved to Blocked"), "{}", msg);
+        // El VEREDICTO cabe a 80x24 aunque el error de detras no quepa: es lo que
+        // el usuario tiene que leer para saber que en la tarjeta no hay nada.
+        // MEDIDO: el `Unauthorized` real mide 223 columnas, asi que si fuera
+        // delante taparia justo esto.
+        let cut = msg.find("NOT commented").expect("el veredicto tiene que estar");
+        let head = &msg[..cut + "NOT commented".len()];
+        assert!(
+            head.chars().count() <= 78,
+            "{} columnas: {}",
+            head.chars().count(),
+            head
+        );
     }
 
     #[test]
@@ -2132,32 +2178,94 @@ mod tests {
         assert!(msg.contains(raw), "{}", msg);
     }
 
+    /// El error de transicion TAL Y COMO LO PRODUCE `jira.rs`, no una version
+    /// corta inventada aqui.
+    ///
+    /// Se construye desde el tipo real y se formatea con su `Display`, porque el
+    /// tamano ES lo que se esta midiendo: un literal corto escrito a mano haria
+    /// pasar la prueba mientras la barra de verdad se desborda. MEDIDO contra RM
+    /// real, y estos son sus cuatro estados.
+    fn real_transition_error() -> String {
+        crate::jira::JiraError::TransitionUnavailable {
+            key: "RM-9".into(),
+            target: "Blocked".into(),
+            available: vec![
+                "To Do".into(),
+                "In Progress".into(),
+                "In Review".into(),
+                "Done".into(),
+            ],
+        }
+        .to_string()
+    }
+
     #[test]
     fn what_ckan_did_is_readable_before_the_reason_runs_off_the_screen() {
-        // UN FALLO ENCONTRADO EJECUTANDO, a 80x24. El motivo iba DELANTE, y como
-        // es lo unico de longitud libre (lo redacta Claude, tope 2 KB) empujaba
-        // "card NOT moved" fuera de la barra: MEDIDO, 147 columnas de mensaje
-        // para 78 de pantalla. Justo en el caso donde ckan avisa de que la
-        // tarjeta NO se movio, el aviso no se renderizaba — y un texto que no se
-        // renderiza no existe.
+        // UN FALLO ENCONTRADO EJECUTANDO, a 80x24, y en DOS pasadas.
+        //
+        // La primera: el motivo iba DELANTE y empujaba "card NOT moved" fuera de
+        // la barra (MEDIDO, 147 columnas para 78 de pantalla).
+        //
+        // La segunda, que esta prueba NO cogia porque usaba un `move_failed`
+        // corto inventado (31 columnas) en vez del que produce Jira: el error
+        // REAL mide 199 porque enumera los estados disponibles, con lo que la
+        // cabecera se iba a 243 columnas y "comment written" caia en la 246. En
+        // el caso de RM —tarjeta NO movida pero comentario SI escrito— el usuario
+        // leia la mala noticia y NUNCA la buena.
+        //
+        // `draw_status` pinta UNA linea sin wrap: lo que no cabe no se ve.
         let long = "necesito la API key de Stripe porque el pago falla en produccion \
                     y sin ella no puedo reproducir el error del checkout";
         let b = blocked_at("0:2.1", long);
         let done = orchestrator::BlockedStory {
             moved_to: None,
-            move_failed: Some("no blocked-like state available".into()),
+            move_failed: Some(real_transition_error()),
+            no_blocked_state: true,
             comment_failed: None,
         };
         let msg = block_summary("RM-9", &b, &done);
-        // Lo que ckan hizo cabe en la barra: se mide en COLUMNAS, no en bytes.
-        let head = msg.split(" · ").take(3).collect::<Vec<_>>().join(" · ");
-        assert!(head.chars().count() <= 78, "{} ({})", head, head.len());
-        assert!(head.contains("card NOT moved"), "{}", head);
+        // TODO lo que ckan hizo cabe en la barra, incluido el comentario: se
+        // cuenta hasta el ultimo veredicto, no solo los primeros campos. Se mide
+        // en COLUMNAS, no en bytes.
+        let head = &msg[..msg.find(long).expect("el motivo tiene que estar")];
+        assert!(
+            head.chars().count() <= 78,
+            "la barra son 78 columnas y esto mide {}: {}",
+            head.chars().count(),
+            head
+        );
+        assert!(head.contains("not moved"), "{}", head);
+        // La mitad buena tambien se ve: es la que se perdia.
+        assert!(head.contains("· commented"), "{}", head);
         // Y el motivo sigue estando, detras: no se pierde, solo deja de tapar.
         assert!(msg.contains(long), "{}", msg);
         assert!(
-            msg.find("card NOT moved") < msg.find(long),
+            msg.find("not moved") < msg.find(long),
             "el motivo tiene que ir DETRAS de lo que se hizo: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn a_move_that_broke_is_never_reported_as_a_project_without_blocked_state() {
+        // Los dos fallos de mover no son el mismo y no pueden contarse igual: un
+        // proyecto sin estado de bloqueo es lo NORMAL en RM, mientras que un
+        // corte de red es una averia que el usuario tiene que mirar. Como el
+        // texto largo del error no cabe en la barra, la frase corta que lo
+        // sustituye tiene que seguir diciendo la verdad — afirmar "no blocked
+        // state in this project" tras un timeout seria un aviso que miente.
+        let b = blocked_at("0:2.1", "falta algo");
+        let done = orchestrator::BlockedStory {
+            moved_to: None,
+            move_failed: Some("could not reach Jira: timed out".into()),
+            no_blocked_state: false,
+            comment_failed: None,
+        };
+        let msg = block_summary("VT-3", &b, &done);
+        assert!(msg.contains("NOT moved"), "{}", msg);
+        assert!(
+            !msg.contains("no blocked state"),
+            "una averia no puede disfrazarse del caso normal de RM: {}",
             msg
         );
     }
@@ -2631,5 +2739,4 @@ mod tests {
             "con respuesta de tmux la nota huerfana si se descarta"
         );
     }
-
 }

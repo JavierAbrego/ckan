@@ -1046,6 +1046,17 @@ pub struct BlockedStory {
     pub moved_to: Option<String>,
     /// Por que no se movio. `None` con `moved_to` a `Some` es el caso bueno.
     pub move_failed: Option<String>,
+    /// Si el fallo al mover fue "este proyecto no tiene ningun estado de
+    /// bloqueo" (MEDIDO: RM) y no una averia.
+    ///
+    /// Se guarda APARTE del texto de `move_failed` porque la barra de estado no
+    /// puede pintar ese texto —mide 199 columnas para 78 de pantalla— y la
+    /// alternativa, resumirlo a una frase corta fija, tendria que afirmar la
+    /// causa: decir "no blocked state in this project" cuando lo que hubo fue un
+    /// corte de red seria un aviso que miente. La causa se decide AQUI, que es
+    /// donde el tipo del error todavia se conoce, y no en `app.rs` mirando la
+    /// cadena por dentro.
+    pub no_blocked_state: bool,
     /// Por que no se pudo comentar. `None` es que quedo escrito.
     pub comment_failed: Option<String>,
 }
@@ -1068,7 +1079,13 @@ pub fn block_story(client: &JiraClient, key: &str, reason: &str) -> BlockedStory
     let mut out = BlockedStory::default();
     match move_to_blocked(client, key) {
         Ok(to) => out.moved_to = Some(to),
-        Err(e) => out.move_failed = Some(e.to_string()),
+        Err(e) => {
+            // "No hay estado de bloqueo" se separa de "algo se rompio" aqui,
+            // con el error aun tipado: es la diferencia entre el caso normal de
+            // un proyecto como RM y una averia que el usuario tiene que mirar.
+            out.no_blocked_state = matches!(e, JiraError::TransitionUnavailable { .. });
+            out.move_failed = Some(e.to_string());
+        }
     }
     // El texto del comentario se monta AQUI y no en `jira.rs`: alli esta el
     // transporte, y como se le cuenta un bloqueo al equipo es una decision de
@@ -2312,3 +2329,4 @@ mod tests {
         assert!(ATTACHMENTS_DIR.starts_with(&format!("{}/", CKAN_DIR)), "{}", ATTACHMENTS_DIR);
     }
 }
+
