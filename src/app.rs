@@ -557,8 +557,28 @@ impl App {
         }
         // Lo remoto, con lo local ya en disco. En el tablero de tmux no hay
         // tarjeta a la que llegar y la lista se queda vacia sin coste.
+        //
+        // UN refresco puede traer VARIOS bloqueos: son 2 s de ventana, pero con
+        // el limite de 3 tareas por proyecto (T17) y varios proyectos abiertos
+        // hay varias sesiones conduciendose a la vez, y el continuous existe
+        // justo para eso. Cada `publish_block` escribia en `self.status`, asi que
+        // el ultimo borraba al primero: los comentarios llegaban los dos a Jira
+        // pero en pantalla solo se anunciaba uno. Por eso el mensaje se DEVUELVE
+        // y se decide aqui, con todos delante.
+        //
+        // El foco solo sigue a la tarjeta cuando el bloqueo es UNO. La regla de
+        // "si algo se mueve, el foco lo sigue" habla de UNA accion del usuario;
+        // aqui son N eventos del sistema y seguir a uno de los dos seria elegir
+        // al azar por el.
+        let follow = blocks.len() == 1;
+        let mut published: Vec<Published> = Vec::new();
         for b in blocks {
-            self.publish_block(&b);
+            if let Some(p) = self.publish_block(&b, follow) {
+                published.push(p);
+            }
+        }
+        if let Some(msg) = blocks_summary(&published) {
+            self.status = msg;
         }
     }
 
@@ -584,22 +604,42 @@ impl App {
     /// no lo es. Cuando la tarjeta no se mueve se dice, con el motivo: una
     /// tarjeta que se queda en In Progress con un comentario de bloqueo es
     /// confusa si nadie explica por que.
-    fn publish_block(&mut self, b: &Blocked) {
+    ///
+    /// NO escribe en la barra: devuelve lo que habria que decir. Quien llama
+    /// puede tener varios bloqueos del mismo refresco y solo hay una linea de
+    /// estado; escribir aqui hacia que el ultimo borrase a los demas.
+    ///
+    /// `follow` dice si la seleccion puede seguir a la tarjeta. Con varios
+    /// bloqueos a la vez no hay una tarjeta a la que seguir, ver
+    /// `drive_continuous`.
+    fn publish_block(&mut self, b: &Blocked, follow: bool) -> Option<Published> {
         let Source::Jira(j) = &self.source else {
-            return;
+            return None;
         };
         let Some(a) = j.assignments.for_pane(&b.pane_id) else {
-            self.status = format!(
-                "continuous off · {} needs you: {} — no story is registered for this pane, \
-                 so nothing was written to Jira",
-                b.loc, b.reason
-            );
-            return;
+            // Sin story no hay clave con la que agregar, asi que este aviso no
+            // entra en el recuento: se cuenta aparte, entero, porque es el unico
+            // sitio donde el usuario se entera de que en Jira no se escribio
+            // nada. Si viene acompanado de bloqueos con tarjeta, el agregado de
+            // aquellos gana la barra — pero el modo ya quedo apagado y el pane
+            // marcado, que es lo accionable.
+            return Some(Published {
+                key: None,
+                msg: format!(
+                    "continuous off · {} needs you: {} — no story is registered for this pane, \
+                     so nothing was written to Jira",
+                    b.loc, b.reason
+                ),
+            });
         };
         let key = a.story_key.clone();
         let moved = orchestrator::block_story(&j.client, &key, &b.reason);
-        self.status = block_summary(&key, b, &moved);
-        self.land_card(&key, moved.moved_to.as_deref());
+        let msg = block_summary(&key, b, &moved);
+        self.land_card(&key, moved.moved_to.as_deref(), follow);
+        Some(Published {
+            key: Some(key),
+            msg,
+        })
     }
 
     /// Aterriza en el tablero la tarjeta que una operacion acaba de mover:
@@ -618,7 +658,13 @@ impl App {
     /// `moved_to` que aquellas le pasan.
     ///
     /// `to` es el estado nuevo, o `None` si la tarjeta no se movio.
-    fn land_card(&mut self, key: &str, to: Option<&str>) {
+    ///
+    /// `follow` dice si la seleccion puede irse detras. Es `false` cuando el
+    /// mismo refresco aterriza VARIAS tarjetas: la regla del foco vale para una
+    /// accion del usuario, no para N eventos del sistema, y con dos tarjetas
+    /// moviendose seguir a una seria arbitrario. El tablero SI se recoloca en
+    /// todos los casos: eso no es foco, es el dato.
+    fn land_card(&mut self, key: &str, to: Option<&str>, follow: bool) {
         // El tablero se actualiza SIN volver a la red: el estado nuevo lo
         // acabamos de escribir nosotros y lo conocemos. La tecla `r` sigue siendo
         // para los cambios hechos FUERA.
@@ -638,7 +684,7 @@ impl App {
         // cuando el proyecto no tiene ningun estado de bloqueo (MEDIDO: RM), no
         // hay a donde seguirla y saltar moveria el cursor sin que nada se haya
         // movido en pantalla.
-        if to.is_some() {
+        if to.is_some() && follow {
             self.select_story(key);
         }
     }
@@ -1459,8 +1505,10 @@ impl App {
                 self.status = start_summary(&s.story_key, &pane_id, &done);
                 opened = Some(pane_id);
                 // La tarjeta y la seleccion, en `land_card`: es el mismo aterrizaje
-                // que hace el bloqueo y esta explicado alli.
-                self.land_card(&s.story_key, done.moved_to.as_deref());
+                // que hace el bloqueo y esta explicado alli. Aqui el foco SI la
+                // sigue siempre: arrancar es una accion del usuario y hay una
+                // sola tarjeta.
+                self.land_card(&s.story_key, done.moved_to.as_deref(), true);
             }
             Err(e) => {
                 // El mensaje de cada variante ya dice que quedo hecho y que no.
@@ -1592,6 +1640,95 @@ fn block_summary(key: &str, b: &Blocked, done: &orchestrator::BlockedStory) -> S
         }
     }
     msg
+}
+
+/// Un bloqueo YA publicado: lo que hay que contar de el, y la clave de la
+/// tarjeta si la tuvo.
+///
+/// La clave va aparte del mensaje porque el agregado la necesita suelta: una
+/// senal sin asignacion no tiene tarjeta a la que mandar al usuario (`None`) y
+/// por eso no puede entrar en la lista de claves.
+struct Published {
+    key: Option<String>,
+    msg: String,
+}
+
+/// Columnas utiles de la barra de estado. Mismo numero que mide `block_summary`
+/// en sus pruebas: el `Paragraph` de `draw_status` no hace wrap, asi que lo que
+/// pase de aqui no se ve.
+const STATUS_COLS: usize = 78;
+
+/// Lo que se escribe en la barra tras publicar los bloqueos de UN refresco.
+///
+/// Con UNO, el mensaje detallado de `block_summary` tal cual: no se pierde nada
+/// de lo que ya se decia.
+///
+/// Con VARIOS se AGREGAN en una linea, porque solo hay una y la barra no hace
+/// wrap: antes cada `publish_block` escribia la suya y el ultimo borraba a los
+/// demas, asi que el usuario ni siquiera sabia que habia habido otro bloqueo.
+/// Quedarse con uno seria eso mismo con otro nombre. El agregado dice CUANTOS y
+/// CUALES:
+///
+///   `2 stories blocked · VT-3, VT-4 · see the cards`
+///
+/// No se pierde el detalle: cada tarjeta ensena su estado en la columna y el
+/// motivo entero esta en el comentario de Jira, que es donde vive la
+/// trazabilidad. La linea manda alli en vez de repetir dos motivos de longitud
+/// libre que no caben.
+///
+/// Se nombran las claves y no un "+1 more" porque un aviso que dice que hay algo
+/// mas sin decir cual obliga al usuario a buscarlo a mano.
+///
+/// Devuelve `None` cuando no hubo ningun bloqueo publicado, para no pisar lo que
+/// la barra estuviera diciendo (el `continuous off · … finished` de esta misma
+/// pasada, por ejemplo).
+fn blocks_summary(published: &[Published]) -> Option<String> {
+    match published {
+        [] => None,
+        [one] => Some(one.msg.clone()),
+        many => {
+            // El RECUENTO va delante y no se recorta nunca: es lo que ckan hizo.
+            // Las claves son el texto de longitud libre de esta linea, y son
+            // ellas las que ceden si no caben.
+            let head = format!("{} stories blocked", many.len());
+            const TAIL: &str = " · see the cards";
+            // Una senal sin story no tiene clave, y aqui no se inventa ninguna:
+            // su aviso completo se perdio en el agregado, pero el modo ya quedo
+            // apagado y el pane marcado en el tablero.
+            let keys: Vec<&str> = many.iter().filter_map(|p| p.key.as_deref()).collect();
+            if keys.is_empty() {
+                return Some(format!("{}{}", head, TAIL));
+            }
+            // Se mide en CARACTERES porque una clave de Jira es ASCII por
+            // construccion (`ABC-123`), y ahi caracter y columna coinciden. Lo
+            // de alrededor es literal nuestro, tambien ASCII salvo el `·`, que
+            // ocupa una.
+            let budget = STATUS_COLS
+                .saturating_sub(head.chars().count())
+                .saturating_sub(TAIL.chars().count());
+            let mut list = String::new();
+            let mut left = keys.len();
+            for k in &keys {
+                // ` · ` la primera, `, ` las siguientes.
+                let sep = if list.is_empty() { " · " } else { ", " };
+                // Si aun quedan claves detras hay que dejar sitio al `, …` que
+                // avisa de ellas: recortar sin marcarlo diria que la lista esta
+                // entera cuando no lo esta.
+                let mark = if left > 1 { ", …".chars().count() } else { 0 };
+                let need = sep.chars().count() + k.chars().count() + mark;
+                if list.chars().count() + need > budget {
+                    if !list.is_empty() {
+                        list.push_str(", …");
+                    }
+                    break;
+                }
+                list.push_str(sep);
+                list.push_str(k);
+                left -= 1;
+            }
+            Some(format!("{}{}{}", head, list, TAIL))
+        }
+    }
 }
 
 /// Que contarle al usuario tras un arranque con exito.
@@ -1819,7 +1956,7 @@ mod tests {
         // cuenta seguiria pasando aunque `run_start` dejara de engancharla, y
         // entonces no estaria probando el enganche sino a si misma. MEDIDO: con
         // los pasos a mano, quitar la llamada de `run_start` no rompia ningun test.
-        a.land_card("RM-9", Some("In Progress"));
+        a.land_card("RM-9", Some("In Progress"), true);
 
         assert_eq!(a.col, Col::InProgress);
         let Some((lane, i)) = a.selected() else {
@@ -1844,7 +1981,7 @@ mod tests {
         a.row = 1;
         let before = a.selected();
 
-        a.land_card("RM-404", Some("In Progress"));
+        a.land_card("RM-404", Some("In Progress"), true);
 
         assert_eq!(a.col, Col::Todo);
         assert_eq!(a.row, 1);
@@ -1880,7 +2017,7 @@ mod tests {
             "sin transicion no hay columna nueva a la que seguir"
         );
 
-        a.land_card("RM-9", done.moved_to.as_deref());
+        a.land_card("RM-9", done.moved_to.as_deref(), true);
 
         assert_eq!(a.col, Col::Todo, "el cursor no se movio solo");
         assert_eq!(a.row, 0);
@@ -2061,7 +2198,7 @@ mod tests {
         // Lo que hace el bloqueo cuando el proyecto SI tiene estado de bloqueo
         // (MEDIDO: VT). Se pasa por `land_card`, que es lo que llama
         // `publish_block`.
-        a.land_card("RM-9", Some("Blocked"));
+        a.land_card("RM-9", Some("Blocked"), true);
 
         assert_eq!(a.col, Col::Waiting, "el foco tiene que seguir a la tarjeta");
         let Some((lane, i)) = a.selected() else {
@@ -2083,7 +2220,7 @@ mod tests {
         a.row = 0;
         let before = a.selected();
 
-        a.land_card("RM-9", None);
+        a.land_card("RM-9", None, true);
 
         assert_eq!(a.col, Col::InProgress);
         assert_eq!(a.selected(), before);
@@ -2268,6 +2405,110 @@ mod tests {
             "una averia no puede disfrazarse del caso normal de RM: {}",
             msg
         );
+    }
+
+    fn published(key: &str) -> Published {
+        Published {
+            key: Some(key.into()),
+            msg: format!("{} blocked · 0:2.1 · card moved to Blocked · commented · falta algo", key),
+        }
+    }
+
+    #[test]
+    fn a_single_block_keeps_its_detailed_message() {
+        // SONDA DE CONTROL del agregado: con UNO no cambia nada de lo que se
+        // decia antes. Sin esta prueba, un agregado que se comiera tambien el
+        // caso normal pasaria desapercibido.
+        let one = published("VT-3");
+        let msg = blocks_summary(std::slice::from_ref(&one)).expect("un bloqueo tiene mensaje");
+        assert_eq!(msg, one.msg);
+    }
+
+    #[test]
+    fn no_blocks_at_all_leave_the_bar_alone() {
+        // Un refresco sin bloqueos no puede pisar lo que la barra dijera: en la
+        // misma pasada puede haberse escrito un `continuous off · … finished`.
+        assert_eq!(blocks_summary(&[]), None);
+    }
+
+    #[test]
+    fn two_blocks_in_the_same_refresh_name_both_stories() {
+        // EL FALLO: `drive_continuous` llamaba a `publish_block` por cada
+        // bloqueo y cada uno escribia en `self.status`, asi que el usuario solo
+        // veia el ultimo. Los dos comentarios SI llegaban a Jira; lo que se
+        // perdia era el aviso del primero, y callar un evento entero es peor que
+        // no avisar.
+        let msg = blocks_summary(&[published("VT-3"), published("VT-4")])
+            .expect("dos bloqueos tienen mensaje");
+        assert!(msg.contains("2 stories blocked"), "{}", msg);
+        assert!(msg.contains("VT-3"), "{}", msg);
+        assert!(msg.contains("VT-4"), "{}", msg);
+        // Y manda al sitio donde esta el detalle de cada uno.
+        assert!(msg.contains("see the cards"), "{}", msg);
+        // La linea entera cabe en la barra: si no, el agregado no arreglaria
+        // nada porque la segunda clave caeria fuera igual.
+        assert!(
+            msg.chars().count() <= 78,
+            "{} columnas: {}",
+            msg.chars().count(),
+            msg
+        );
+    }
+
+    #[test]
+    fn the_count_survives_when_the_keys_do_not_fit() {
+        // Lo que ckan HIZO va delante y no se recorta: el usuario tiene que
+        // saber CUANTAS sesiones se pararon aunque no quepan todas las claves.
+        // Las claves son el campo de longitud libre de esta linea y son ellas
+        // las que ceden.
+        let many: Vec<Published> = (1..=12)
+            .map(|n| published(&format!("PROJECT-{}", 1000 + n)))
+            .collect();
+        let msg = blocks_summary(&many).expect("doce bloqueos tienen mensaje");
+        assert!(msg.starts_with("12 stories blocked"), "{}", msg);
+        assert!(msg.contains("see the cards"), "{}", msg);
+        assert!(
+            msg.chars().count() <= 78,
+            "{} columnas: {}",
+            msg.chars().count(),
+            msg
+        );
+        // El recorte se MARCA: una lista cortada en seco diria que esas son
+        // todas las claves, y el recuento de delante estaria contradiciendola.
+        assert!(msg.contains('…'), "el recorte tiene que verse: {}", msg);
+        // Y lo que se ensena son claves enteras, no media clave: `PROJECT-101`
+        // mandaria a buscar una tarjeta que no existe.
+        for k in msg
+            .trim_start_matches("12 stories blocked · ")
+            .trim_end_matches(" · see the cards")
+            .split(", ")
+            .filter(|k| *k != "…")
+        {
+            assert!(
+                many.iter().any(|p| p.key.as_deref() == Some(k)),
+                "clave partida: {:?} en {}",
+                k,
+                msg
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_without_a_story_still_counts_but_names_no_key() {
+        // Una senal sin asignacion no tiene tarjeta: entra en el recuento —la
+        // sesion se paro de verdad— pero no se le puede inventar una clave a la
+        // que mandar al usuario.
+        let msg = blocks_summary(&[
+            published("VT-3"),
+            Published {
+                key: None,
+                msg: "continuous off · 0:3.0 needs you: algo".into(),
+            },
+        ])
+        .expect("dos bloqueos tienen mensaje");
+        assert!(msg.contains("2 stories blocked"), "{}", msg);
+        assert!(msg.contains("VT-3"), "{}", msg);
+        assert!(!msg.contains("None"), "{}", msg);
     }
 
     #[test]
