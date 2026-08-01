@@ -479,6 +479,12 @@ impl App {
         // el estado local. Se acumulan en vez de publicarse al vuelo porque el
         // bucle tiene prestado `self` y publicar necesita el cliente de Jira.
         let mut blocks: Vec<Blocked> = Vec::new();
+        // Las sesiones que dijeron "he terminado". Se acumulan por la MISMA razon
+        // que los bloqueos: escribir en `self.status` dentro del bucle hacia que
+        // el ultimo evento del refresco borrase a los anteriores. Y aqui la
+        // perdida es TOTAL, no parcial: un Done no deja tarjeta movida ni
+        // comentario en Jira, asi que la barra era el unico sitio donde se decia.
+        let mut finished: Vec<String> = Vec::new();
         for id in ids {
             let p = self.panes.iter().find(|p| p.id == id);
             // Etiqueta para el mensaje: la posicion si el pane la ensena, y su
@@ -502,14 +508,13 @@ impl App {
                 self.cont_armed.remove(&id);
                 match sig {
                     tmux::Signal::Done => {
-                        self.status = format!("continuous off · {} finished", loc);
+                        finished.push(loc);
                     }
                     tmux::Signal::Blocked { reason } => {
                         // Necesita algo de ti. Apagamos el modo igual que con
                         // Done (seguir mandando "continua" no desbloquea nada)
                         // y lo anotamos para que la tarjeta lo siga avisando.
                         self.store.set_blocked(&id);
-                        self.status = format!("continuous off · {} needs you", loc);
                         // Una sesion que no dijo por que sigue estando
                         // bloqueada: el motivo generico es lo que se publica,
                         // porque no comentar dejaria la tarjeta sin la unica
@@ -555,29 +560,30 @@ impl App {
         if dirty {
             self.persist();
         }
-        // Lo remoto, con lo local ya en disco. En el tablero de tmux no hay
-        // tarjeta a la que llegar y la lista se queda vacia sin coste.
+        // Lo remoto, con lo local ya en disco.
         //
-        // UN refresco puede traer VARIOS bloqueos: son 2 s de ventana, pero con
+        // UN refresco puede traer VARIOS eventos: son 2 s de ventana, pero con
         // el limite de 3 tareas por proyecto (T17) y varios proyectos abiertos
         // hay varias sesiones conduciendose a la vez, y el continuous existe
-        // justo para eso. Cada `publish_block` escribia en `self.status`, asi que
-        // el ultimo borraba al primero: los comentarios llegaban los dos a Jira
-        // pero en pantalla solo se anunciaba uno. Por eso el mensaje se DEVUELVE
-        // y se decide aqui, con todos delante.
+        // justo para eso. Cada evento escribia en `self.status`, asi que el
+        // ultimo borraba a los anteriores: los comentarios llegaban todos a Jira
+        // pero en pantalla solo se anunciaba uno, y un `Done` no deja ni
+        // comentario. Por eso ningun evento escribe en la barra: el mensaje se
+        // DEVUELVE y se decide una sola vez aqui, con todos delante.
         //
-        // El foco solo sigue a la tarjeta cuando el bloqueo es UNO. La regla de
-        // "si algo se mueve, el foco lo sigue" habla de UNA accion del usuario;
-        // aqui son N eventos del sistema y seguir a uno de los dos seria elegir
-        // al azar por el.
-        let follow = blocks.len() == 1;
+        // El foco solo sigue a la tarjeta cuando el refresco trajo UN solo
+        // evento. La regla de "si algo se mueve, el foco lo sigue" habla de UNA
+        // accion del usuario; aqui son N eventos del sistema y seguir a uno de
+        // ellos seria elegir al azar por el. Los `Done` cuentan para esa
+        // decision aunque no muevan tarjeta: si ademas de un bloqueo termino
+        // otra sesion, tampoco esta claro que el usuario estuviera mirando el
+        // bloqueo.
+        let follow = blocks.len() == 1 && finished.is_empty();
         let mut published: Vec<Published> = Vec::new();
-        for b in blocks {
-            if let Some(p) = self.publish_block(&b, follow) {
-                published.push(p);
-            }
+        for b in &blocks {
+            published.push(self.publish_block(b, follow));
         }
-        if let Some(msg) = blocks_summary(&published) {
+        if let Some(msg) = refresh_summary(&finished, &published) {
             self.status = msg;
         }
     }
@@ -606,15 +612,31 @@ impl App {
     /// confusa si nadie explica por que.
     ///
     /// NO escribe en la barra: devuelve lo que habria que decir. Quien llama
-    /// puede tener varios bloqueos del mismo refresco y solo hay una linea de
-    /// estado; escribir aqui hacia que el ultimo borrase a los demas.
+    /// puede tener varios bloqueos del mismo refresco —y ademas sesiones que
+    /// TERMINARON— y solo hay una linea de estado; escribir aqui hacia que el
+    /// ultimo borrase a los demas.
     ///
-    /// `follow` dice si la seleccion puede seguir a la tarjeta. Con varios
-    /// bloqueos a la vez no hay una tarjeta a la que seguir, ver
-    /// `drive_continuous`.
-    fn publish_block(&mut self, b: &Blocked, follow: bool) -> Option<Published> {
+    /// Devuelve SIEMPRE algo que decir, tambien en el tablero de tmux, donde no
+    /// hay Jira: alli el bloqueo tambien es un evento del que el usuario tiene
+    /// que enterarse, y antes lo escribia el bucle con el mismo defecto de que el
+    /// ultimo pisaba a los anteriores.
+    ///
+    /// `follow` dice si la seleccion puede seguir a la tarjeta. Solo cuando el
+    /// refresco trajo UN evento —ni otro bloqueo ni un `Done`—, porque con
+    /// varios no hay una tarjeta a la que seguir, ver `drive_continuous`.
+    fn publish_block(&mut self, b: &Blocked, follow: bool) -> Published {
         let Source::Jira(j) = &self.source else {
-            return None;
+            // Tablero de tmux: no hay tarjeta a la que llegar ni Jira del que
+            // hablar, asi que el aviso se queda en lo que ckan hizo (apagar el
+            // modo) y en el motivo. TAMBIEN se devuelve en vez de escribirse en
+            // la barra desde el bucle: aqui tambien puede haber varios bloqueos
+            // en el mismo refresco, y escribiendo dentro el ultimo borraba a los
+            // demas igual que en Jira. Su `kind` es propio para que el agregado
+            // no diga "nothing in Jira" de un tablero que no tiene Jira ninguno.
+            return Published {
+                kind: Kind::NoJira,
+                msg: format!("continuous off · {} needs you · {}", b.loc, b.reason),
+            };
         };
         let Some(a) = j.assignments.for_pane(&b.pane_id) else {
             // Sin story no hay clave: `key` va a `None` y el agregado lo cuenta
@@ -636,23 +658,23 @@ impl App {
             // habla y las dos clausulas juntas no cabian: MEDIDO, el prefijo
             // fijo se comia las 78 columnas y "nothing written to Jira" se
             // cortaba a media frase aunque el motivo fuese el ultimo.
-            return Some(Published {
-                key: None,
+            return Published {
+                kind: Kind::NoStory,
                 msg: format!(
                     "continuous off · {} needs you · no story registered · \
                      nothing in Jira · {}",
                     b.loc, b.reason
                 ),
-            });
+            };
         };
         let key = a.story_key.clone();
         let moved = orchestrator::block_story(&j.client, &key, &b.reason);
         let msg = block_summary(&key, b, &moved);
         self.land_card(&key, moved.moved_to.as_deref(), follow);
-        Some(Published {
-            key: Some(key),
+        Published {
+            kind: Kind::Story(key),
             msg,
-        })
+        }
     }
 
     /// Aterriza en el tablero la tarjeta que una operacion acaba de mover:
@@ -1655,15 +1677,29 @@ fn block_summary(key: &str, b: &Blocked, done: &orchestrator::BlockedStory) -> S
     msg
 }
 
-/// Un bloqueo YA publicado: lo que hay que contar de el, y la clave de la
-/// tarjeta si la tuvo.
+/// Un bloqueo YA publicado: lo que hay que contar de el, y en que acabo.
 ///
-/// La clave va aparte del mensaje porque el agregado la necesita suelta: una
-/// senal sin asignacion no tiene tarjeta a la que mandar al usuario (`None`) y
-/// por eso no puede entrar en la lista de claves.
+/// El desenlace va aparte del mensaje porque el agregado lo necesita suelto: los
+/// tres casos son noticias distintas y no pueden compartir recuento ni palabras.
 struct Published {
-    key: Option<String>,
+    kind: Kind,
     msg: String,
+}
+
+/// En que acabo un bloqueo, que es lo que decide como se cuenta al agregarlo.
+///
+/// Son tres poblaciones y no una porque mezclarlas mentiria: mandar a "see the
+/// cards" a un pane sin tarjeta hace buscar algo que no existe, y decir "nothing
+/// in Jira" en el tablero de tmux culpa a un Jira que no esta en juego.
+enum Kind {
+    /// Habia tarjeta: se movio (o se intento) y se comento. Lleva la clave para
+    /// que el agregado pueda nombrarla.
+    Story(String),
+    /// Tablero de Jira, pane sin asignacion: no habia clave a la que comentar.
+    NoStory,
+    /// Tablero de tmux: no hay Jira en esta vista, asi que no hay nada que
+    /// echar en falta ahi.
+    NoJira,
 }
 
 /// Columnas utiles de la barra de estado. Mismo numero que mide `block_summary`
@@ -1671,9 +1707,10 @@ struct Published {
 /// pase de aqui no se ve.
 const STATUS_COLS: usize = 78;
 
-/// Singular o plural segun el recuento. Existe porque el agregado cuenta dos
-/// poblaciones y las dos pueden valer uno: `1 story blocked · … · 1 pane with no
-/// story`. Un "1 stories" delataria que la linea la escribe una plantilla.
+/// Singular o plural segun el recuento. Existe porque el agregado cuenta varias
+/// poblaciones y cualquiera de ellas puede valer uno: `1 story blocked · … · 1
+/// pane with no story`. Un "1 stories" delataria que la linea la escribe una
+/// plantilla.
 fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
     if n == 1 {
         one
@@ -1682,87 +1719,140 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
     }
 }
 
-/// Lo que se escribe en la barra tras publicar los bloqueos de UN refresco.
+/// Lo que se escribe en la barra tras procesar los eventos de UN refresco.
 ///
-/// Con UNO, el mensaje detallado de `block_summary` tal cual: no se pierde nada
-/// de lo que ya se decia. Vale igual para el bloqueo SIN story, cuyo mensaje es
-/// el unico sitio donde se dice que en Jira no se escribio nada.
+/// Los eventos son de dos clases y las DOS entran aqui: las sesiones que
+/// TERMINARON (`Done`) y las que se BLOQUEARON. Antes cada una escribia en
+/// `self.status` segun ocurria, asi que el ultimo evento del refresco borraba a
+/// los anteriores — y no solo entre bloqueos: un bloqueo tapaba el aviso de una
+/// sesion que habia terminado, y dos `Done` se tapaban entre si. En el bloqueo
+/// lo que se pierde es el aviso (el comentario si llega a Jira); en el `Done` la
+/// perdida es TOTAL, porque no deja rastro en ningun otro sitio.
+///
+/// Con UN solo evento se dice el mensaje detallado de siempre, palabra por
+/// palabra: el de `block_summary`, el del bloqueo sin story —el unico sitio
+/// donde se dice que en Jira no se escribio nada— o el `continuous off · …
+/// finished`.
 ///
 /// Con VARIOS se AGREGAN en una linea, porque solo hay una y la barra no hace
-/// wrap: antes cada `publish_block` escribia la suya y el ultimo borraba a los
-/// demas, asi que el usuario ni siquiera sabia que habia habido otro bloqueo.
-/// Quedarse con uno seria eso mismo con otro nombre. El agregado dice CUANTOS y
-/// CUALES:
+/// wrap. Quedarse con uno seria el mismo descarte con otro nombre. El agregado
+/// dice CUANTOS y CUALES:
 ///
 ///   `2 stories blocked · VT-3, VT-4 · see the cards`
+///   `1 finished · 1 story blocked · VT-3 · see the cards`
+///   `2 finished · continuous off`
 ///
-/// Los bloqueos SIN story se cuentan APARTE y con sus propias palabras:
+/// Las poblaciones se cuentan POR SEPARADO porque no son la misma noticia y
+/// mezclarlas mentiria:
+///
+///   - las que tenian tarjeta acabaron en Jira y se pueden nombrar por clave;
+///   - las que no (`NoStory`) no bloquearon ninguna story ni escribieron nada, y
+///     mandarlas a "see the cards" haria buscar una tarjeta que no existe;
+///   - las del tablero de tmux (`NoJira`) no echan nada en falta en Jira, porque
+///     ahi no hay Jira ninguno;
+///   - los `Done` no son un bloqueo: nadie necesita nada, solo se apago el modo.
 ///
 ///   `1 story blocked · VT-3 · 1 pane with no story · nothing in Jira`
 ///   `2 panes blocked · no story registered · nothing written to Jira`
 ///
-/// La clausula del caso mixto es la corta ("nothing in Jira") porque comparte
-/// las 78 columnas con las claves; la del caso sin ninguna tarjeta puede ser la
-/// larga porque no compite con nada.
-///
-/// Meterlos en el recuento de "stories" seria mentir tres veces en la misma
-/// linea: no se bloqueo esa story (no habia ninguna asignada), no se escribio
-/// nada en Jira, y no hay tarjeta que mirar — el usuario iria al tablero a
-/// buscar algo que no existe. Aqui lo que ckan HIZO con esos panes fue apagar el
-/// modo y marcarlos, y eso es lo que se dice.
+/// La clausula de los huerfanos en el caso mixto es la corta ("nothing in Jira")
+/// porque comparte las 78 columnas con las claves; la del caso sin ninguna
+/// tarjeta puede ser la larga porque no compite con nada.
 ///
 /// No se pierde el detalle de los que SI tienen tarjeta: cada una ensena su
 /// estado en la columna y el motivo entero esta en el comentario de Jira, que es
 /// donde vive la trazabilidad. La linea manda alli en vez de repetir dos motivos
-/// de longitud libre que no caben.
+/// de longitud libre que no caben. De los `Done` no hay mas detalle que dar: lo
+/// unico que habia que decir era que terminaron y cuantos.
 ///
 /// Se nombran las claves y no un "+1 more" porque un aviso que dice que hay algo
 /// mas sin decir cual obliga al usuario a buscarlo a mano.
 ///
-/// Devuelve `None` cuando no hubo ningun bloqueo publicado, para no pisar lo que
-/// la barra estuviera diciendo (el `continuous off · … finished` de esta misma
-/// pasada, por ejemplo).
-fn blocks_summary(published: &[Published]) -> Option<String> {
-    match published {
-        [] => None,
-        [one] => Some(one.msg.clone()),
-        many => {
-            // Las dos poblaciones se cuentan por separado porque no son la misma
-            // noticia: una acabo en una tarjeta de Jira y la otra en ningun
-            // sitio.
-            let keys: Vec<&str> = many.iter().filter_map(|p| p.key.as_deref()).collect();
-            let orphans = many.len() - keys.len();
+/// Devuelve `None` SOLO cuando el refresco no trajo ningun evento, para no pisar
+/// lo que la barra estuviera diciendo (un nudge de esta misma pasada, por
+/// ejemplo). Cuando hay alguno, esta linea es la unica que se escribe.
+fn refresh_summary(finished: &[String], published: &[Published]) -> Option<String> {
+    match (finished, published) {
+        ([], []) => None,
+        // UN solo evento: su mensaje detallado, sin tocar.
+        ([loc], []) => Some(format!("continuous off · {} finished", loc)),
+        ([], [one]) => Some(one.msg.clone()),
+        _ => {
+            let mut keys: Vec<&str> = Vec::new();
+            let mut orphans = 0usize;
+            let mut no_jira = 0usize;
+            for p in published {
+                match &p.kind {
+                    Kind::Story(k) => keys.push(k),
+                    Kind::NoStory => orphans += 1,
+                    Kind::NoJira => no_jira += 1,
+                }
+            }
             // Lo que ckan HIZO va delante y no se recorta nunca. Las claves son
             // el unico campo de longitud libre de esta linea, y son ellas las que
             // ceden si no caben.
-            let head = match (keys.len(), orphans) {
-                // Ninguna tarjeta: la linea entera habla de panes. Ni "stories",
-                // ni "see the cards": no hay ninguna que ver.
-                (0, n) => {
-                    return Some(format!(
-                        "{} {} blocked · no story registered · nothing written to Jira",
-                        n,
-                        plural(n, "pane", "panes")
-                    ))
+            //
+            // Los `Done` abren la linea porque son la noticia mas corta y de
+            // tamano fijo: dejarlos para el final los pondria detras del campo
+            // recortable y volverian a perderse, que es justo el fallo.
+            let mut head = String::new();
+            if !finished.is_empty() {
+                head.push_str(&format!("{} finished", finished.len()));
+            }
+            // Los bloqueos de tmux se cuentan como panes, sin hablar de Jira: en
+            // esa vista no hay tarjetas ni comentarios que echar en falta.
+            let panes = orphans + no_jira;
+            if keys.is_empty() {
+                // Ninguna tarjeta: la parte de bloqueos habla de panes. Ni
+                // "stories", ni "see the cards": no hay ninguna que ver.
+                if panes > 0 {
+                    if !head.is_empty() {
+                        head.push_str(" · ");
+                    }
+                    head.push_str(&format!("{} {} blocked", panes, plural(panes, "pane", "panes")));
+                    // La clausula larga solo cuando el bloqueo es de Jira: en el
+                    // tablero de tmux no hay nada que se dejara de escribir.
+                    if orphans > 0 {
+                        head.push_str(" · no story registered · nothing written to Jira");
+                    }
                 }
-                (k, _) => format!("{} {} blocked", k, plural(k, "story", "stories")),
-            };
-            // La clausula de los huerfanos va detras de las claves pero se
-            // reserva ANTES de recortarlas: que no se escribio nada en Jira es
-            // accionable y no puede caerse por lo larga que sea una lista.
+                // Solo `Done`: se dice lo que ckan hizo con ellos, que es apagar
+                // el modo. Los `loc` no se nombran porque no hay nada que ir a
+                // mirar en ninguno — la sesion termino, y ya. Aqui `head` nunca
+                // esta vacio: sin panes bloqueados el refresco tuvo `Done`, y sin
+                // ninguna de las dos cosas se salio arriba por `([], [])`.
+                if panes == 0 {
+                    head.push_str(" · continuous off");
+                }
+                return Some(head);
+            }
+            if !head.is_empty() {
+                head.push_str(" · ");
+            }
+            head.push_str(&format!(
+                "{} {} blocked",
+                keys.len(),
+                plural(keys.len(), "story", "stories")
+            ));
+            // La clausula de los panes va detras de las claves pero se reserva
+            // ANTES de recortarlas: que no se escribio nada en Jira es accionable
+            // y no puede caerse por lo larga que sea una lista.
             //
             // Es mas corta que la del caso sin ninguna tarjeta —"nothing in
             // Jira", no "nothing written to Jira"— porque aqui comparte los 78
             // con las claves, y cada columna que ocupe se la quita a estas. Las
             // dos cosas que tiene que decir (cuantos panes y que no hay nada en
             // Jira) siguen ahi.
-            let tail = match orphans {
-                0 => " · see the cards".to_string(),
-                n => format!(
+            let tail = if panes == 0 {
+                " · see the cards".to_string()
+            } else if orphans > 0 {
+                format!(
                     " · {} {} with no story · nothing in Jira",
-                    n,
-                    plural(n, "pane", "panes")
-                ),
+                    panes,
+                    plural(panes, "pane", "panes")
+                )
+            } else {
+                format!(" · {} {} blocked", panes, plural(panes, "pane", "panes"))
             };
             // Se mide en CARACTERES porque una clave de Jira es ASCII por
             // construccion (`ABC-123`), y ahi caracter y columna coinciden. Lo
@@ -2477,10 +2567,13 @@ mod tests {
 
     fn published(key: &str) -> Published {
         Published {
-            key: Some(key.into()),
+            kind: Kind::Story(key.into()),
             msg: format!("{} blocked · 0:2.1 · card moved to Blocked · commented · falta algo", key),
         }
     }
+
+    /// Ningun `Done`, que es lo normal en las pruebas del agregado de bloqueos.
+    const NO_DONE: &[String] = &[];
 
     #[test]
     fn a_single_block_keeps_its_detailed_message() {
@@ -2488,15 +2581,16 @@ mod tests {
         // decia antes. Sin esta prueba, un agregado que se comiera tambien el
         // caso normal pasaria desapercibido.
         let one = published("VT-3");
-        let msg = blocks_summary(std::slice::from_ref(&one)).expect("un bloqueo tiene mensaje");
+        let msg = refresh_summary(NO_DONE, std::slice::from_ref(&one))
+            .expect("un bloqueo tiene mensaje");
         assert_eq!(msg, one.msg);
     }
 
     #[test]
     fn no_blocks_at_all_leave_the_bar_alone() {
-        // Un refresco sin bloqueos no puede pisar lo que la barra dijera: en la
-        // misma pasada puede haberse escrito un `continuous off · … finished`.
-        assert_eq!(blocks_summary(&[]), None);
+        // Un refresco sin NINGUN evento no puede pisar lo que la barra dijera:
+        // en la misma pasada puede haberse escrito un `continuous · nudged …`.
+        assert_eq!(refresh_summary(NO_DONE, &[]), None);
     }
 
     #[test]
@@ -2506,7 +2600,7 @@ mod tests {
         // veia el ultimo. Los dos comentarios SI llegaban a Jira; lo que se
         // perdia era el aviso del primero, y callar un evento entero es peor que
         // no avisar.
-        let msg = blocks_summary(&[published("VT-3"), published("VT-4")])
+        let msg = refresh_summary(NO_DONE, &[published("VT-3"), published("VT-4")])
             .expect("dos bloqueos tienen mensaje");
         assert!(msg.contains("2 stories blocked"), "{}", msg);
         assert!(msg.contains("VT-3"), "{}", msg);
@@ -2532,7 +2626,7 @@ mod tests {
         let many: Vec<Published> = (1..=12)
             .map(|n| published(&format!("PROJECT-{}", 1000 + n)))
             .collect();
-        let msg = blocks_summary(&many).expect("doce bloqueos tienen mensaje");
+        let msg = refresh_summary(NO_DONE, &many).expect("doce bloqueos tienen mensaje");
         assert!(msg.starts_with("12 stories blocked"), "{}", msg);
         assert!(msg.contains("see the cards"), "{}", msg);
         assert!(
@@ -2553,7 +2647,8 @@ mod tests {
             .filter(|k| *k != "…")
         {
             assert!(
-                many.iter().any(|p| p.key.as_deref() == Some(k)),
+                many.iter()
+                    .any(|p| matches!(&p.kind, Kind::Story(s) if s == k)),
                 "clave partida: {:?} en {}",
                 k,
                 msg
@@ -2565,7 +2660,7 @@ mod tests {
     /// story, para que estas pruebas midan el texto real y no uno inventado.
     fn orphan() -> Published {
         Published {
-            key: None,
+            kind: Kind::NoStory,
             msg: "continuous off · 0:3.0 needs you · no story registered · \
                   nothing in Jira · algo"
                 .into(),
@@ -2592,8 +2687,11 @@ mod tests {
             loc: "0:3.0".into(),
             reason: "falta el token de Stripe y no lo tengo a mano ahora, mira el vault".into(),
         };
-        let p = a.publish_block(&b, true).expect("un bloqueo siempre avisa");
-        assert!(p.key.is_none(), "sin asignacion no hay clave: {:?}", p.key);
+        let p = a.publish_block(&b, true);
+        assert!(
+            matches!(p.kind, Kind::NoStory),
+            "sin asignacion no hay clave que contar"
+        );
         let seen: String = p.msg.chars().take(78).collect();
         assert!(
             seen.contains("nothing in Jira"),
@@ -2613,7 +2711,7 @@ mod tests {
         // "stories" y su mensaje —el unico sitio donde se dice que en Jira no se
         // escribio nada— se descartaba entero. La linea anunciaba dos stories
         // bloqueadas y mandaba a mirar dos tarjetas, cuando una no existia.
-        let msg = blocks_summary(&[published("VT-3"), orphan()]).expect("dos bloqueos avisan");
+        let msg = refresh_summary(NO_DONE, &[published("VT-3"), orphan()]).expect("dos bloqueos avisan");
         // Se bloqueo UNA story, no dos.
         assert!(msg.contains("1 story blocked"), "{}", msg);
         assert!(!msg.contains("2 stories"), "{}", msg);
@@ -2626,7 +2724,7 @@ mod tests {
         // Con dos claves reales y un huerfano las dos claves CABEN: la clausula
         // del huerfano es corta justo para eso, y una lista recortada teniendo
         // sitio mandaria a buscar a mano una tarjeta que se podia nombrar.
-        let both = blocks_summary(&[published("VT-3"), published("VT-4"), orphan()])
+        let both = refresh_summary(NO_DONE, &[published("VT-3"), published("VT-4"), orphan()])
             .expect("tres bloqueos avisan");
         assert!(both.contains("VT-3") && both.contains("VT-4"), "{}", both);
         assert!(!both.contains('…'), "no hacia falta recortar: {}", both);
@@ -2644,7 +2742,7 @@ mod tests {
         // `2 stories blocked · see the cards`, y las tres cosas eran falsas a la
         // vez — ninguna story bloqueada, nada escrito en Jira y ninguna tarjeta
         // que mirar.
-        let msg = blocks_summary(&[orphan(), orphan()]).expect("dos bloqueos avisan");
+        let msg = refresh_summary(NO_DONE, &[orphan(), orphan()]).expect("dos bloqueos avisan");
         // "no story registered" SI aparece: lo que no puede aparecer es la
         // afirmacion de que alguna se bloqueo.
         assert!(
@@ -2663,7 +2761,7 @@ mod tests {
         // SONDA DE CONTROL de las dos de arriba: con UNO solo, el aviso entero
         // —incluido el "nothing was written to Jira"— sigue llegando tal cual.
         let one = orphan();
-        let msg = blocks_summary(std::slice::from_ref(&one)).expect("un bloqueo avisa");
+        let msg = refresh_summary(NO_DONE, std::slice::from_ref(&one)).expect("un bloqueo avisa");
         assert_eq!(msg, one.msg);
     }
 
@@ -2674,12 +2772,115 @@ mod tests {
         // vez de "no caben". No es alcanzable con claves reales de Jira, pero la
         // rama existe.
         let long = "P".repeat(60);
-        let msg =
-            blocks_summary(&[published(&long), published(&long)]).expect("dos bloqueos avisan");
+        let msg = refresh_summary(NO_DONE, &[published(&long), published(&long)])
+            .expect("dos bloqueos avisan");
         assert!(msg.starts_with("2 stories blocked"), "{}", msg);
         assert!(msg.contains('…'), "el recorte tiene que verse: {}", msg);
         assert!(!msg.contains(&long), "no cabia ninguna clave: {}", msg);
         assert!(msg.chars().count() <= 78, "{}: {}", msg.chars().count(), msg);
+    }
+
+    /// Un `Done` del refresco, con el `loc` que el usuario ve en la barra.
+    fn done(loc: &str) -> String {
+        loc.to_string()
+    }
+
+    #[test]
+    fn a_lone_done_keeps_its_whole_message() {
+        // SONDA DE CONTROL de las dos de abajo: con UN solo `Done` el aviso es
+        // exactamente el de siempre. Un agregado que se comiera tambien el caso
+        // normal pasaria desapercibido sin esta prueba.
+        let msg = refresh_summary(&[done("0:2.1")], &[]).expect("un Done avisa");
+        assert_eq!(msg, "continuous off · 0:2.1 finished");
+    }
+
+    #[test]
+    fn a_done_is_not_erased_by_a_block_of_the_same_refresh() {
+        // EL FALLO: la rama `Done` escribia `continuous off · … finished` en la
+        // barra y despues el resumen de los bloqueos sobrescribia `self.status`
+        // sin condiciones, asi que en un refresco con un `Done` y un bloqueo el
+        // usuario solo veia el bloqueo. Y no reaparecia nunca: la senal ya se
+        // habia consumido y el `Done` no deja tarjeta movida ni comentario en
+        // Jira, asi que la barra era el UNICO sitio donde se decia.
+        let msg = refresh_summary(&[done("0:2.1")], &[published("VT-3")])
+            .expect("dos eventos avisan");
+        assert!(msg.contains("1 finished"), "el Done se perdio: {}", msg);
+        assert!(msg.contains("1 story blocked"), "{}", msg);
+        assert!(msg.contains("VT-3"), "{}", msg);
+        assert!(msg.contains("see the cards"), "{}", msg);
+        assert!(msg.chars().count() <= 78, "{}: {}", msg.chars().count(), msg);
+        // Y el recuento de los `Done` va DELANTE de las claves, que es el campo
+        // que se recorta: detras se perderia otra vez en cuanto no cupieran.
+        let many: Vec<Published> = (1..=12)
+            .map(|n| published(&format!("PROJECT-{}", 1000 + n)))
+            .collect();
+        let tight = refresh_summary(&[done("0:2.1"), done("0:3.0")], &many)
+            .expect("catorce eventos avisan");
+        assert!(tight.starts_with("2 finished · 12 stories blocked"), "{}", tight);
+        assert!(
+            tight.chars().count() <= 78,
+            "{}: {}",
+            tight.chars().count(),
+            tight
+        );
+    }
+
+    #[test]
+    fn two_dones_in_the_same_refresh_do_not_erase_each_other() {
+        // EL OTRO FALLO, sin ningun bloqueo de por medio: dos sesiones que
+        // terminaban en el mismo refresco escribian las dos en la barra y solo
+        // quedaba la ultima. Aqui la perdida es TOTAL —un `Done` no deja rastro
+        // en Jira— asi que el recuento tiene que decir que fueron dos.
+        let msg = refresh_summary(&[done("0:2.1"), done("0:3.0")], &[])
+            .expect("dos Done avisan");
+        assert!(msg.contains("2 finished"), "{}", msg);
+        // Y sigue diciendo lo que ckan hizo con ellas.
+        assert!(msg.contains("continuous off"), "{}", msg);
+        // Sin hablar de bloqueos: nadie necesita nada del usuario.
+        assert!(!msg.contains("blocked"), "no hubo bloqueos: {}", msg);
+        assert!(msg.chars().count() <= 78, "{}: {}", msg.chars().count(), msg);
+    }
+
+    #[test]
+    fn a_done_with_a_block_that_has_no_story_counts_both_apart() {
+        // Las tres poblaciones a la vez: la linea no puede mezclarlas. El `Done`
+        // no es un bloqueo y el pane sin story no bloqueo ninguna story.
+        let msg = refresh_summary(&[done("0:2.1")], &[orphan()]).expect("dos eventos avisan");
+        assert!(msg.contains("1 finished"), "{}", msg);
+        assert!(msg.contains("1 pane blocked"), "{}", msg);
+        assert!(
+            !msg.contains("story blocked") && !msg.contains("stories blocked"),
+            "no se bloqueo ninguna story: {}",
+            msg
+        );
+        assert!(msg.contains("nothing written to Jira"), "{}", msg);
+        assert!(!msg.contains("see the cards"), "no hay tarjetas: {}", msg);
+        assert!(msg.chars().count() <= 78, "{}: {}", msg.chars().count(), msg);
+    }
+
+    #[test]
+    fn a_block_in_the_tmux_board_is_announced_and_never_blames_jira() {
+        // El tablero de tmux no tiene Jira, asi que su bloqueo no puede decir
+        // que "no se escribio nada en Jira": no habia nada que escribir. Pero SI
+        // tiene que anunciarse, y con varios en el mismo refresco tampoco puede
+        // pisarse — antes lo escribia el bucle y el ultimo borraba a los demas.
+        let mut a = App::empty(Source::Tmux);
+        let b = Blocked {
+            pane_id: "%99".into(),
+            loc: "0:3.0".into(),
+            reason: "falta una credencial".into(),
+        };
+        let p = a.publish_block(&b, true);
+        assert!(matches!(p.kind, Kind::NoJira), "en tmux no hay tarjeta");
+        assert!(p.msg.contains("0:3.0 needs you"), "{}", p.msg);
+        assert!(p.msg.contains("falta una credencial"), "{}", p.msg);
+        assert!(!p.msg.contains("Jira"), "en tmux no hay Jira: {}", p.msg);
+        // Y con dos, el agregado los cuenta sin inventarse un Jira ausente.
+        let two = refresh_summary(NO_DONE, &[a.publish_block(&b, false), a.publish_block(&b, false)])
+            .expect("dos bloqueos avisan");
+        assert!(two.contains("2 panes blocked"), "{}", two);
+        assert!(!two.contains("Jira"), "en tmux no hay Jira: {}", two);
+        assert!(two.chars().count() <= 78, "{}: {}", two.chars().count(), two);
     }
 
     #[test]
@@ -3152,3 +3353,4 @@ mod tests {
         );
     }
 }
+
