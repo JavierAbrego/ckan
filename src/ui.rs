@@ -514,6 +514,19 @@ fn draw_section(buf: &mut Buffer, area: Rect, app: &App, lane: usize, col: Col, 
 /// Sin seleccion no se desplaza nada: las otras dos secciones de la lane, y las
 /// lanes que no tienen el cursor, se quedan mostrando sus primeras tarjetas, que
 /// es lo que el usuario espera de una columna que no esta tocando.
+///
+/// Lo que la columna esconde se DICE, con la misma marca `▲ more` / `▼ more` que
+/// el scroll de swimlanes (`draw_lanes`): el usuario ya sabe que significa, y dos
+/// vocabularios para el mismo hecho serian dos cosas que aprender. Hasta la ronda
+/// 7 la columna no se desplazaba y no podia esconder nada; desde que se desplaza,
+/// callarlo es un descarte silencioso — MEDIDO: 15 tarjetas, 9 visibles, 4
+/// escondidas arriba y ningun aviso.
+///
+/// Cada marca se lleva una fila ENTERA del area, y esa reserva NO depende de que
+/// esta columna tenga la seleccion. Estamparla encima de lo ya pintado, que es lo
+/// que se hacia antes, se comia texto de las columnas sin seleccion —MEDIDO a
+/// 80x24 con las tres pobladas: `hasta el borde d▼ more`, con `erecho` borrado—,
+/// que es el mismo descarte silencioso que la marca venia a evitar.
 fn render_cards<F>(
     buf: &mut Buffer,
     area: Rect,
@@ -524,76 +537,78 @@ fn render_cards<F>(
     F: Fn(usize, u16) -> Vec<Line<'static>>,
 {
     let cards: Vec<Vec<Line<'static>>> = idxs.iter().map(|&i| render_card(i, area.width)).collect();
-    let avail = area.height as usize;
     let total: usize = cards.iter().map(|c| c.len()).sum();
-    let scroll = match sel {
-        Some(s) => {
-            let top: usize = cards.iter().take(s).map(|c| c.len()).sum();
-            let bottom = top + cards.get(s).map(|c| c.len()).unwrap_or(0);
-            // La marca de "hay mas arriba" ocupa la primera fila y la de "hay
-            // mas abajo" la ultima, asi que la ventana util para la tarjeta
-            // seleccionada encoge. Se descuenta ANTES de alinear para que la
-            // marca no tape justo la tarjeta que este desplazamiento existe
-            // para ensenar: si no, alinear el borde inferior con el area y
-            // pintar encima la marca volveria a cortar la seleccion, que es el
-            // defecto que M3 arreglo.
-            //
-            // Se descuenta 1 por arriba solo si de verdad va a haber marca
-            // arriba, y ahi hay una dependencia circular —la marca depende del
-            // scroll y el scroll de la marca— que se corta con el caso peor:
-            // si la tarjeta no cabe pegada al techo, es que habra algo encima.
-            // Primero el desplazamiento minimo que mete la tarjeta entera, sin
-            // pensar todavia en las marcas: si se sale por abajo se alinea su
-            // borde inferior con el area, y si se sale por arriba el superior.
-            // En medio no se toca, para que moverse entre tarjetas visibles no
-            // haga saltar la pantalla.
-            let mut sc = 0usize;
-            if bottom > avail {
-                sc = bottom - avail;
+    let height = area.height as usize;
+    // La marca solo se puede pintar si cabe a lo ancho; si no cabe, no se
+    // reserva fila para ella, porque una fila en blanco no avisa de nada y en
+    // una caja tan estrecha el sitio hace mas falta para la tarjeta.
+    let can_mark = area.width >= MORE_W;
+
+    // Dependencia circular: la marca depende del desplazamiento y el
+    // desplazamiento del alto que dejen las marcas. Se corta iterando sobre la
+    // decision hasta que se estabiliza. Dos vueltas bastan —cada marca solo
+    // puede aparecer, nunca desaparecer, al encoger la ventana— pero el bucle
+    // se deja acotado para no depender de esa demostracion.
+    let (mut up, mut down) = (false, false);
+    let mut scroll = 0usize;
+    for _ in 0..3 {
+        // Filas realmente disponibles para tarjetas: el area menos las que se
+        // llevan las marcas ya decididas.
+        let reserved = usize::from(up) + usize::from(down);
+        let avail = height.saturating_sub(reserved);
+        scroll = match sel {
+            // Primero el desplazamiento minimo que mete la tarjeta ENTERA: si
+            // se sale por abajo se alinea su borde inferior con la ventana, y
+            // si se sale por arriba el superior. En medio no se toca, para que
+            // moverse entre tarjetas visibles no haga saltar la pantalla.
+            Some(s) => {
+                let top: usize = cards.iter().take(s).map(|c| c.len()).sum();
+                let bottom = top + cards.get(s).map(|c| c.len()).unwrap_or(0);
+                let mut sc = bottom.saturating_sub(avail);
+                if top < sc {
+                    sc = top;
+                }
+                sc
             }
-            if top < sc {
-                sc = top;
-            }
-            // Ahora se le hace sitio a la marca de abajo, que solo aparece si
-            // queda contenido por debajo de la ventana, y luego a la de arriba
-            // por el mismo criterio. Cada una empuja el desplazamiento una fila,
-            // y se comprueba en este orden porque bajar el contenido puede hacer
-            // que aparezca la marca de arriba, nunca al reves.
-            if sc + avail < total && bottom + 1 > sc + avail {
-                sc += 1;
-            }
-            if sc > 0 && top < sc + 1 {
-                sc = top.saturating_sub(1);
-            }
-            sc
+            None => 0,
+        };
+        let (nu, nd) = if can_mark {
+            (scroll > 0, scroll + avail < total)
+        } else {
+            (false, false)
+        };
+        if (nu, nd) == (up, down) {
+            break;
         }
-        None => 0,
+        up = nu;
+        down = nd;
+    }
+
+    // El area de contenido excluye las filas de las marcas. Asi la marca cae
+    // SIEMPRE sobre fila libre, tenga o no seleccion esta columna, y nunca
+    // sobre texto de una tarjeta.
+    let content = Rect {
+        x: area.x,
+        y: area.y + u16::from(up),
+        width: area.width,
+        height: area
+            .height
+            .saturating_sub(u16::from(up) + u16::from(down)),
     };
     let items: Vec<Line<'static>> = cards.into_iter().flatten().collect();
     // `u16` porque es lo que pide `Paragraph::scroll`. Una pila que no cabe en
     // 65535 lineas no existe: la limita el numero de stories de un proyecto.
     Paragraph::new(items)
         .scroll((scroll.min(u16::MAX as usize) as u16, 0))
-        .render(area, buf);
+        .render(content, buf);
 
-    // Lo que la columna esconde se DICE, con la misma marca que el scroll de
-    // swimlanes (`draw_lanes`): el usuario ya sabe que significa `▲ more`, y dos
-    // vocabularios para el mismo hecho serian dos cosas que aprender. Hasta la
-    // ronda 7 la columna no se desplazaba y no podia esconder nada; desde que
-    // se desplaza, callarlo es un descarte silencioso — MEDIDO: 15 tarjetas, 9
-    // visibles, 4 escondidas arriba y ningun aviso.
-    //
-    // Se pinta ENCIMA de lo ya renderizado en vez de encoger el area: encoger
-    // reduciria el sitio de las tarjetas incluso cuando no hay nada escondido,
-    // y las marcas van justo en las filas que el desplazamiento de arriba ya ha
-    // dejado libres de la seleccion.
-    if area.width >= MORE_W && area.height > 0 {
+    if can_mark {
         let x = area.x + area.width - MORE_W;
-        if scroll > 0 {
+        if up {
             let s = Span::styled("▲ more", Style::default().fg(FAINT));
             buf.set_span(x, area.y, &s, MORE_W);
         }
-        if scroll + avail < total {
+        if down {
             let s = Span::styled("▼ more", Style::default().fg(FAINT));
             buf.set_span(x, area.y + area.height - 1, &s, MORE_W);
         }
@@ -2067,7 +2082,13 @@ mod tests {
         // escondidas arriba y NINGUN indicador. El scroll de dentro de la
         // columna es de la ronda 7; antes la columna no scrolleaba, asi que
         // nada podia esconderse en silencio.
-        let mut a = board_with_n_todo(15);
+        //
+        // Se mide con las TRES columnas pobladas, no con una sola: `contains`
+        // sobre un tablero de una columna sigue siendo cierto aunque la marca
+        // haya borrado texto de la columna vecina, que es donde vivia el
+        // defecto de la ronda 8.
+        let mut a = board_with_full_columns(15, 6, 4);
+        a.col = Col::Todo;
         for _ in 0..12 {
             a.move_row(1);
         }
@@ -2084,10 +2105,11 @@ mod tests {
         );
         // Y la marca NO se come la seleccion: eso seria reintroducir M3.
         assert!(
-            screen.contains("VT-53"),
+            screen.contains("VT-13"),
             "la seleccion tiene que verse entera:\n{}",
             screen
         );
+        assert_no_marker_eats_text(&screen, "avisa en los dos extremos");
     }
 
     #[test]
@@ -2157,6 +2179,133 @@ mod tests {
         }
     }
 
+    /// Un tablero con las TRES columnas pobladas y summaries que llegan al
+    /// borde derecho. Hace falta para medir el solapamiento de la marca: con
+    /// una sola columna la marca cae siempre sobre la columna que scrollea, y
+    /// el caso que se rompia —una columna SIN seleccion, que no reservaba
+    /// fila— no llega a existir.
+    fn board_with_full_columns(todo: usize, doing: usize, waiting: usize) -> App {
+        // Por defecto, summaries ASCII largos.
+        board_with_full_columns_named(todo, doing, waiting, |i| {
+            // Suficientemente largo para llegar al borde derecho de la caja:
+            // ahi es donde se pinta la marca, y por tanto donde el
+            // solapamiento se puede MEDIR.
+            format!("historia {} que llega hasta el borde derecho del todo", i)
+        })
+    }
+
+    /// Igual que `board_with_full_columns`, pero el summary lo decide quien
+    /// llama. Se parametriza para poder repetir la misma medida con texto no
+    /// ASCII sin duplicar el tablero.
+    fn board_with_full_columns_named<S>(
+        todo: usize,
+        doing: usize,
+        waiting: usize,
+        summary: S,
+    ) -> App
+    where
+        S: Fn(usize) -> String,
+    {
+        use crate::app::Jira;
+        use crate::jira::Story;
+        use crate::jira_board::{JiraBoard, ProjectLane};
+        let mut stories: Vec<Story> = Vec::new();
+        let push = |n: usize, status: &str, cat: &str, prefix: &str, out: &mut Vec<Story>| {
+            for i in 1..=n {
+                out.push(Story {
+                    key: format!("{}-{}", prefix, i),
+                    summary: summary(i),
+                    status: status.into(),
+                    status_category: cat.into(),
+                    attachments: Vec::new(),
+                    description: String::new(),
+                    description_truncated: false,
+                });
+            }
+        };
+        push(todo, "To Do", "new", "VT", &mut stories);
+        push(doing, "In Progress", "indeterminate", "VP", &mut stories);
+        push(waiting, "Blocked", "indeterminate", "VW", &mut stories);
+        App::empty(Source::Jira(Jira {
+            board: JiraBoard {
+                lanes: vec![ProjectLane::new("VT".into(), "vortextual".into(), stories)],
+            },
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: std::collections::HashMap::new(),
+            mappings: Vec::new(),
+            assignments: crate::store::Assignments::default(),
+        }))
+    }
+
+    /// Comprueba que ninguna marca de la pantalla ha borrado texto de una
+    /// tarjeta. Delante de una marca solo puede haber relleno: si hay una
+    /// letra pegada, esa letra es la ultima que sobrevivio al estampado y las
+    /// siguientes se perdieron. Se miran TODAS las apariciones de cada fila,
+    /// no la primera, porque en un tablero de tres columnas hay hasta tres
+    /// marcas por linea y la que solapaba era una de las de la derecha.
+    fn assert_no_marker_eats_text(screen: &str, ctx: &str) {
+        for line in screen.lines() {
+            for mark in ["▲ more", "▼ more"] {
+                for (at, _) in line.match_indices(mark) {
+                    let head = &line[..at];
+                    assert!(
+                        head.is_empty() || head.ends_with(' '),
+                        "{}: la marca {} esta pegada a texto de tarjeta, lo ha truncado: {:?}\n{}",
+                        ctx,
+                        mark,
+                        line,
+                        screen
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_marker_never_eats_a_character_of_any_card() {
+        // EL DEFECTO DE LA RONDA 8, REPRODUCIDO: la marca se estampaba encima
+        // de lo ya pintado, asi que en las columnas SIN seleccion —que no
+        // reservaban fila— borraba texto de la tarjeta. Medido a 80x24 con las
+        // tres columnas pobladas: la ultima fila de IN PROGRESS salia como
+        // `borde derecho de▼ more`, y `l todo` desaparecia. Es un descarte
+        // silencioso, la clase de defecto que A3 venia a corregir.
+        //
+        // Se mide comparando la pantalla CON marca contra la misma pantalla
+        // sin ella: quitando las marcas, las dos tienen que ser iguales. Si la
+        // marca hubiera borrado un caracter, la diferencia sobrevive al
+        // borrado y el test cae. Un `contains("▼ more")` no lo veria.
+        let mut a = board_with_full_columns(15, 6, 4);
+        a.col = Col::Todo;
+        for _ in 0..12 {
+            a.move_row(1);
+        }
+        let with = render_board(&a, 80, 24);
+        assert!(
+            with.contains("▲ more") && with.contains("▼ more"),
+            "la sonda no MIDE si no hay marcas que solapar:\n{}",
+            with
+        );
+        assert_no_marker_eats_text(&with, "tres columnas pobladas");
+        // Y el summary completo de una tarjeta de OTRA columna, la que no
+        // tiene la seleccion, sigue entero: es justo el que se cortaba.
+        assert!(
+            with.contains("hasta el borde derecho"),
+            "una tarjeta de la columna sin seleccion ha quedado cortada:\n{}",
+            with
+        );
+        // Recorrer la columna entera, porque el solapamiento depende de donde
+        // caiga el scroll y una sola posicion no lo cubre.
+        for step in 0..15 {
+            let s = render_board(&a, 80, 24);
+            assert_no_marker_eats_text(&s, &format!("paso {}", step));
+            a.move_row(1);
+        }
+    }
+
     #[test]
     fn the_tmux_column_announces_what_it_hides_too() {
         // Un dato medido en un sitio no es un dato universal: `render_cards` es
@@ -2165,7 +2314,12 @@ mod tests {
         let mut a = App::empty(Source::Tmux);
         for i in 1..=15 {
             a.store.prompts.push(crate::store::Prompt {
-                text: format!("Prompt numero {} para la sesion", i),
+                // El texto tiene que LLEGAR al borde derecho de la caja: ahi
+                // es donde se pinta la marca, y con un prompt corto el test no
+                // MIDE el solapamiento. Comprobado por mutacion: con
+                // "Prompt numero N para la sesion" este test seguia verde
+                // aunque la marca borrase texto.
+                text: format!("Prompt numero {} que llega hasta el borde derecho del todo", i),
                 lane: 0,
             });
         }
@@ -2184,6 +2338,75 @@ mod tests {
             "la seleccion tiene que verse entera:\n{}",
             screen
         );
+        // El solapamiento se mide TAMBIEN aqui: `render_cards` es comun, pero
+        // la caja del tablero de tmux tiene otro ancho y otras alturas de
+        // tarjeta, asi que la marca cae en otro sitio.
+        assert_no_marker_eats_text(&screen, "tablero de tmux");
+        for step in 0..15 {
+            let s = render_board(&a, 80, 24);
+            assert_no_marker_eats_text(&s, &format!("tmux paso {}", step));
+            a.move_row(1);
+        }
+    }
+
+    #[test]
+    fn the_marker_does_not_eat_a_wide_character_either() {
+        // Un caracter CJK ocupa DOS columnas, asi que las fronteras del
+        // recorte no coinciden con las de caracter y el desplazamiento cae en
+        // sitios distintos que con ASCII. Se recorre la columna entera, con
+        // las tres pobladas, comprobando que la seleccion se sigue viendo.
+        //
+        // ALCANCE MEDIDO, para que este test no prometa mas de lo que da: por
+        // mutacion (quitar la reserva de fila) este caso NO cae, porque con
+        // ideogramas el texto envuelve una celda antes de la columna donde se
+        // pinta la marca y no queda ningun caracter que borrar. Quien MIDE el
+        // solapamiento es `the_marker_never_eats_a_character_of_any_card`, en
+        // ASCII. Aqui se cubre que el ancho doble no rompa ni el
+        // desplazamiento ni la visibilidad de la seleccion.
+        let mut a = board_with_full_columns_named(15, 6, 4, |i| {
+            format!("historia {} 這是一個很長的中文標題會延伸到右邊", i)
+        });
+        a.col = Col::Todo;
+        for step in 0..15 {
+            let key = a
+                .selected()
+                .and_then(|(l, i)| {
+                    if let Source::Jira(j) = &a.source {
+                        j.board.stories(l, a.col).get(i).map(|s| s.key.clone())
+                    } else {
+                        None
+                    }
+                })
+                .expect("siempre hay una tarjeta seleccionada");
+            let screen = render_board(&a, 80, 24);
+            assert_no_marker_eats_text(&screen, &format!("CJK paso {}", step));
+            assert!(
+                screen.contains(&key),
+                "CJK paso {}: la seleccion ({}) no se ve entera:\n{}",
+                step,
+                key,
+                screen
+            );
+            a.move_row(1);
+        }
+    }
+
+    #[test]
+    fn reserving_the_marker_rows_survives_a_box_with_almost_no_height() {
+        // Reservar una fila por marca encoge el area de contenido, asi que una
+        // caja muy baja o muy estrecha podria quedarse sin filas. Ahi no puede
+        // haber panico ni desaparecer la seleccion: se degrada mostrando lo que
+        // quepa. 80x24 es el minimo del usuario, pero el terminal se puede
+        // encoger mientras ckan corre.
+        for (w, h) in [(80u16, 24u16), (80, 14), (80, 10), (60, 24), (40, 24), (30, 12)] {
+            let mut a = board_with_full_columns(15, 6, 4);
+            a.col = Col::Todo;
+            for _ in 0..12 {
+                a.move_row(1);
+            }
+            let screen = render_board(&a, w, h);
+            assert_no_marker_eats_text(&screen, &format!("{}x{}", w, h));
+        }
     }
 
     #[test]
