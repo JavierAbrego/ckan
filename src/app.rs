@@ -4495,7 +4495,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// El borrado va en `Drop` y no al final de cada test para que ocurra tambien
     /// cuando el test se pone ROJO, que es justo cuando mas se repite.
     ///
-    /// EL GUARDA SE QUEDA CON EL `App`, y ese es todo el diseño. Antes eran dos
+    /// EL GUARDA SE QUEDA CON EL `App`, y ese es todo el diseno. Antes eran dos
     /// locales sueltos —el guarda y el `App`—, asi que el borrado ocurria a
     /// tiempo solo si quien escribia el test los declaraba en el orden correcto
     /// y ademas ataba el guarda a un nombre (`_state` y no `_`, que lo suelta en
