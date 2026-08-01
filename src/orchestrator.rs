@@ -271,6 +271,20 @@ pub fn start(
     // 4. Transicion. La ultima porque es la unica que no se deshace sin dejar
     // rastro. Y solo si hace falta: si ya esta en un estado de desarrollo, no se
     // llama, porque la autotransicion escribe igualmente en el changelog.
+    //
+    // La transicion ocurre al ABRIR el pane, no al confirmar que la sesion de
+    // dentro sigue viva. Si esa sesion no sobrevive — el caso real es el dialogo
+    // de confianza de Claude, que se guarda por RUTA y por tanto vuelve a
+    // aparecer en cada worktree nuevo: elegir "No, exit" mata el pane — la
+    // tarjeta se queda en desarrollo sin sesion. Es un estado NORMAL y
+    // RECUPERABLE: el tablero lo ensena tal cual (`[In Progress] · no pane yet`)
+    // y `s` vuelve a abrir el pane sin re-transicionar, porque `is_dev_state`
+    // corta antes de llegar aqui.
+    //
+    // No se comprueba `pane_exists` antes de transicionar a proposito: entre el
+    // `split-window` y esa comprobacion pasan milisegundos y un rechazo humano
+    // tarda segundos, asi que cubriria el arranque fallido inmediato pero no
+    // este caso, dando la ilusion de estar cubierto sin estarlo.
     if is_dev_state(story.status) {
         return Ok(Started {
             assignment,
@@ -526,6 +540,17 @@ fn fetch_attachments(client: &JiraClient, worktree: &Path, story: &StoryRef) -> 
 /// sesion (y el visor) sepa que es un PNG. Por eso el punto sobrevive dentro del
 /// nombre y solo se neutraliza en los extremos.
 ///
+/// Sanear NO es reducir a ASCII. Se conserva cualquier alfabeto
+/// (`c.is_alphanumeric()`, no `is_ascii_alphanumeric()`), porque con el criterio
+/// ASCII `диаграмма.png`, `図.png` y `写真.png` acababan los tres como `png`,
+/// `png-2` y `png-3`: el mapeo nombre->origen se volvia irrecuperable y
+/// `日本語のファイル.jpeg` perdia hasta la extension, que pasaba a ser el nombre.
+/// La seguridad no se relaja: `/`, `\`, `..` y los puntos de los extremos no son
+/// alfanumericos en NINGUN alfabeto, asi que se siguen neutralizando igual.
+///
+/// Solo un nombre sin un solo caracter alfanumerico en ningun alfabeto (emoji
+/// puro, o solo puntos) cae en el fallback.
+///
 /// El resultado nunca esta vacio, nunca contiene separadores de ruta y nunca es
 /// `.` ni `..`.
 fn safe_filename(raw: &str) -> String {
@@ -539,7 +564,7 @@ fn safe_filename(raw: &str) -> String {
     for c in base.to_lowercase().chars() {
         // Sobre chars y no sobre bytes: un multibyte da UN guion, no uno por
         // byte. Mismo motivo que en `slug_for_key`.
-        if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+        if c.is_alphanumeric() || c == '.' || c == '_' || c == '-' {
             out.push(c);
         } else if !out.ends_with('-') {
             out.push('-');
@@ -962,6 +987,12 @@ mod tests {
             "/etc/passwd",
             "../../../../../../tmp/pwned",
             "....//....//x.png",
+            // Y con alfabetos que el saneado ahora CONSERVA: ampliar lo que se
+            // conserva no puede ampliar lo que escapa, porque ni `/` ni `\` ni
+            // `.` son alfanumericos en ningun alfabeto.
+            "../../写真.png",
+            "..\\..\\диаграмма.png",
+            "/etc/図.png",
         ] {
             let safe = safe_filename(evil);
             assert!(!safe.contains('/'), "{} -> {}", evil, safe);
@@ -1016,6 +1047,48 @@ mod tests {
     }
 
     #[test]
+    fn a_traversing_name_written_to_a_real_disk_lands_inside_the_directory() {
+        // Las otras pruebas de traversal razonan sobre la ruta; esta ESCRIBE.
+        // Se compone igual que el descargador (`dir.join(name)`) y se comprueba
+        // en el sistema de ficheros de verdad, que es donde el fallo doleria:
+        // un `..` que sobreviviera dejaria el fichero fuera del worktree.
+        //
+        // SONDA DE CONTROL incluida: primero se escribe SIN sanear para
+        // demostrar que la medida detecta el escape. Sin esa mitad, un "no
+        // escapo" no probaria nada, porque no sabriamos si la prueba mira.
+        let root = std::env::temp_dir().join(format!("ckan-traversal-{}", std::process::id()));
+        let dir = root.join("worktree/.ckan/attachments");
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = || std::fs::create_dir_all(&dir).is_ok();
+        assert!(mk(), "no se pudo preparar el directorio de la prueba");
+
+        let evil = "../../../escaped.png";
+        let outside = root.join("escaped.png");
+
+        // Sonda: el nombre CRUDO si escapa. Si esto no ocurriera, la mitad de
+        // abajo no estaria midiendo nada.
+        let _ = std::fs::write(dir.join(evil), b"probe");
+        assert!(
+            outside.exists(),
+            "la sonda de control no disparo: sin sanear tendria que haber escrito en {:?}",
+            outside
+        );
+        let _ = std::fs::remove_file(&outside);
+
+        // Y ahora la medida de verdad, con el saneado puesto.
+        let safe = safe_filename(evil);
+        assert!(std::fs::write(dir.join(&safe), b"real").is_ok());
+        assert!(
+            !outside.exists(),
+            "{} escapo del directorio de adjuntos",
+            evil
+        );
+        assert!(dir.join(&safe).exists(), "{} -> {} no se escribio", evil, safe);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_extension_survives_the_sanitising() {
         // Se conserva a proposito, al contrario que en `slug_for_key`: el mime
         // importa, y sin sufijo ningun visor sabe que abrir.
@@ -1025,10 +1098,26 @@ mod tests {
     }
 
     #[test]
-    fn spaces_accents_and_emoji_become_one_dash_each() {
-        // Un multibyte tiene que dar UN guion, no uno por byte.
-        assert_eq!(safe_filename("captura de ñ.png"), "captura-de-.png");
-        assert_eq!(safe_filename("día 😀 uno.png"), "d-a-uno.png");
+    fn a_non_latin_name_keeps_its_letters_and_its_extension() {
+        // MEDIDO con adjuntos reales: con el criterio ASCII estos cuatro
+        // acababan en disco como `png`, `png-2`, `png-3` y `png-4`, asi que
+        // nadie podia saber cual era cual, y `日本語のファイル.jpeg` perdia hasta
+        // la extension, que pasaba a ser el nombre. Sanear no es reducir a
+        // ASCII: lo que hay que neutralizar son los separadores, no los
+        // alfabetos.
+        assert_eq!(safe_filename("диаграмма.png"), "диаграмма.png");
+        assert_eq!(safe_filename("図.png"), "図.png");
+        assert_eq!(safe_filename("写真.png"), "写真.png");
+        assert_eq!(safe_filename("日本語のファイル.jpeg"), "日本語のファイル.jpeg");
+        assert_eq!(safe_filename("captura de ñ.png"), "captura-de-ñ.png");
+    }
+
+    #[test]
+    fn spaces_and_emoji_become_one_dash_each() {
+        // Un multibyte tiene que dar UN guion, no uno por byte. El emoji no es
+        // alfanumerico en ningun alfabeto, asi que sigue siendo un guion; la
+        // `i` acentuada si es una letra y se queda.
+        assert_eq!(safe_filename("día 😀 uno.png"), "día-uno.png");
         assert_eq!(safe_filename("a   b.png"), "a-b.png");
     }
 
@@ -1040,6 +1129,17 @@ mod tests {
         assert_eq!(safe_filename(""), "attachment");
         assert_eq!(safe_filename("..."), "attachment");
         assert_eq!(safe_filename("///"), "attachment");
+        // Un nombre de solo emoji no tiene un caracter alfanumerico en NINGUN
+        // alfabeto, asi que sigue cayendo aqui aun conservando unicode. Lo que
+        // importa es que sea determinista y que la extension sobreviva.
+        assert_eq!(safe_filename("🎸.png"), "png");
+        assert_eq!(safe_filename("🎸.png"), safe_filename("🎸.png"));
+        // Y que dos de estos no se pisen: es `unique_name` quien lo garantiza.
+        let first = safe_filename("🎸.png");
+        let taken = vec![first.clone()];
+        let second = unique_name(&safe_filename("🥁.png"), &taken);
+        assert_ne!(second, first);
+        assert_eq!(second, "png-2");
     }
 
     #[test]
