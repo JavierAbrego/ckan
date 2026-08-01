@@ -617,17 +617,30 @@ impl App {
             return None;
         };
         let Some(a) = j.assignments.for_pane(&b.pane_id) else {
-            // Sin story no hay clave con la que agregar, asi que este aviso no
-            // entra en el recuento: se cuenta aparte, entero, porque es el unico
-            // sitio donde el usuario se entera de que en Jira no se escribio
-            // nada. Si viene acompanado de bloqueos con tarjeta, el agregado de
-            // aquellos gana la barra — pero el modo ya quedo apagado y el pane
-            // marcado, que es lo accionable.
+            // Sin story no hay clave: `key` va a `None` y el agregado lo cuenta
+            // APARTE de las stories, con su propia clausula. No puede entrar en
+            // el recuento de "stories blocked" porque aqui no se bloqueo ninguna
+            // story ni se escribio nada en Jira, y mandar al usuario a "see the
+            // cards" le haria buscar una tarjeta que no existe.
+            //
+            // El MOTIVO va al final, detras del veredicto, por la misma razon
+            // que en `block_summary`: es el unico campo de longitud libre y la
+            // barra no hace wrap. Con el en medio (MEDIDO: un motivo corriente
+            // dejaba la linea en 119 columnas) lo que caia fuera era justo el
+            // "nothing written to Jira", asi que el usuario se quedaba esperando
+            // un comentario que nadie iba a escribir. Lo que se pierde ahora es
+            // la cola del motivo, que el usuario tiene delante en el pane.
+            //
+            // El veredicto tambien se dice mas corto —"no story registered", sin
+            // "for this pane"— porque el `loc` de delante ya dice de que pane se
+            // habla y las dos clausulas juntas no cabian: MEDIDO, el prefijo
+            // fijo se comia las 78 columnas y "nothing written to Jira" se
+            // cortaba a media frase aunque el motivo fuese el ultimo.
             return Some(Published {
                 key: None,
                 msg: format!(
-                    "continuous off · {} needs you: {} — no story is registered for this pane, \
-                     so nothing was written to Jira",
+                    "continuous off · {} needs you · no story registered · \
+                     nothing in Jira · {}",
                     b.loc, b.reason
                 ),
             });
@@ -1658,10 +1671,22 @@ struct Published {
 /// pase de aqui no se ve.
 const STATUS_COLS: usize = 78;
 
+/// Singular o plural segun el recuento. Existe porque el agregado cuenta dos
+/// poblaciones y las dos pueden valer uno: `1 story blocked · … · 1 pane with no
+/// story`. Un "1 stories" delataria que la linea la escribe una plantilla.
+fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
+    if n == 1 {
+        one
+    } else {
+        many
+    }
+}
+
 /// Lo que se escribe en la barra tras publicar los bloqueos de UN refresco.
 ///
 /// Con UNO, el mensaje detallado de `block_summary` tal cual: no se pierde nada
-/// de lo que ya se decia.
+/// de lo que ya se decia. Vale igual para el bloqueo SIN story, cuyo mensaje es
+/// el unico sitio donde se dice que en Jira no se escribio nada.
 ///
 /// Con VARIOS se AGREGAN en una linea, porque solo hay una y la barra no hace
 /// wrap: antes cada `publish_block` escribia la suya y el ultimo borraba a los
@@ -1671,10 +1696,25 @@ const STATUS_COLS: usize = 78;
 ///
 ///   `2 stories blocked · VT-3, VT-4 · see the cards`
 ///
-/// No se pierde el detalle: cada tarjeta ensena su estado en la columna y el
-/// motivo entero esta en el comentario de Jira, que es donde vive la
-/// trazabilidad. La linea manda alli en vez de repetir dos motivos de longitud
-/// libre que no caben.
+/// Los bloqueos SIN story se cuentan APARTE y con sus propias palabras:
+///
+///   `1 story blocked · VT-3 · 1 pane with no story · nothing in Jira`
+///   `2 panes blocked · no story registered · nothing written to Jira`
+///
+/// La clausula del caso mixto es la corta ("nothing in Jira") porque comparte
+/// las 78 columnas con las claves; la del caso sin ninguna tarjeta puede ser la
+/// larga porque no compite con nada.
+///
+/// Meterlos en el recuento de "stories" seria mentir tres veces en la misma
+/// linea: no se bloqueo esa story (no habia ninguna asignada), no se escribio
+/// nada en Jira, y no hay tarjeta que mirar — el usuario iria al tablero a
+/// buscar algo que no existe. Aqui lo que ckan HIZO con esos panes fue apagar el
+/// modo y marcarlos, y eso es lo que se dice.
+///
+/// No se pierde el detalle de los que SI tienen tarjeta: cada una ensena su
+/// estado en la columna y el motivo entero esta en el comentario de Jira, que es
+/// donde vive la trazabilidad. La linea manda alli en vez de repetir dos motivos
+/// de longitud libre que no caben.
 ///
 /// Se nombran las claves y no un "+1 more" porque un aviso que dice que hay algo
 /// mas sin decir cual obliga al usuario a buscarlo a mano.
@@ -1687,25 +1727,51 @@ fn blocks_summary(published: &[Published]) -> Option<String> {
         [] => None,
         [one] => Some(one.msg.clone()),
         many => {
-            // El RECUENTO va delante y no se recorta nunca: es lo que ckan hizo.
-            // Las claves son el texto de longitud libre de esta linea, y son
-            // ellas las que ceden si no caben.
-            let head = format!("{} stories blocked", many.len());
-            const TAIL: &str = " · see the cards";
-            // Una senal sin story no tiene clave, y aqui no se inventa ninguna:
-            // su aviso completo se perdio en el agregado, pero el modo ya quedo
-            // apagado y el pane marcado en el tablero.
+            // Las dos poblaciones se cuentan por separado porque no son la misma
+            // noticia: una acabo en una tarjeta de Jira y la otra en ningun
+            // sitio.
             let keys: Vec<&str> = many.iter().filter_map(|p| p.key.as_deref()).collect();
-            if keys.is_empty() {
-                return Some(format!("{}{}", head, TAIL));
-            }
+            let orphans = many.len() - keys.len();
+            // Lo que ckan HIZO va delante y no se recorta nunca. Las claves son
+            // el unico campo de longitud libre de esta linea, y son ellas las que
+            // ceden si no caben.
+            let head = match (keys.len(), orphans) {
+                // Ninguna tarjeta: la linea entera habla de panes. Ni "stories",
+                // ni "see the cards": no hay ninguna que ver.
+                (0, n) => {
+                    return Some(format!(
+                        "{} {} blocked · no story registered · nothing written to Jira",
+                        n,
+                        plural(n, "pane", "panes")
+                    ))
+                }
+                (k, _) => format!("{} {} blocked", k, plural(k, "story", "stories")),
+            };
+            // La clausula de los huerfanos va detras de las claves pero se
+            // reserva ANTES de recortarlas: que no se escribio nada en Jira es
+            // accionable y no puede caerse por lo larga que sea una lista.
+            //
+            // Es mas corta que la del caso sin ninguna tarjeta —"nothing in
+            // Jira", no "nothing written to Jira"— porque aqui comparte los 78
+            // con las claves, y cada columna que ocupe se la quita a estas. Las
+            // dos cosas que tiene que decir (cuantos panes y que no hay nada en
+            // Jira) siguen ahi.
+            let tail = match orphans {
+                0 => " · see the cards".to_string(),
+                n => format!(
+                    " · {} {} with no story · nothing in Jira",
+                    n,
+                    plural(n, "pane", "panes")
+                ),
+            };
             // Se mide en CARACTERES porque una clave de Jira es ASCII por
             // construccion (`ABC-123`), y ahi caracter y columna coinciden. Lo
             // de alrededor es literal nuestro, tambien ASCII salvo el `·`, que
             // ocupa una.
             let budget = STATUS_COLS
                 .saturating_sub(head.chars().count())
-                .saturating_sub(TAIL.chars().count());
+                .saturating_sub(tail.chars().count());
+            const MARK: &str = ", …";
             let mut list = String::new();
             let mut left = keys.len();
             for k in &keys {
@@ -1714,19 +1780,21 @@ fn blocks_summary(published: &[Published]) -> Option<String> {
                 // Si aun quedan claves detras hay que dejar sitio al `, …` que
                 // avisa de ellas: recortar sin marcarlo diria que la lista esta
                 // entera cuando no lo esta.
-                let mark = if left > 1 { ", …".chars().count() } else { 0 };
+                let mark = if left > 1 { MARK.chars().count() } else { 0 };
                 let need = sep.chars().count() + k.chars().count() + mark;
                 if list.chars().count() + need > budget {
-                    if !list.is_empty() {
-                        list.push_str(", …");
-                    }
+                    // La marca se pone TAMBIEN cuando no cupo ni la primera
+                    // clave: sin ella la linea diria un recuento y ninguna clave,
+                    // que se lee como "no hay claves" en vez de "no caben". Con
+                    // `, …` delante no queda bien, asi que ahi es ` · …`.
+                    list.push_str(if list.is_empty() { " · …" } else { MARK });
                     break;
                 }
                 list.push_str(sep);
                 list.push_str(k);
                 left -= 1;
             }
-            Some(format!("{}{}{}", head, list, TAIL))
+            Some(format!("{}{}{}", head, list, tail))
         }
     }
 }
@@ -2493,22 +2561,125 @@ mod tests {
         }
     }
 
+    /// Copia literal de lo que arma `publish_block` cuando el pane no tiene
+    /// story, para que estas pruebas midan el texto real y no uno inventado.
+    fn orphan() -> Published {
+        Published {
+            key: None,
+            msg: "continuous off · 0:3.0 needs you · no story registered · \
+                  nothing in Jira · algo"
+                .into(),
+        }
+    }
+
     #[test]
-    fn a_block_without_a_story_still_counts_but_names_no_key() {
-        // Una senal sin asignacion no tiene tarjeta: entra en el recuento —la
-        // sesion se paro de verdad— pero no se le puede inventar una clave a la
-        // que mandar al usuario.
-        let msg = blocks_summary(&[
-            published("VT-3"),
-            Published {
-                key: None,
-                msg: "continuous off · 0:3.0 needs you: algo".into(),
-            },
-        ])
-        .expect("dos bloqueos tienen mensaje");
-        assert!(msg.contains("2 stories blocked"), "{}", msg);
+    fn the_block_without_a_story_says_nothing_reached_jira_inside_the_bar() {
+        // Atraviesa `publish_block` de verdad: el pane no esta en
+        // `assignments`, y esa rama sale ANTES de tocar la red, asi que el
+        // cliente de mentira no llega a usarse. Si alguien cambia el texto en
+        // produccion, esta prueba lo ve.
+        //
+        // El motivo es el unico campo de longitud libre del mensaje y la barra
+        // no hace wrap, asi que va AL FINAL. Con el en medio, un motivo
+        // corriente (MEDIDO: 119 columnas) empujaba "nothing written to Jira"
+        // mas alla de la 78: el usuario leia que la sesion le necesitaba pero no
+        // que en Jira no habia quedado nada, y se quedaba esperando un
+        // comentario que nadie iba a escribir. Es el fallo que `f4ff5f9`
+        // arreglo en el bloqueo CON tarjeta, en la rama que no cubrio.
+        let mut a = jira_app("In Progress");
+        let b = Blocked {
+            pane_id: "%99".into(),
+            loc: "0:3.0".into(),
+            reason: "falta el token de Stripe y no lo tengo a mano ahora, mira el vault".into(),
+        };
+        let p = a.publish_block(&b, true).expect("un bloqueo siempre avisa");
+        assert!(p.key.is_none(), "sin asignacion no hay clave: {:?}", p.key);
+        let seen: String = p.msg.chars().take(78).collect();
+        assert!(
+            seen.contains("nothing in Jira"),
+            "el veredicto se sale de la barra: {}",
+            seen
+        );
+        assert!(seen.contains("no story registered"), "{}", seen);
+        // Y el motivo EMPIEZA dentro de la barra. Que se corte por detras es lo
+        // aceptado —es el campo de longitud libre y el usuario lo tiene entero
+        // en el pane—; lo que no vale es que no se vea ni el principio.
+        assert!(seen.contains("· fal"), "el motivo ni empieza: {}", seen);
+    }
+
+    #[test]
+    fn a_block_without_a_story_gets_its_own_clause() {
+        // EL FALLO: el bloqueo sin asignacion entraba en el recuento de
+        // "stories" y su mensaje —el unico sitio donde se dice que en Jira no se
+        // escribio nada— se descartaba entero. La linea anunciaba dos stories
+        // bloqueadas y mandaba a mirar dos tarjetas, cuando una no existia.
+        let msg = blocks_summary(&[published("VT-3"), orphan()]).expect("dos bloqueos avisan");
+        // Se bloqueo UNA story, no dos.
+        assert!(msg.contains("1 story blocked"), "{}", msg);
+        assert!(!msg.contains("2 stories"), "{}", msg);
         assert!(msg.contains("VT-3"), "{}", msg);
+        // Y el pane sin tarjeta se cuenta aparte, diciendo lo suyo.
+        assert!(msg.contains("1 pane with no story"), "{}", msg);
+        assert!(msg.contains("nothing in Jira"), "{}", msg);
         assert!(!msg.contains("None"), "{}", msg);
+        assert!(msg.chars().count() <= 78, "{}: {}", msg.chars().count(), msg);
+        // Con dos claves reales y un huerfano las dos claves CABEN: la clausula
+        // del huerfano es corta justo para eso, y una lista recortada teniendo
+        // sitio mandaria a buscar a mano una tarjeta que se podia nombrar.
+        let both = blocks_summary(&[published("VT-3"), published("VT-4"), orphan()])
+            .expect("tres bloqueos avisan");
+        assert!(both.contains("VT-3") && both.contains("VT-4"), "{}", both);
+        assert!(!both.contains('…'), "no hacia falta recortar: {}", both);
+        assert!(
+            both.chars().count() <= 78,
+            "{}: {}",
+            both.chars().count(),
+            both
+        );
+    }
+
+    #[test]
+    fn blocks_without_any_story_never_claim_a_story_was_blocked() {
+        // EL FALLO: con todos los bloqueos sin asignacion la linea decia
+        // `2 stories blocked · see the cards`, y las tres cosas eran falsas a la
+        // vez — ninguna story bloqueada, nada escrito en Jira y ninguna tarjeta
+        // que mirar.
+        let msg = blocks_summary(&[orphan(), orphan()]).expect("dos bloqueos avisan");
+        // "no story registered" SI aparece: lo que no puede aparecer es la
+        // afirmacion de que alguna se bloqueo.
+        assert!(
+            !msg.contains("stories blocked") && !msg.contains("story blocked"),
+            "no se bloqueo ninguna story: {}",
+            msg
+        );
+        assert!(!msg.contains("see the cards"), "no hay tarjetas: {}", msg);
+        assert!(msg.contains("2 panes blocked"), "{}", msg);
+        assert!(msg.contains("nothing written to Jira"), "{}", msg);
+        assert!(msg.chars().count() <= 78, "{}: {}", msg.chars().count(), msg);
+    }
+
+    #[test]
+    fn a_lone_block_without_a_story_keeps_its_whole_message() {
+        // SONDA DE CONTROL de las dos de arriba: con UNO solo, el aviso entero
+        // —incluido el "nothing was written to Jira"— sigue llegando tal cual.
+        let one = orphan();
+        let msg = blocks_summary(std::slice::from_ref(&one)).expect("un bloqueo avisa");
+        assert_eq!(msg, one.msg);
+    }
+
+    #[test]
+    fn the_trim_mark_shows_even_when_no_key_fits() {
+        // Si ni la PRIMERA clave cabe, la lista sale vacia: sin marca la linea
+        // diria un recuento y ninguna clave, que se lee como "no hay claves" en
+        // vez de "no caben". No es alcanzable con claves reales de Jira, pero la
+        // rama existe.
+        let long = "P".repeat(60);
+        let msg =
+            blocks_summary(&[published(&long), published(&long)]).expect("dos bloqueos avisan");
+        assert!(msg.starts_with("2 stories blocked"), "{}", msg);
+        assert!(msg.contains('…'), "el recorte tiene que verse: {}", msg);
+        assert!(!msg.contains(&long), "no cabia ninguna clave: {}", msg);
+        assert!(msg.chars().count() <= 78, "{}: {}", msg.chars().count(), msg);
     }
 
     #[test]
