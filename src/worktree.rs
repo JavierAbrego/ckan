@@ -304,6 +304,125 @@ pub fn exclude_in_worktree(worktree: &Path, pattern: &str) -> Result<(), Worktre
         })
 }
 
+/// El remoto contra el que se publica. Aislado aqui por el mismo motivo que
+/// `BRANCH_PREFIX`: es la convencion del usuario, no una ley. `start_point` ya
+/// asumia este nombre para la rama base, asi que la constante ademas junta en
+/// un sitio lo que estaba escrito dos veces.
+const REMOTE: &str = "origin";
+
+/// Si el worktree no tiene cambios sin commitear.
+///
+/// `status --porcelain` vacio es limpio. Incluye los ficheros sin seguir, y eso
+/// es lo que se quiere: un fichero nuevo que la sesion escribio y no anadio no
+/// entraria en el PR, y decirle al usuario que el PR lleva su trabajo cuando se
+/// queda fuera seria un aviso que miente. Lo que ckan deja en el worktree no
+/// cuenta: `.ckan/` esta excluido (ver `exclude_in_worktree`), asi que no ensucia
+/// esta respuesta.
+///
+/// Devuelve `Result` y no un `bool` a secas: si git no contesta, no se sabe si
+/// hay cambios, y colapsar eso en "esta limpio" publicaria un PR dando por
+/// bueno un worktree que nadie ha mirado.
+pub fn is_clean(worktree: &Path) -> Result<bool, WorktreeError> {
+    let out = run(worktree, &["status", "--porcelain"])?;
+    Ok(out.trim().is_empty())
+}
+
+/// La rama principal SEGUN EL REMOTO, que es la base del Pull Request.
+///
+/// Se PREGUNTA y no se cablea `main`: los dos repos medidos la usan, pero
+/// convertir un supuesto medido en dos sitios en una ley del codigo es el mismo
+/// error que `BLOCKED_STATES` evito al no inventar estados. Un repo con
+/// `master`, o con una rama de integracion propia, abriria el PR contra una base
+/// que no es la suya.
+///
+/// Es `main_branch` con otro nombre publico a proposito: aquella es privada y
+/// habla de "de donde parto al crear la rama", esta habla de "contra que se
+/// mergea". Hoy son el mismo dato y por eso comparten implementacion; separarlas
+/// en dos copias las haria divergir.
+pub fn base_branch(repo: &Path) -> String {
+    main_branch(repo)
+}
+
+/// Si la rama tiene commits que el remoto todavia no conoce.
+///
+/// Sirve para CONTAR lo que paso, no para decidir si se empuja: se empuja igual,
+/// y esta pregunta solo distingue "se subio trabajo nuevo" de "ya estaba todo
+/// alla". Decir "pushed" de un push que no movio ni un commit seria un aviso que
+/// miente, aunque de los inofensivos.
+///
+/// Hay que preguntarlo ANTES de empujar: despues la respuesta es siempre "nada".
+///
+/// `None` es "no se pudo saber", y no se colapsa en un booleano aqui: quien
+/// llama decide, y lo que decide es solo el verbo de un mensaje.
+pub fn has_unpushed(worktree: &Path, branch: &str) -> Option<bool> {
+    // Contra la copia local de la rama remota. Si no existe (la rama es nueva en
+    // el remoto), TODO esta sin empujar, que es la respuesta correcta.
+    let remote_ref = format!("refs/remotes/{}/{}", REMOTE, branch);
+    if !status_ok(worktree, &["show-ref", "--verify", "--quiet", &remote_ref]).unwrap_or(false) {
+        return Some(true);
+    }
+    let range = format!("{}/{}..{}", REMOTE, branch, branch);
+    let out = run(worktree, &["rev-list", "--count", &range]).ok()?;
+    let n: u64 = out.trim().parse().ok()?;
+    Some(n > 0)
+}
+
+/// Empuja la rama del worktree al remoto y la deja siguiendo a la de alla.
+///
+/// # El refspec es EXPLICITO, y esto es un arreglo de seguridad
+///
+/// Se manda `feat/x:refs/heads/feat/x` y NO `feat/x` a secas. MEDIDO en la sonda
+/// de T12, y es el fallo mas grave que ha aparecido en esta tarea: con
+/// `push.default = upstream` en la configuracion GLOBAL del usuario —que es la
+/// que tiene—, `git push -u origin feat/vt-70` NO crea `feat/vt-70` en el
+/// remoto: empuja esos commits AL UPSTREAM de la rama, que es `origin/main`
+/// porque la rama se creo desde ahi. Reproducido sobre un bare desechable: el
+/// commit de la story acabo en `refs/heads/main` del remoto y `feat/vt-70` no
+/// existia. En un repo de verdad eso es escribir en la rama principal del
+/// equipo, y ckan ademas anunciaba "PR opened" tan tranquilo.
+///
+/// La configuracion del usuario no es negociable ni se le toca: lo que se
+/// arregla es la orden. Un refspec con destino escrito entero no depende de
+/// `push.default`, ni de `remote.<name>.push`, ni del upstream que tenga la
+/// rama. Dice a que ref del remoto va, y va ahi.
+///
+/// `-u` deja la rama siguiendo a la SUYA de alla —ya con el refspec bueno— y no
+/// es cosmetico: `gh pr create --head` resuelve mejor con upstream puesto. La
+/// segunda vez es inofensivo: reescribe el upstream con el mismo valor.
+///
+/// NADA de `--force`: la rama puede tener commits que no son de esta sesion, y
+/// un push forzado los borraria del remoto sin preguntar. Si el push se rechaza
+/// por historia divergente, se dice y no se insiste — eso lo arregla el usuario,
+/// que es el unico que sabe cual de las dos historias vale.
+///
+/// El COMMIT no es cosa de esta funcion ni de este programa: lo hace la sesion.
+/// Adivinar que entra en un commit ajeno es la peor clase de automatizacion.
+///
+/// # Se COMPRUEBA que la rama llego, no basta con que git saliera con 0
+///
+/// Un codigo de salida NO prueba un efecto, y aqui esta MEDIDO: el push del
+/// caso de arriba salia con 0 y decia "Everything up-to-date" mientras la rama
+/// NO EXISTIA en el remoto. El refspec explicito cierra esa raiz, pero la
+/// pregunta cuesta una invocacion de git y lo que evita es abrir un Pull Request
+/// sobre una rama que no esta: `gh` fallaria despues con un mensaje sobre
+/// GitHub, mandando a mirar donde no es.
+pub fn push_branch(worktree: &Path, branch: &str) -> Result<(), WorktreeError> {
+    let refspec = format!("{}:refs/heads/{}", branch, branch);
+    run(worktree, &["push", "-u", REMOTE, &refspec])?;
+    let remote_ref = format!("refs/remotes/{}/{}", REMOTE, branch);
+    if status_ok(worktree, &["show-ref", "--verify", "--quiet", &remote_ref])? {
+        return Ok(());
+    }
+    Err(WorktreeError::Git {
+        what: format!("push {}", refspec),
+        status: None,
+        stderr: format!(
+            "git exited fine but {}/{} is still not there, so nothing proves the branch reached the remote",
+            REMOTE, branch
+        ),
+    })
+}
+
 /// Deshace lo que creo `ensure_for_key`: el worktree y, si la creamos nosotros,
 /// tambien la rama.
 ///
@@ -438,12 +557,12 @@ fn branch_exists(repo: &Path, branch: &str) -> Result<bool, WorktreeError> {
 /// arrastraria trabajo viejo al worktree nuevo. Si no hay remota, la local.
 fn start_point(repo: &Path) -> String {
     let base = main_branch(repo);
-    let remote = format!("refs/remotes/origin/{}", base);
+    let remote = format!("refs/remotes/{}/{}", REMOTE, base);
     if status_ok(repo, &["show-ref", "--verify", "--quiet", &remote]).unwrap_or(false) {
         // El fetch es de mejor esfuerzo: sin red seguimos partiendo de la copia
         // local de la remota, que es mejor que no arrancar la tarea.
-        let _ = status_ok(repo, &["fetch", "origin", &base]);
-        return format!("origin/{}", base);
+        let _ = status_ok(repo, &["fetch", REMOTE, &base]);
+        return format!("{}/{}", REMOTE, base);
     }
     base
 }
@@ -454,8 +573,10 @@ fn start_point(repo: &Path) -> String {
 /// REMOTO. Cuando no esta configurada (MEDIDO: vortextual.com no la tiene) se
 /// cae a los nombres habituales.
 fn main_branch(repo: &Path) -> String {
-    if let Ok(out) = run(repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]) {
-        if let Some(name) = out.trim().strip_prefix("refs/remotes/origin/") {
+    let head_ref = format!("refs/remotes/{}/HEAD", REMOTE);
+    let prefix = format!("refs/remotes/{}/", REMOTE);
+    if let Ok(out) = run(repo, &["symbolic-ref", &head_ref]) {
+        if let Some(name) = out.trim().strip_prefix(&prefix) {
             if !name.is_empty() {
                 return name.to_string();
             }
@@ -822,6 +943,205 @@ mod tests {
         assert!(out.lines().any(|l| l == ".ckan/attachments"), "{:?}", out);
 
         let _ = remove(&repo, &wt);
+    }
+
+    /// Un repo desechable con su remoto BARE al lado. Nunca se empuja a un
+    /// remoto de verdad: todo vive en un temporal del proceso.
+    fn scratch_repo_with_bare(name: &str) -> Option<(PathBuf, PathBuf)> {
+        let repo = scratch_repo(name);
+        let bare = repo.with_extension("git");
+        let _ = std::fs::remove_dir_all(&bare);
+        let ok = Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&bare)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            return None;
+        }
+        let bare_str = bare.to_string_lossy().into_owned();
+        for args in [
+            vec!["remote", "add", "origin", &bare_str],
+            vec!["push", "-q", "-u", "origin", "main"],
+        ] {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !ok {
+                return None;
+            }
+        }
+        Some((repo, bare))
+    }
+
+    #[test]
+    fn a_worktree_with_untracked_work_is_not_clean() {
+        // Un fichero SIN SEGUIR cuenta como sucio, y eso es lo que se quiere:
+        // no entraria en el PR, y decirle al usuario que su trabajo esta dentro
+        // cuando se queda fuera seria un aviso que miente.
+        let repo = scratch_repo("wt-clean");
+        // SONDA DE CONTROL: recien creado esta limpio. Sin esto, un `is_clean`
+        // que dijera "sucio" siempre pasaria la mitad de abajo sin medir nada.
+        let Ok(true) = is_clean(&repo) else {
+            // Sin git utilizable no hay nada que comprobar.
+            return;
+        };
+        std::fs::write(repo.join("nuevo.txt"), "sin anadir").expect("el test escribe su fichero");
+        assert_eq!(is_clean(&repo).ok(), Some(false), "un untracked ensucia");
+
+        // Y un cambio ya seguido tambien, que es el caso mas obvio.
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["add", "nuevo.txt"])
+            .output();
+        assert_eq!(is_clean(&repo).ok(), Some(false));
+    }
+
+    #[test]
+    fn a_pushed_branch_reaches_the_remote_and_stops_counting_as_unpushed() {
+        // El push es DE VERDAD, contra un bare local. Y se comprueba EN EL BARE:
+        // que `git push` salga con 0 no prueba que el commit este alli.
+        let Some((repo, bare)) = scratch_repo_with_bare("wt-push") else {
+            return;
+        };
+        for args in [
+            vec!["checkout", "-q", "-b", "feat/rm-9"],
+            vec!["commit", "-q", "--allow-empty", "-m", "el trabajo"],
+        ] {
+            let _ = Command::new("git").arg("-C").arg(&repo).args(&args).output();
+        }
+
+        // Antes del push: la rama no existe en el remoto, asi que TODO esta sin
+        // empujar. Es ademas la sonda de control del assert de abajo.
+        assert_eq!(has_unpushed(&repo, "feat/rm-9"), Some(true));
+        let log_before = Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["log", "--oneline", "feat/rm-9"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(!log_before, "el remoto no puede conocer la rama todavia");
+
+        assert!(push_branch(&repo, "feat/rm-9").is_ok());
+
+        let log = Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["log", "--oneline", "feat/rm-9"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        assert!(log.contains("el trabajo"), "el commit no llego: {:?}", log);
+
+        // Y ya no queda nada por empujar: es lo que distingue "se subio trabajo"
+        // de "ya estaba todo alla".
+        assert_eq!(has_unpushed(&repo, "feat/rm-9"), Some(false));
+
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn a_push_never_lands_on_the_main_branch_of_the_remote() {
+        // EL FALLO MAS GRAVE DE T12, reproducido. Con `push.default = upstream`
+        // —la configuracion GLOBAL del usuario— un `git push -u origin
+        // feat/vt-70` no crea esa rama en el remoto: manda sus commits al
+        // UPSTREAM de la rama, que es `origin/main` porque la rama se creo desde
+        // ahi. MEDIDO sobre un bare desechable: el commit de la story acababa en
+        // `refs/heads/main` del remoto y `feat/vt-70` no existia. En un repo de
+        // verdad eso es escribir en la rama principal del equipo.
+        //
+        // Este test pone esa MISMA configuracion en el repo desechable: sin
+        // ella, el push funcionaria por casualidad y el test no mediria nada.
+        let Some((repo, bare)) = scratch_repo_with_bare("wt-push-upstream") else {
+            return;
+        };
+        for args in [
+            vec!["config", "push.default", "upstream"],
+            vec!["checkout", "-q", "-b", "feat/rm-9", "--track", "origin/main"],
+            vec!["commit", "-q", "--allow-empty", "-m", "el trabajo"],
+        ] {
+            let _ = Command::new("git").arg("-C").arg(&repo).args(&args).output();
+        }
+        let main_before = Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["rev-parse", "refs/heads/main"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+
+        assert!(push_branch(&repo, "feat/rm-9").is_ok());
+
+        // La rama existe EN EL REMOTO con su nombre.
+        let branch = Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["rev-parse", "refs/heads/feat/rm-9"])
+            .output()
+            .map(|o| (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned()))
+            .unwrap_or((false, String::new()));
+        assert!(branch.0, "feat/rm-9 tiene que existir en el remoto");
+
+        // Y `main` del remoto NO SE HA MOVIDO. Es la mitad que importa: sin
+        // esto, un push que creara la rama Y ADEMAS pisara main pasaria.
+        let main_after = Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["rev-parse", "refs/heads/main"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        assert_eq!(
+            main_before, main_after,
+            "el push no puede tocar la rama principal del remoto"
+        );
+        assert_ne!(
+            branch.1.trim(),
+            main_after.trim(),
+            "el commit de la story no puede estar en main"
+        );
+
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn the_base_branch_is_asked_to_the_remote_and_never_hardcoded() {
+        // La decision explicita de T12: la base del PR se PREGUNTA. Un repo cuya
+        // principal se llama `trunk` tiene que dar `trunk`, no `main`. Cablear
+        // `main` convertiria un supuesto medido en dos repos en una ley.
+        let repo = scratch_repo("wt-base");
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["branch", "-M", "trunk"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        // Sin `origin/HEAD` se cae a los nombres habituales, y ninguno existe
+        // aqui: se devuelve el primero para que el error de git nombre lo que se
+        // buscaba. Con `origin/HEAD` puesto, manda el remoto.
+        let head = format!("refs/remotes/{}/trunk", REMOTE);
+        for args in [
+            vec!["update-ref", &head, "HEAD"],
+            vec![
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/trunk",
+            ],
+        ] {
+            let _ = Command::new("git").arg("-C").arg(&repo).args(&args).output();
+        }
+        assert_eq!(base_branch(&repo), "trunk");
     }
 
     #[test]

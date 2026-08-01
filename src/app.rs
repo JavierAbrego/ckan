@@ -61,23 +61,30 @@ impl Col {
 /// los proyectos configurados. En los dos casos, lo que la navegacion maneja es
 /// la POSICION de la lane en el orden de pintado.
 ///
-/// HASTA DONDE LLEGA LA COSTURA DE T18, Y DONDE NO. El `StateDir` que viaja en
-/// `App` hace inyectable el DISCO, y el cliente de Jira apunta a un servidor de
-/// mentira que hace inyectable el HTTP. Lo que NO cubre ninguno de los dos son
-/// los PROCESOS EXTERNOS: CONTADOS, hay CUATRO `Command::new` de produccion,
-/// dos en `tmux.rs` (el helper `tmux()` y `copy`) y dos en `worktree.rs`, sin
-/// ningun punto de inyeccion. `orchestrator.rs` no invoca ningun proceso: lanza
-/// `CLAUDE_CMD` a traves de `tmux::split_pane`, que entra por el helper de
-/// `tmux.rs` y por tanto ya esta contado. Por eso `do_send` se queda sin red
-/// aunque su `persist()` sea igual que los otros ocho: para atravesarlo hay que
-/// escribir en un pane de verdad.
+/// HASTA DONDE LLEGAN LAS COSTURAS, Y DONDE NO. El `StateDir` que viaja en
+/// `App` hace inyectable el DISCO (T18); el cliente de Jira apunta a un servidor
+/// de mentira que hace inyectable el HTTP; y el `Gh` que viaja en `Jira` hace
+/// inyectable EL PROCESO `gh` (T12).
 ///
-/// Esto acota lo que T18 puede prometerle a T12-T16, que van de hablar con `gh`
-/// y con `git`: la costura de T18 NO les sirve. El patron que si les vale ya
-/// existe en este repo y no es este: `worktree.rs` levanta un repo git REAL en
-/// un temporal desechable (`scratch_repo`), y los tests de arranque de este
-/// modulo hacen lo mismo con una sesion de tmux desechable. Trabajo de otra
-/// tarea; queda escrito para que nadie vuelva a dar T18 por suficiente.
+/// Lo que sigue SIN costura son los OTROS procesos: CONTADOS, quedan CINCO
+/// `Command::new` de produccion —dos en `tmux.rs` (el helper `tmux()` y `copy`),
+/// dos en `worktree.rs` y el de `github.rs`—, y solo el ultimo tiene punto de
+/// inyeccion. `orchestrator.rs` no invoca ningun proceso por su cuenta: lanza
+/// `CLAUDE_CMD` a traves de `tmux::split_pane` y `gh` a traves de `Gh`. Por eso
+/// `do_send` se queda sin cubrir aunque su `persist()` sea igual que los otros
+/// ocho: para atravesarlo hay que escribir en un pane de verdad.
+///
+/// La costura de `gh` se hizo CON SU CONSUMIDOR DELANTE —la publicacion de T12—
+/// y por eso cubre sus tres enganches enteros; T18 construyo la suya sin
+/// consumidor y cubrio cinco dejando once desnudos. Extenderla a `git`, `tmux` y
+/// `CLAUDE_CMD` es trabajo de T20.
+///
+/// Mientras tanto, para git y tmux vale el patron que ya existe en el repo y no
+/// es una costura: `worktree.rs` levanta un repo git REAL en un temporal
+/// desechable (`scratch_repo`) y los tests de publicacion de este modulo le
+/// anaden un remoto BARE local, y los de arranque usan una sesion de tmux
+/// desechable. Queda escrito para que nadie vuelva a dar por suficiente una
+/// costura que no cubre lo que se va a probar.
 pub enum Source {
     /// El tablero de siempre: prompts en TODO y panes de Claude por estado.
     Tmux,
@@ -108,6 +115,17 @@ pub struct Jira {
     pub mappings: Vec<crate::config::Mapping>,
     /// Que pane atiende a que story. Ver `store::Assignments`.
     pub assignments: Assignments,
+    /// Por donde se invoca `gh`. Ver `github::Gh`.
+    ///
+    /// Vive AQUI y no suelto en `App` por el mismo motivo que el cliente de
+    /// Jira: solo la vista de Jira publica Pull Requests, y en el tablero de
+    /// tmux no hay stories, ni ramas registradas, ni tarjetas a las que llegar.
+    /// El `match` sobre `Source` garantiza que nadie lo use donde no toca.
+    ///
+    /// Lo construye `main.rs`, que ademas VALIDA que `gh` esta y tiene sesion
+    /// antes de abrir el tablero: el usuario pidio enterarse antes de ponerse a
+    /// trabajar, no cuando ya ha terminado la story.
+    pub gh: crate::github::Gh,
 }
 
 /// Que sesion hay detras de una story.
@@ -528,11 +546,11 @@ impl App {
         // bucle tiene prestado `self` y publicar necesita el cliente de Jira.
         let mut blocks: Vec<Blocked> = Vec::new();
         // Las sesiones que dijeron "he terminado". Se acumulan por la MISMA razon
-        // que los bloqueos: escribir en `self.status` dentro del bucle hacia que
-        // el ultimo evento del refresco borrase a los anteriores. Y aqui la
-        // perdida es TOTAL, no parcial: un Done no deja tarjeta movida ni
-        // comentario en Jira, asi que la barra era el unico sitio donde se decia.
-        let mut finished: Vec<String> = Vec::new();
+        // que los bloqueos, y desde T12 tambien por la misma segunda razon: un
+        // `Done` ya no es solo un aviso, publica la story (push, Pull Request,
+        // tarjeta a revision y comentario), y eso habla por red con `self`
+        // prestado aqui dentro.
+        let mut finished: Vec<Finished> = Vec::new();
         for id in ids {
             let p = self.panes.iter().find(|p| p.id == id);
             // Etiqueta para el mensaje: la posicion si el pane la ensena, y su
@@ -556,7 +574,10 @@ impl App {
                 self.cont_armed.remove(&id);
                 match sig {
                     tmux::Signal::Done => {
-                        finished.push(loc);
+                        finished.push(Finished {
+                            pane_id: id.clone(),
+                            loc,
+                        });
                     }
                     tmux::Signal::Blocked { reason } => {
                         // Necesita algo de ti. Apagamos el modo igual que con
@@ -626,14 +647,115 @@ impl App {
         // decision aunque no muevan tarjeta: si ademas de un bloqueo termino
         // otra sesion, tampoco esta claro que el usuario estuviera mirando el
         // bloqueo.
-        let follow = blocks.len() == 1 && finished.is_empty();
+        //
+        // Un `Done` cuenta como evento igual que un bloqueo: desde T12 tambien
+        // mueve una tarjeta (a revision) y escribe un comentario, asi que
+        // tampoco puede reclamar el foco cuando hay mas de uno.
+        let follow = blocks.len() + finished.len() == 1;
         let mut published: Vec<Published> = Vec::new();
         for b in &blocks {
             published.push(self.publish_block(b, follow));
         }
-        if let Some(msg) = refresh_summary(&finished, &published) {
+        // Los `Done` DESPUES de los bloqueos, y no intercalados: cada
+        // publicacion habla por red varias veces (push, `gh`, dos llamadas a
+        // Jira) y un bloqueo solo tiene que contar lo que hace falta. Lo que se
+        // avisa primero es lo que urge.
+        let mut done: Vec<Published> = Vec::new();
+        for fin in &finished {
+            done.push(self.publish_done(fin, follow));
+        }
+        if let Some(msg) = refresh_summary(&done, &published) {
             self.status = msg;
         }
+    }
+
+    /// Cierra una story cuya sesion dijo que termino: empuja la rama, abre el
+    /// Pull Request, mueve la tarjeta a revision y comenta la url.
+    ///
+    /// Es el enganche simetrico al de `publish_block`, y a proposito: `Done` y
+    /// `Blocked` son las dos salidas del modo continuous, y las dos tienen una
+    /// tarjeta a la que llegar. Lo que cambia es a donde va la tarjeta y que se
+    /// escribe en ella.
+    ///
+    /// Se llama UNA sola vez por senal, desde la rama que la CONSUME (ver
+    /// `publish_block`): sin eso, cada refresco abriria otro Pull Request.
+    ///
+    /// NO escribe en la barra: devuelve lo que habria que decir, por el mismo
+    /// motivo que `publish_block` — un refresco puede traer varios eventos y solo
+    /// hay una linea de estado.
+    ///
+    /// `follow` dice si la seleccion puede seguir a la tarjeta, y vale lo mismo
+    /// que alli: solo cuando el refresco trajo UN evento.
+    fn publish_done(&mut self, f: &Finished, follow: bool) -> Published {
+        let Source::Jira(j) = &self.source else {
+            // Tablero de tmux: no hay story, ni rama registrada, ni tarjeta.
+            // Aqui `Done` sigue siendo lo que era antes de T12 — el modo se
+            // apago y se dice —, y ese es el comportamiento que no cambia.
+            return Published {
+                kind: Kind::NoJira,
+                msg: format!("continuous off · {} finished", f.loc),
+            };
+        };
+        let Some(a) = j.assignments.for_pane(&f.pane_id) else {
+            // Sin asignacion no hay ni story ni worktree que empujar, y
+            // adivinarlos por el titulo del pane abriria un Pull Request sobre
+            // la rama de otro. Se dice, en vez de callarlo: el usuario espera un
+            // PR que no va a llegar.
+            //
+            // Es el mismo reparto y el mismo `Kind` que en `publish_block`, para
+            // que el agregado los cuente juntos.
+            return Published {
+                kind: Kind::NoStory,
+                msg: format!(
+                    "{} finished · no story registered · no pull request",
+                    f.loc
+                ),
+            };
+        };
+        let key = a.story_key.clone();
+        let summary = self.story_summary(&key);
+        let story = orchestrator::PublishRef {
+            key: &key,
+            summary: &summary,
+            worktree_path: std::path::Path::new(&a.worktree_path),
+            branch: &a.branch,
+        };
+        let out = orchestrator::publish_story(&j.client, &j.gh, &story);
+        let msg = done_summary(&key, &out);
+        // La tarjeta solo aterriza si se movio de verdad, y solo puede haberse
+        // movido si la publicacion llego hasta ahi. En el camino de error NO se
+        // toca el tablero: es la decision de que si el PR falla, la tarjeta no se
+        // mueve — y pintarla movida seria la version en pantalla del mismo
+        // fallo.
+        if let Ok(p) = &out {
+            self.land_card(&key, p.moved_to.as_deref(), follow);
+        }
+        Published {
+            kind: Kind::Story(key),
+            msg,
+        }
+    }
+
+    /// El summary que el tablero tiene de una story, para el titulo del Pull
+    /// Request.
+    ///
+    /// Sale del tablero YA CARGADO y no de una peticion nueva: es el mismo dato
+    /// que la tarjeta ensena y que la confirmacion de arranque uso. Vacio si la
+    /// story ya no esta en el tablero (alguien la movio a un estado terminal, o
+    /// su proyecto ya no se carga); el titulo se queda entonces en la clave
+    /// sola, que sigue siendo cierto — inventarse un summary seria peor.
+    fn story_summary(&self, key: &str) -> String {
+        let Source::Jira(j) = &self.source else {
+            return String::new();
+        };
+        j.board
+            .lanes
+            .iter()
+            .flat_map(|l| l.cols.iter())
+            .flat_map(|c| c.iter())
+            .find(|s| s.key == key)
+            .map(|s| s.summary.clone())
+            .unwrap_or_default()
     }
 
     /// Lleva un bloqueo a la tarjeta de Jira: la mueve a un estado de bloqueo y
@@ -1810,6 +1932,112 @@ struct Blocked {
     reason: String,
 }
 
+/// Una sesion que dijo "he terminado", con el estado local ya cerrado, a la
+/// espera de que su story se publique.
+///
+/// Existe por lo MISMO que `Blocked` y es su gemelo: detectar la senal ocurre
+/// dentro del bucle del modo continuous, con `self` prestado, y publicar habla
+/// con git, con `gh` y con Jira.
+///
+/// No lleva motivo porque un `Done` no lo tiene: que el trabajo termino ya lo
+/// dice el verbo (ver `tmux::Signal`).
+struct Finished {
+    pane_id: String,
+    /// Para el mensaje, igual que en `Blocked`: `0:2.1` le dice al usuario donde
+    /// mirar y `%17` no.
+    loc: String,
+}
+
+/// Que contarle al usuario cuando una sesion termina y su story se publica.
+///
+/// Mismas reglas que `block_summary`, que es su gemelo, y por las mismas
+/// razones medidas alli:
+///
+/// - LO QUE CKAN HIZO VA DELANTE y el texto de longitud libre detras, porque la
+///   barra son 78 columnas de una linea que no hace wrap.
+/// - Los motivos de un fallo se resumen a una FRASE CORTA de tamano fijo cuando
+///   su texto no cabe, y la frase depende de la causa decidida con el error aun
+///   TIPADO en el orchestrator (`no_review_state`, `comment_rejected`).
+///
+/// El campo de longitud libre de esta linea es la URL DEL PULL REQUEST, y va al
+/// final por eso mismo. Es ademas lo que menos duele perder: la url tambien
+/// queda escrita en el comentario de la tarjeta, que es donde el equipo la
+/// busca. Lo accionable —que la tarjeta no se movio, o que el comentario no se
+/// escribio— va delante y no se recorta nunca.
+///
+/// El camino de ERROR es la excepcion y ahi el mensaje del fallo va entero: si
+/// no hay Pull Request no hay url que ensenar, y cada variante de `PublishError`
+/// ya dice QUE SE HIZO y QUE NO (si la rama se empujo, si la tarjeta se movio).
+/// Eso es lo unico que el usuario tiene para saber en que estado quedo todo.
+fn done_summary(key: &str, out: &Result<orchestrator::Published, orchestrator::PublishError>) -> String {
+    let p = match out {
+        Ok(p) => p,
+        // Todas las variantes garantizan lo mismo —la tarjeta NO se movio y en
+        // Jira no hay nada escrito— y cada una lo dice con lo que si quedo
+        // hecho. No se resume: aqui no hay buena noticia que proteger detras.
+        //
+        // La clave y NADA MAS delante del error. El "finished" que llevaba antes
+        // costaba 11 columnas para decir lo que el usuario ya sabe —su sesion
+        // acaba de avisarle— y empujaba fuera de la barra la parte accionable
+        // del error, que es lo unico que el mensaje traia de nuevo.
+        Err(e) => return format!("{} · {}", key, e),
+    };
+    // El push NO se nombra, y es una decision de ANCHO, no un descuido. MEDIDO a
+    // 80x24: con una clausula mas ("pushed" / "up to date"), el peor caso fijo
+    // —`RM-123 · up to date · PR exists · not moved (no review state) · NOT
+    // commented (check token)`— mide 91 columnas para 78 de barra, o sea que lo
+    // que se caia era el "NOT commented", que es LO ACCIONABLE. Es exactamente
+    // el fallo del segundo campo largo, con otro nombre.
+    //
+    // Y no se pierde nada que el usuario necesite: que hay un Pull Request lo
+    // dice la clausula siguiente, y un PR sin la rama empujada no existe. Si el
+    // push falla, la publicacion no llega hasta aqui — lo cuenta `PublishError`,
+    // que ahi si tiene la linea entera para el.
+    let mut msg = format!(
+        "{} · {}",
+        key,
+        if p.reused_pr {
+            // "opened" seria falso: el PR ya estaba, y decirlo mandaria al
+            // usuario a buscar uno nuevo en GitHub.
+            "PR exists"
+        } else {
+            "PR opened"
+        }
+    );
+    match &p.moved_to {
+        Some(to) => msg.push_str(&format!(" · card moved to {}", to)),
+        // Frase corta y de tamano fijo, igual que en `block_summary`: el texto
+        // de `TransitionUnavailable` mide 199 columnas y se comeria la linea
+        // entera. Que la tarjeta no se movio es lo accionable y se dice entero.
+        //
+        // "no review state" y no la lista de los tres candidatos: nombrarlos
+        // costaria 26 columnas mas de una linea que ya va justa, y lo que el
+        // usuario tiene que hacer —moverla el— no cambia segun cual falte.
+        //
+        // Con DOS PUNTOS y no entre parentesis como en `block_summary`, y la
+        // diferencia es deliberada: esta linea lleva una clausula mas que
+        // aquella (el Pull Request), y MEDIDO a 80x24 con una clave real, los
+        // parentesis dejaban el peor caso en 79 columnas para 78 de barra — lo
+        // que se caia era la ultima letra de "check token", la parte accionable.
+        // Dos puntos dicen lo mismo en dos columnas menos.
+        None if p.no_review_state => msg.push_str(" · not moved: no review state"),
+        None => msg.push_str(" · NOT moved (move failed)"),
+    }
+    match &p.comment_failed {
+        Some(_) if p.comment_rejected => msg.push_str(" · NOT commented (check token)"),
+        // Aqui el error SI va entero y ocupa el hueco del final: si el POST no
+        // entro, la url NO llego a la tarjeta y este mensaje es el unico sitio
+        // donde queda algo. Solo uno de los dos campos libres cabe, y entre "por
+        // que no hay nada en Jira" y repetir la url gana el primero.
+        Some(why) => msg.push_str(&format!(" · NOT commented · {}", why)),
+        None => {
+            msg.push_str(" · commented");
+            msg.push_str(&format!(" · {}", p.url));
+        }
+    }
+    msg
+}
+
 /// Que contarle al usuario cuando una sesion se declara bloqueada.
 ///
 /// Dice las tres cosas por separado —el motivo, si la tarjeta se movio y si el
@@ -1949,8 +2177,8 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
 /// dice CUANTOS y CUALES:
 ///
 ///   `2 stories blocked · VT-3, VT-4 · see the cards`
-///   `1 finished · 1 story blocked · VT-3 · see the cards`
-///   `2 finished · continuous off`
+///   `1 published · 1 story blocked · VT-3 · see the cards`
+///   `2 published · continuous off`
 ///
 /// Las poblaciones se cuentan POR SEPARADO porque no son la misma noticia y
 /// mezclarlas mentiria:
@@ -1960,7 +2188,7 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
 ///     mandarlas a "see the cards" haria buscar una tarjeta que no existe;
 ///   - las del tablero de tmux (`NoJira`) no echan nada en falta en Jira, porque
 ///     ahi no hay Jira ninguno;
-///   - los `Done` no son un bloqueo: nadie necesita nada, solo se apago el modo.
+///   - los `Done` no son un bloqueo: nadie necesita nada.
 ///
 ///   `1 story blocked · VT-3 · 1 pane with no story · nothing in Jira`
 ///   `2 panes blocked · no story registered · nothing written to Jira`
@@ -1969,11 +2197,17 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
 /// porque comparte las 78 columnas con las claves; la del caso sin ninguna
 /// tarjeta puede ser la larga porque no compite con nada.
 ///
-/// No se pierde el detalle de los que SI tienen tarjeta: cada una ensena su
-/// estado en la columna y el motivo entero esta en el comentario de Jira, que es
-/// donde vive la trazabilidad. La linea manda alli en vez de repetir dos motivos
-/// de longitud libre que no caben. De los `Done` no hay mas detalle que dar: lo
-/// unico que habia que decir era que terminaron y cuantos.
+/// LOS `Done` SE CUENTAN, NO SE NOMBRAN, y desde T12 eso pide una justificacion
+/// que antes no hacia falta: un `Done` ya no es solo "se apago el modo", ahora
+/// abre un Pull Request y mueve una tarjeta, o falla al hacerlo. El detalle de
+/// cada uno esta en su tarjeta y en su comentario, que es donde vive la
+/// trazabilidad, y meter aqui N urls de Pull Request —el campo mas largo que hay
+/// en juego— dejaria la linea sin sitio para nada mas. Lo que la linea dice es
+/// CUANTAS se publicaron; el que quiera el detalle tiene las tarjetas.
+///
+/// El verbo es "published" y no "finished": lo que ckan HIZO es publicar, y un
+/// "2 finished" describiria lo que hizo Claude, no lo que hizo ckan. Con un solo
+/// evento se sigue diciendo el mensaje detallado, que ya lo nombra entero.
 ///
 /// Se nombran las claves y no un "+1 more" porque un aviso que dice que hay algo
 /// mas sin decir cual obliga al usuario a buscarlo a mano.
@@ -1981,11 +2215,11 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
 /// Devuelve `None` SOLO cuando el refresco no trajo ningun evento, para no pisar
 /// lo que la barra estuviera diciendo (un nudge de esta misma pasada, por
 /// ejemplo). Cuando hay alguno, esta linea es la unica que se escribe.
-fn refresh_summary(finished: &[String], published: &[Published]) -> Option<String> {
+fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<String> {
     match (finished, published) {
         ([], []) => None,
         // UN solo evento: su mensaje detallado, sin tocar.
-        ([loc], []) => Some(format!("continuous off · {} finished", loc)),
+        ([one], []) => Some(one.msg.clone()),
         ([], [one]) => Some(one.msg.clone()),
         _ => {
             let mut keys: Vec<&str> = Vec::new();
@@ -1998,6 +2232,25 @@ fn refresh_summary(finished: &[String], published: &[Published]) -> Option<Strin
                     Kind::NoJira => no_jira += 1,
                 }
             }
+            // Los `Done` se reparten por el MISMO `Kind` y no se cuentan todos
+            // como publicados: uno sin asignacion no publico nada, y uno del
+            // tablero de tmux no tiene tarjeta ninguna. Decir "3 published" de
+            // tres sesiones de las que solo una llego a GitHub seria un recuento
+            // que miente, que es el mismo defecto que separo estas poblaciones
+            // en el caso de los bloqueos.
+            //
+            // Los que NO tenian tarjeta engordan `orphans`/`no_jira`, que es
+            // donde ya se cuentan los panes sin story: la clausula que se escribe
+            // con ellos ("no story registered", "nothing written to Jira") vale
+            // palabra por palabra para un `Done` sin asignacion.
+            let mut done_keys = 0usize;
+            for p in finished {
+                match &p.kind {
+                    Kind::Story(_) => done_keys += 1,
+                    Kind::NoStory => orphans += 1,
+                    Kind::NoJira => no_jira += 1,
+                }
+            }
             // Lo que ckan HIZO va delante y no se recorta nunca. Las claves son
             // el unico campo de longitud libre de esta linea, y son ellas las que
             // ceden si no caben.
@@ -2006,15 +2259,15 @@ fn refresh_summary(finished: &[String], published: &[Published]) -> Option<Strin
             // tamano fijo: dejarlos para el final los pondria detras del campo
             // recortable y volverian a perderse, que es justo el fallo.
             let mut head = String::new();
-            if !finished.is_empty() {
-                head.push_str(&format!("{} finished", finished.len()));
+            if done_keys > 0 {
+                head.push_str(&format!("{} published", done_keys));
             }
             // Los bloqueos de tmux se cuentan como panes, sin hablar de Jira: en
             // esa vista no hay tarjetas ni comentarios que echar en falta.
             let panes = orphans + no_jira;
             if keys.is_empty() {
-                // Ninguna tarjeta: la parte de bloqueos habla de panes. Ni
-                // "stories", ni "see the cards": no hay ninguna que ver.
+                // Ninguna tarjeta BLOQUEADA: la parte de bloqueos habla de panes.
+                // Ni "stories", ni "see the cards": no hay ninguna que ver.
                 if panes > 0 {
                     if !head.is_empty() {
                         head.push_str(" · ");
@@ -2026,13 +2279,21 @@ fn refresh_summary(finished: &[String], published: &[Published]) -> Option<Strin
                         head.push_str(" · no story registered · nothing written to Jira");
                     }
                 }
-                // Solo `Done`: se dice lo que ckan hizo con ellos, que es apagar
-                // el modo. Los `loc` no se nombran porque no hay nada que ir a
-                // mirar en ninguno — la sesion termino, y ya. Aqui `head` nunca
-                // esta vacio: sin panes bloqueados el refresco tuvo `Done`, y sin
-                // ninguna de las dos cosas se salio arriba por `([], [])`.
+                // Solo publicaciones: se manda a las tarjetas, que es donde esta
+                // el detalle de cada una (si el PR se abrio, a donde fue la
+                // tarjeta, la url en el comentario). Antes se decia "continuous
+                // off" porque no habia nada mas que contar de un `Done`; desde
+                // T12 si lo hay, y mandar al usuario a mirar el modo en vez de
+                // sus tarjetas seria mandarlo al sitio equivocado.
                 if panes == 0 {
-                    head.push_str(" · continuous off");
+                    head.push_str(" · see the cards");
+                }
+                // Ni una cosa ni la otra: N eventos y ninguno con tarjeta ni pane
+                // que contar no puede pasar —cada `Published` cae en uno de los
+                // tres `Kind`—, pero si algun dia pasara, una cadena vacia
+                // borraria la barra sin decir nada. Se dice lo unico cierto.
+                if head.is_empty() {
+                    head.push_str("continuous off");
                 }
                 return Some(head);
             }
@@ -2253,6 +2514,7 @@ mod tests {
             repos: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         })));
         a.confirm_start(Start {
             story_key: "RM-9".into(),
@@ -2309,6 +2571,7 @@ mod tests {
             repos: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         }))
     }
 
@@ -2916,7 +3179,20 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     /// Ningun `Done`, que es lo normal en las pruebas del agregado de bloqueos.
-    const NO_DONE: &[String] = &[];
+    const NO_DONE: &[Published] = &[];
+
+    /// Una story ya publicada, para el agregado. Su mensaje es el que
+    /// `done_summary` produce en el caso bueno.
+    fn done_pub(key: &str) -> Published {
+        Published {
+            kind: Kind::Story(key.into()),
+            msg: format!(
+                "{} · PR opened · card moved to In Review · commented · \
+                 https://github.com/me/repo/pull/1",
+                key
+            ),
+        }
+    }
 
     #[test]
     fn a_single_block_keeps_its_detailed_message() {
@@ -3123,18 +3399,15 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         assert!(msg.chars().count() <= 78, "{}: {}", msg.chars().count(), msg);
     }
 
-    /// Un `Done` del refresco, con el `loc` que el usuario ve en la barra.
-    fn done(loc: &str) -> String {
-        loc.to_string()
-    }
-
     #[test]
     fn a_lone_done_keeps_its_whole_message() {
         // SONDA DE CONTROL de las dos de abajo: con UN solo `Done` el aviso es
-        // exactamente el de siempre. Un agregado que se comiera tambien el caso
-        // normal pasaria desapercibido sin esta prueba.
-        let msg = refresh_summary(&[done("0:2.1")], &[]).expect("un Done avisa");
-        assert_eq!(msg, "continuous off · 0:2.1 finished");
+        // el detallado de `done_summary`, palabra por palabra. Un agregado que
+        // se comiera tambien el caso normal pasaria desapercibido sin esta
+        // prueba.
+        let one = done_pub("VT-3");
+        let msg = refresh_summary(std::slice::from_ref(&one), &[]).expect("un Done avisa");
+        assert_eq!(msg, one.msg);
     }
 
     #[test]
@@ -3143,11 +3416,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // barra y despues el resumen de los bloqueos sobrescribia `self.status`
         // sin condiciones, asi que en un refresco con un `Done` y un bloqueo el
         // usuario solo veia el bloqueo. Y no reaparecia nunca: la senal ya se
-        // habia consumido y el `Done` no deja tarjeta movida ni comentario en
-        // Jira, asi que la barra era el UNICO sitio donde se decia.
-        let msg = refresh_summary(&[done("0:2.1")], &[published("VT-3")])
+        // habia consumido.
+        let msg = refresh_summary(&[done_pub("VT-9")], &[published("VT-3")])
             .expect("dos eventos avisan");
-        assert!(msg.contains("1 finished"), "el Done se perdio: {}", msg);
+        assert!(msg.contains("1 published"), "el Done se perdio: {}", msg);
         assert!(msg.contains("1 story blocked"), "{}", msg);
         assert!(msg.contains("VT-3"), "{}", msg);
         assert!(msg.contains("see the cards"), "{}", msg);
@@ -3157,9 +3429,9 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let many: Vec<Published> = (1..=12)
             .map(|n| published(&format!("PROJECT-{}", 1000 + n)))
             .collect();
-        let tight = refresh_summary(&[done("0:2.1"), done("0:3.0")], &many)
+        let tight = refresh_summary(&[done_pub("VT-9"), done_pub("VT-8")], &many)
             .expect("catorce eventos avisan");
-        assert!(tight.starts_with("2 finished · 12 stories blocked"), "{}", tight);
+        assert!(tight.starts_with("2 published · 12 stories blocked"), "{}", tight);
         assert!(
             tight.chars().count() <= 78,
             "{}: {}",
@@ -3172,15 +3444,35 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     fn two_dones_in_the_same_refresh_do_not_erase_each_other() {
         // EL OTRO FALLO, sin ningun bloqueo de por medio: dos sesiones que
         // terminaban en el mismo refresco escribian las dos en la barra y solo
-        // quedaba la ultima. Aqui la perdida es TOTAL —un `Done` no deja rastro
-        // en Jira— asi que el recuento tiene que decir que fueron dos.
-        let msg = refresh_summary(&[done("0:2.1"), done("0:3.0")], &[])
+        // quedaba la ultima.
+        let msg = refresh_summary(&[done_pub("VT-9"), done_pub("VT-8")], &[])
             .expect("dos Done avisan");
-        assert!(msg.contains("2 finished"), "{}", msg);
-        // Y sigue diciendo lo que ckan hizo con ellas.
-        assert!(msg.contains("continuous off"), "{}", msg);
+        assert!(msg.contains("2 published"), "{}", msg);
+        // Y manda al sitio donde esta el detalle de cada una: su tarjeta, con la
+        // url del Pull Request en el comentario. Antes decia "continuous off",
+        // que era lo unico que un `Done` hacia; desde T12 hace mas.
+        assert!(msg.contains("see the cards"), "{}", msg);
         // Sin hablar de bloqueos: nadie necesita nada del usuario.
         assert!(!msg.contains("blocked"), "no hubo bloqueos: {}", msg);
+        assert!(msg.chars().count() <= 78, "{}: {}", msg.chars().count(), msg);
+    }
+
+    #[test]
+    fn a_done_with_no_story_is_never_counted_as_published() {
+        // Un `Done` sin asignacion no empujo nada, no abrio ningun Pull Request
+        // y no escribio en Jira. Contarlo con los publicados seria un recuento
+        // que miente, que es el mismo defecto por el que las poblaciones de los
+        // bloqueos van separadas. Cae en la clausula de los panes sin story, que
+        // ya existia y dice exactamente lo que aqui hace falta.
+        let orphan_done = Published {
+            kind: Kind::NoStory,
+            msg: "0:2.1 finished · no story registered · no pull request".into(),
+        };
+        let msg = refresh_summary(&[done_pub("VT-9"), orphan_done], &[])
+            .expect("dos eventos avisan");
+        assert!(msg.contains("1 published"), "solo una publico: {}", msg);
+        assert!(!msg.contains("2 published"), "el huerfano no publico: {}", msg);
+        assert!(msg.contains("no story registered"), "{}", msg);
         assert!(msg.chars().count() <= 78, "{}: {}", msg.chars().count(), msg);
     }
 
@@ -3188,8 +3480,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     fn a_done_with_a_block_that_has_no_story_counts_both_apart() {
         // Las tres poblaciones a la vez: la linea no puede mezclarlas. El `Done`
         // no es un bloqueo y el pane sin story no bloqueo ninguna story.
-        let msg = refresh_summary(&[done("0:2.1")], &[orphan()]).expect("dos eventos avisan");
-        assert!(msg.contains("1 finished"), "{}", msg);
+        let msg = refresh_summary(&[done_pub("VT-9")], &[orphan()]).expect("dos eventos avisan");
+        assert!(msg.contains("1 published"), "{}", msg);
         assert!(msg.contains("1 pane blocked"), "{}", msg);
         assert!(
             !msg.contains("story blocked") && !msg.contains("stories blocked"),
@@ -3456,6 +3748,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                     repos: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments::default(),
+                    gh: crate::github::Gh::unusable(),
                 }),
             )
         });
@@ -3552,6 +3845,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                     repos: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments::default(),
+                    gh: crate::github::Gh::unusable(),
                 }),
             )
         });
@@ -3674,6 +3968,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                             project_key: "RM".into(),
                         }],
                     },
+                    gh: crate::github::Gh::unusable(),
                 }),
             )
         });
@@ -3748,6 +4043,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                     project_key: "RM".into(),
                 }],
             },
+            gh: crate::github::Gh::unusable(),
         })));
         // El store se vacia primero: `App::empty` LEE el board del usuario.
         a.store.continuous.clear();
@@ -3916,6 +4212,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             repos: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         })));
         // Un pane vivo que aun no pinta marca: EXISTE (`live_panes`) pero no
         // esta en `panes`, luego `marked_ids()` sigue vacio. Es el caso real —
@@ -4284,6 +4581,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             repos: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         })));
         a.panes = vec![
             Pane {
@@ -4331,6 +4629,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             repos: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         })));
         a.panes = vec![Pane {
             id: "%17".into(),
@@ -4372,6 +4671,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             repos: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         })));
         // Sin marca en el titulo: `list_claude_panes` lo filtro y `panes` esta
         // vacio. Pero el pane existe, y `list_pane_ids` si lo ve.
@@ -4409,6 +4709,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             repos: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         })));
         a.panes = vec![Pane {
             id: "%260".into(),
@@ -4453,6 +4754,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             repos: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         })));
         a.panes = Vec::new();
         a.live_panes = vec!["%260".into()];
@@ -4632,6 +4934,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             repos: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         })));
         if let Source::Jira(j) = &mut a.source {
             j.assignments.set(crate::store::Assignment {
@@ -4763,6 +5066,702 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             !a.store.notes.contains_key("%9999"),
             "con respuesta de tmux la nota huerfana si se descarta"
         );
+    }
+
+    // ---- El enganche de `Done`, por el camino real -------------------------
+    //
+    // Los de aqui abajo entran por `drive_continuous`, que es lo que corre cada
+    // refresco: la senal se escribe como FICHERO y el bucle la lee sola. Un test
+    // que llamara a `publish_done` a mano protegeria el cuerpo y dejaria el
+    // enganche desnudo, que es el defecto que ya costo rondas.
+    //
+    // NADA de PRs reales en GitHub: repo desechable en un temporal, remoto BARE
+    // local, y un `gh` de mentira que imprime una url. El push es de VERDAD y se
+    // comprueba en el bare con `git log`.
+
+    /// Un repo desechable con su remoto bare al lado y una rama de story ya
+    /// creada, todo bajo un temporal propio del proceso.
+    ///
+    /// Devuelve (worktree, bare). El worktree es el directorio del repo mismo:
+    /// para lo que estos tests miden —empujar una rama y leerla en el bare— un
+    /// worktree hermano no anade nada y si anade partes que pueden fallar.
+    fn scratch_repo_with_remote(name: &str) -> Option<(PathBuf, PathBuf)> {
+        use std::process::Command;
+        let base = std::env::temp_dir().join(format!("ckan-pub-tests-{}", std::process::id()));
+        let root = base.join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let bare = root.join("remote.git");
+        std::fs::create_dir_all(&repo).ok()?;
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&bare)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "t"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            if !git(&repo, &args) {
+                return None;
+            }
+        }
+        let bare_str = bare.to_string_lossy().into_owned();
+        if !git(&repo, &["remote", "add", "origin", &bare_str])
+            || !git(&repo, &["push", "-q", "-u", "origin", "main"])
+            // La rama de la story, con un commit propio: es lo que el push tiene
+            // que llevarse al bare y lo que este test lee alli despues.
+            || !git(&repo, &["checkout", "-q", "-b", "feat/rm-9"])
+            || !git(&repo, &["commit", "-q", "--allow-empty", "-m", "story work"])
+        {
+            return None;
+        }
+        Some((repo, bare))
+    }
+
+    /// Un `gh` de mentira, en un temporal desechable. NUNCA se llama al `gh` de
+    /// verdad: crearia Pull Requests reales en GitHub.
+    ///
+    /// Se escriben TODOS de golpe, antes de ejecutar ninguno, por el mismo
+    /// motivo MEDIDO que en `github::tests::fake_gh`: una escritura concurrente
+    /// con un `fork`+`exec` de otro hilo da ETXTBSY, y eso es un flaky — peor
+    /// que ningun test. Ver alli la explicacion entera.
+    ///
+    /// Cada script nuevo se da de alta en `FAKE_GH`, y pedir uno que no este es
+    /// un panico y no una ruta inexistente: eso se leeria como `Missing` y
+    /// volveria a disfrazar el fallo.
+    fn fake_gh_script(name: &str) -> PathBuf {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("ckan-pub-gh-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            for (n, body) in FAKE_GH {
+                let path = dir.join(n);
+                let _ = std::fs::write(&path, format!("#!/bin/sh\n{}\n", body));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            dir
+        });
+        assert!(
+            FAKE_GH.iter().any(|(n, _)| *n == name),
+            "{} no esta en FAKE_GH: dalo de alta alli, no lo escribas al vuelo",
+            name
+        );
+        dir.join(name)
+    }
+
+    /// Los `gh` de mentira de las pruebas de publicacion. Ver `fake_gh_script`.
+    ///
+    /// El despacho por `"$1 $2"` imita lo que hace `gh` de verdad: `pr view` y
+    /// `pr create` son subcomandos distintos y tienen que poder contestar
+    /// distinto, que es justo lo que separa "ya habia PR" de "hay que crearlo".
+    const FAKE_GH: &[(&str, &str)] = &[
+        // Una story que se publica por primera vez: no hay PR y se crea.
+        (
+            "gh-e2e",
+            "case \"$1 $2\" in\n\
+             'pr view') echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create') echo https://github.com/me/repo/pull/42; exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Todo falla: la sonda de control de que sin PR la tarjeta no se mueve.
+        ("gh-e2e-fail", "echo 'GraphQL: something went wrong' >&2\nexit 1"),
+        // Uno que SI abriria el PR: asi el test del worktree sucio mide que no se
+        // le llama, y no que el PR fallara por otro motivo.
+        ("gh-e2e-dirty", "echo https://github.com/me/repo/pull/99\nexit 0"),
+        // Ya hay PR. `pr create` falla a proposito: si el camino no reutilizara
+        // la url que `pr view` da, el test lo veria.
+        (
+            "gh-e2e-reuse",
+            "case \"$1 $2\" in\n\
+             'pr view') echo https://github.com/me/repo/pull/7; exit 0;;\n\
+             'pr create') echo 'a pull request already exists' >&2; exit 1;;\n\
+             esac\nexit 0",
+        ),
+        // Como `gh-e2e` pero con otra url, para el proyecto sin estado de
+        // revision.
+        (
+            "gh-e2e-noreview",
+            "case \"$1 $2\" in\n\
+             'pr view') exit 1;;\n\
+             'pr create') echo https://github.com/me/repo/pull/8; exit 0;;\n\
+             esac\nexit 0",
+        ),
+    ];
+
+    /// Un Jira que acepta la transicion a `In Review` y el comentario. Devuelve
+    /// ademas por donde leer lo que se le escribio: el cuerpo del comentario es
+    /// LO QUE HAY QUE COMPROBAR, porque la url del Pull Request tiene que llegar
+    /// a la tarjeta y no basta con que el POST conteste bien.
+    fn a_jira_that_reviews() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = recording_server(
+            vec![
+                (
+                    "GET /transitions",
+                    json_response(
+                        r#"{"transitions":[{"id":"41","name":"Review","to":{"name":"In Review"}}]}"#,
+                    ),
+                ),
+                (
+                    "POST /transitions",
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+                ),
+                (
+                    "POST /comment",
+                    json_response(r#"{"id":"10002","self":"http://x/rest/api/3/comment/10002"}"#),
+                ),
+            ],
+            seen.clone(),
+        );
+        (base, seen)
+    }
+
+    /// Como `answers_by_request`, pero ademas GUARDA lo que le piden.
+    ///
+    /// Existe porque un 2xx no prueba un efecto: el criterio de T12 es que la
+    /// url del PR llegue a la tarjeta, y eso solo se puede afirmar leyendo el
+    /// cuerpo que se envio. Un servidor que solo contesta mediria que ckan hablo,
+    /// no que dijera lo que tenia que decir.
+    fn recording_server(
+        routes: Vec<(&'static str, String)>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> String {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("el test necesita un puerto local");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("el socket tiene direccion")
+        );
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut sock, _)) = listener.accept() {
+                // Se lee HASTA TENER EL CUERPO ENTERO, y no una sola vez: ureq
+                // manda las cabeceras y el cuerpo en escrituras distintas, asi
+                // que una lectura suelta trae la cabecera y nada mas. Es lo que
+                // este servidor viene a medir —lo que se ESCRIBIO—, o sea que
+                // quedarse a medias mediria justo lo contrario de lo que quiere.
+                let mut req = String::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    // El fin del cuerpo se decide por `content-length`, que es lo
+                    // unico fiable: la conexion no se cierra hasta que contestemos.
+                    let want: usize = req
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    match req.split_once("\r\n\r\n") {
+                        Some((_, body)) if body.len() >= want => break,
+                        // Sin cabeceras completas todavia: seguir leyendo.
+                        _ => continue,
+                    }
+                }
+                let head = req.lines().next().unwrap_or("").to_string();
+                if let Ok(mut v) = seen.lock() {
+                    v.push(req.clone());
+                }
+                let r = routes
+                    .iter()
+                    .find(|(pat, _)| pat.split_whitespace().all(|tok| head.contains(tok)))
+                    .map(|(_, r)| r.clone());
+                match r {
+                    Some(r) => {
+                        let _ = sock.write_all(r.as_bytes());
+                    }
+                    None => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                    }
+                }
+                let _ = sock.flush();
+            }
+        });
+        base
+    }
+
+    /// El montaje comun de los tests de publicacion: una app de Jira con RM-9 en
+    /// `In Progress`, su asignacion apuntando al repo desechable, continuous
+    /// encendido y el `gh` que se le diga.
+    fn publishing_app(
+        base: &str,
+        repo: &std::path::Path,
+        branch: &str,
+        gh: crate::github::Gh,
+    ) -> ScratchApp {
+        let base = base.to_string();
+        let path = repo.to_string_lossy().into_owned();
+        let branch = branch.to_string();
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board: board_with("In Progress"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: base,
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments {
+                        items: vec![crate::store::Assignment {
+                            story_key: "RM-9".into(),
+                            pane_id: "%88001".into(),
+                            worktree_path: path,
+                            branch,
+                            project_key: "RM".into(),
+                        }],
+                    },
+                    gh,
+                }),
+            )
+        });
+        // El store se vacia primero: `App::empty` LEE el board del usuario.
+        a.store.continuous.clear();
+        a.store.blocked.clear();
+        a.tmux_answered = true;
+        a.store.toggle_continuous("%88001");
+        a.select_story("RM-9");
+        a
+    }
+
+    /// Escribe la senal `done` del pane, que es como la sesion avisa de verdad.
+    fn signal_done(state: &StateDir, pane_id: &str) {
+        let dir = crate::tmux::signal_dir(state);
+        std::fs::create_dir_all(&dir).expect("el test necesita su directorio de senales");
+        std::fs::write(crate::tmux::signal_path(state, pane_id), "done\n")
+            .expect("el test necesita escribir su senal");
+    }
+
+    /// Los commits que el remoto bare conoce de una rama.
+    fn commits_in_bare(bare: &std::path::Path, branch: &str) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(bare)
+            .args(["log", "--oneline", branch])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[test]
+    fn a_finished_session_pushes_opens_the_pr_and_lands_its_card_in_review() {
+        // EL CAMINO ENTERO: senal `done` -> push DE VERDAD al bare -> Pull
+        // Request -> tarjeta a In Review -> comentario CON LA URL.
+        let Some((repo, bare)) = scratch_repo_with_remote("e2e") else {
+            // Sin git utilizable no hay nada que medir aqui.
+            return;
+        };
+        // SONDA DE CONTROL: el bare NO conoce la rama antes de la senal. Sin
+        // esto, un push que no hiciera nada pasaria el assert de abajo si la
+        // rama ya estuviera alli por otro motivo.
+        assert!(
+            commits_in_bare(&bare, "feat/rm-9").is_none(),
+            "el remoto no puede conocer la rama antes de publicar"
+        );
+
+        let (base, seen) = a_jira_that_reviews();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-e2e"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+
+        // Sonda de control: la tarjeta esta en IN PROGRESS antes de la senal.
+        assert_eq!(a.cards_in(0, Col::InProgress), 1, "RM-9 empieza en desarrollo");
+        assert_eq!(a.cards_in(0, Col::Waiting), 0);
+
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+
+        // 1. El push ocurrio DE VERDAD: el commit de la story esta en el bare.
+        let log = commits_in_bare(&bare, "feat/rm-9")
+            .unwrap_or_else(|| panic!("la rama tiene que llegar al remoto: {}", a.status));
+        assert!(
+            log.contains("story work"),
+            "el commit de la story tiene que estar en el remoto: {:?} · {}",
+            log,
+            a.status
+        );
+
+        // 2. La tarjeta aterrizo en WAITING, que es donde el tablero pinta
+        // `In Review`. Sin `land_card` la tarjeta seguiria en IN PROGRESS aunque
+        // en Jira estuviera movida: el tablero mentiria hasta el siguiente `r`.
+        assert_eq!(
+            a.cards_in(0, Col::Waiting),
+            1,
+            "la tarjeta publicada tiene que aterrizar en WAITING: {}",
+            a.status
+        );
+        assert_eq!(a.cards_in(0, Col::InProgress), 0, "{}", a.status);
+
+        // 3. El comentario llego CON LA URL dentro. Un 2xx no prueba un efecto:
+        // lo que hay que comprobar es lo que se escribio.
+        let reqs = seen.lock().expect("el registro del servidor").clone();
+        let comment = reqs
+            .iter()
+            .find(|r| r.starts_with("POST") && r.contains("/comment"))
+            .unwrap_or_else(|| panic!("tiene que haberse comentado: {:?}", reqs));
+        assert!(
+            comment.contains("https://github.com/me/repo/pull/42"),
+            "la url del PR tiene que ir en el comentario: {}",
+            comment
+        );
+        // Y firmado por ckan, como todo lo que ckan escribe.
+        assert!(comment.contains("ckan"), "{}", comment);
+
+        // 4. Y el aviso lo dice, en las 78 columnas de la barra.
+        assert!(a.status.contains("PR opened"), "{}", a.status);
+        assert!(a.status.contains("In Review"), "{}", a.status);
+        assert!(a.status.contains("commented"), "{}", a.status);
+
+        // El modo continuous se apago y la senal se consumio: sin eso, el
+        // siguiente refresco abriria OTRO Pull Request.
+        assert!(!a.store.is_continuous("%88001"), "el modo tiene que apagarse");
+        assert!(
+            crate::tmux::read_signal(a.state(), "%88001").is_none(),
+            "la senal tiene que consumirse"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_pull_request_that_fails_never_moves_the_card() {
+        // LA SONDA DE CONTROL del test de arriba. Sin ella, aquel no prueba
+        // nada: un camino que moviera la tarjeta SIEMPRE —antes de saber si hay
+        // PR— pasaria igual. La decision que esto blinda es explicita: si el PR
+        // falla, la tarjeta NO se mueve. Una tarjeta en In Review sin Pull
+        // Request manda al equipo a revisar algo que no existe.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-fail") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-e2e-fail"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        assert_eq!(a.cards_in(0, Col::InProgress), 1);
+
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+
+        assert_eq!(
+            a.cards_in(0, Col::InProgress),
+            1,
+            "sin Pull Request la tarjeta se queda donde estaba: {}",
+            a.status
+        );
+        assert_eq!(a.cards_in(0, Col::Waiting), 0, "{}", a.status);
+
+        // Y en Jira no se escribio NADA: ni transicion ni comentario.
+        let reqs = seen.lock().expect("el registro del servidor").clone();
+        assert!(
+            !reqs.iter().any(|r| r.starts_with("POST")),
+            "con el PR fallido no se puede escribir en Jira: {:?}",
+            reqs
+        );
+
+        // El aviso lo dice, y dice ademas QUE SI se hizo (la rama se empujo).
+        assert!(
+            a.status.contains("PR NOT created"),
+            "el aviso tiene que decir que no hay PR: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("was pushed"),
+            "y que la rama si se subio: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("card NOT moved"),
+            "y que la tarjeta no se movio: {}",
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_dirty_worktree_is_never_committed_for_you() {
+        // El commit lo hace la sesion. Adivinar que entra en un commit ajeno es
+        // la peor clase de automatizacion, asi que con cambios sin commitear se
+        // avisa y NO se toca nada: ni push, ni PR, ni Jira.
+        let Some((repo, bare)) = scratch_repo_with_remote("e2e-dirty") else {
+            return;
+        };
+        std::fs::write(repo.join("a-medias.txt"), "trabajo sin commitear")
+            .expect("el test necesita ensuciar el worktree");
+
+        let (base, seen) = a_jira_that_reviews();
+        // Un `gh` que abriria el PR si se le llamara: asi el test mide que NO se
+        // le llama, y no que el PR fallara por otro motivo.
+        let gh = crate::github::Gh::at(fake_gh_script("gh-e2e-dirty"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+
+        assert!(
+            commits_in_bare(&bare, "feat/rm-9").is_none(),
+            "un worktree sucio no puede empujarse: {}",
+            a.status
+        );
+        let reqs = seen.lock().expect("el registro del servidor").clone();
+        assert!(
+            !reqs.iter().any(|r| r.starts_with("POST")),
+            "ni escribir en Jira: {:?}",
+            reqs
+        );
+        assert_eq!(a.cards_in(0, Col::InProgress), 1, "{}", a.status);
+        assert!(
+            a.status.contains("uncommitted changes"),
+            "el aviso tiene que nombrar el motivo: {}",
+            a.status
+        );
+        // Y decir QUE HACER. No cabe ademas un "ckan does not commit for you"
+        // —MEDIDO, se iba a 86 columnas y se caia justo esta parte—, y de las
+        // dos frases la que el usuario necesita es la que le dice el siguiente
+        // paso: quien commitea se deduce de que se lo estan pidiendo a el.
+        assert!(
+            a.status.contains("commit and signal done again"),
+            "y decir que hacer a continuacion: {}",
+            a.status
+        );
+        // El fichero sigue como estaba: nadie lo ha anadido ni commiteado.
+        assert!(repo.join("a-medias.txt").exists());
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn an_existing_pull_request_is_reused_instead_of_failing() {
+        // Volver a senalizar `done` sobre una story que ya tiene PR no puede
+        // fallar: se PREGUNTA por el y se reutiliza su url, que es la que el
+        // comentario necesita.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-reuse") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-e2e-reuse"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+
+        assert_eq!(
+            a.cards_in(0, Col::Waiting),
+            1,
+            "la tarjeta se mueve igual con un PR que ya existia: {}",
+            a.status
+        );
+        let reqs = seen.lock().expect("el registro del servidor").clone();
+        let comment = reqs
+            .iter()
+            .find(|r| r.starts_with("POST") && r.contains("/comment"))
+            .unwrap_or_else(|| panic!("tiene que haberse comentado: {:?}", reqs));
+        assert!(
+            comment.contains("pull/7"),
+            "la url reutilizada es la que va al comentario: {}",
+            comment
+        );
+        // Y se dice que YA ESTABA: anunciar "opened" mandaria al usuario a
+        // buscar un PR nuevo en GitHub.
+        assert!(a.status.contains("PR exists"), "{}", a.status);
+        assert!(!a.status.contains("PR opened"), "{}", a.status);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_project_without_a_review_state_still_gets_its_pull_request() {
+        // El caso de un proyecto cuyo workflow no ofrece `In Review`: NO se
+        // inventa un estado. El PR se crea igual, el comentario se escribe, y se
+        // avisa de que la tarjeta no se movio — el mismo reparto que el bloqueo.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-noreview") else {
+            return;
+        };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = recording_server(
+            vec![
+                // El workflow solo ofrece `Done`: ninguno de los candidatos de
+                // revision esta disponible.
+                (
+                    "GET /transitions",
+                    json_response(
+                        r#"{"transitions":[{"id":"51","name":"Finish","to":{"name":"Done"}}]}"#,
+                    ),
+                ),
+                (
+                    "POST /comment",
+                    json_response(r#"{"id":"10003","self":"http://x/rest/api/3/comment/10003"}"#),
+                ),
+            ],
+            seen.clone(),
+        );
+        let gh = crate::github::Gh::at(fake_gh_script("gh-e2e-noreview"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+
+        // La tarjeta se queda donde estaba, sin inventarse ningun estado.
+        assert_eq!(
+            a.cards_in(0, Col::InProgress),
+            1,
+            "sin estado de revision la tarjeta no se mueve: {}",
+            a.status
+        );
+        // Pero el comentario SI se escribio, con la url dentro: es lo que no se
+        // puede perder.
+        let reqs = seen.lock().expect("el registro del servidor").clone();
+        let comment = reqs
+            .iter()
+            .find(|r| r.starts_with("POST") && r.contains("/comment"))
+            .unwrap_or_else(|| panic!("el comentario no es opcional: {:?}", reqs));
+        assert!(comment.contains("pull/8"), "{}", comment);
+        // Y el aviso dice las dos cosas: que hay PR y que la tarjeta no se movio.
+        assert!(a.status.contains("PR opened"), "{}", a.status);
+        assert!(
+            a.status.contains("not moved: no review state"),
+            "y por que: {}",
+            a.status
+        );
+        assert!(a.status.contains("commented"), "{}", a.status);
+        // A 80x24 se ve entero hasta la url, que es lo unico recortable.
+        assert!(
+            a.status.split(" · https").next().unwrap_or("").chars().count() <= STATUS_COLS,
+            "{}: {}",
+            a.status.chars().count(),
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_finished_session_with_no_story_never_opens_a_pull_request() {
+        // Un `Done` de un pane sin asignacion: no hay story, ni rama registrada,
+        // ni tarjeta. Adivinar la rama por el titulo del pane abriria un Pull
+        // Request sobre el trabajo de otro. Se dice, en vez de callarlo.
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board: board_with("In Progress"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: "https://example.atlassian.net".into(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments::default(),
+                    // Un `gh` que no existe: si el camino intentara publicar, el
+                    // test lo veria fallar en vez de pasar por otro motivo.
+                    gh: crate::github::Gh::unusable(),
+                }),
+            )
+        });
+        a.store.continuous.clear();
+        a.store.blocked.clear();
+        a.tmux_answered = true;
+        a.store.toggle_continuous("%88009");
+
+        signal_done(a.state(), "%88009");
+        a.drive_continuous();
+
+        assert!(
+            a.status.contains("no story registered"),
+            "un descarte silencioso dejaria al usuario esperando un PR: {}",
+            a.status
+        );
+        assert!(a.status.contains("no pull request"), "{}", a.status);
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{}: {}",
+            a.status.chars().count(),
+            a.status
+        );
+    }
+
+    #[test]
+    fn every_publish_message_fits_the_status_bar() {
+        // Las 78 columnas, medidas sobre los mensajes que `done_summary` produce
+        // de verdad. Lo unico que puede pasarse es la URL, que es el campo de
+        // longitud libre y va AL FINAL a proposito: lo accionable va delante y
+        // no se recorta nunca.
+        //
+        // La CLAVE tambien es de longitud libre —la elige el proyecto— y aqui se
+        // mide con una de las reales (MEDIDO: RM y VT usan claves de 4-7
+        // caracteres). No se afirma que quepa SIEMPRE, exactamente igual que
+        // `block_summary` no lo afirma para su `loc`: lo que las frases cortas
+        // garantizan es que el veredicto y su causa van pegados, en vez de
+        // detras de 199 columnas de error de transicion.
+        let ok = |moved: Option<&str>, no_review: bool, rejected: bool, failed: Option<&str>| {
+            done_summary(
+                "VT-1234",
+                &Ok(orchestrator::Published {
+                    url: "https://github.com/owner/repository/pull/12345".into(),
+                    reused_pr: false,
+                    moved_to: moved.map(|s| s.to_string()),
+                    no_review_state: no_review,
+                    move_failed: (moved.is_none()).then(|| "x".to_string()),
+                    comment_failed: failed.map(|s| s.to_string()),
+                    comment_rejected: rejected,
+                }),
+            )
+        };
+        // El caso bueno: todo cabe menos la cola de la url.
+        let msg = ok(Some("In Review"), false, false, None);
+        let head = msg.split(" · https").next().unwrap_or("");
+        assert!(
+            head.chars().count() <= STATUS_COLS,
+            "{}: {}",
+            head.chars().count(),
+            msg
+        );
+        // Los dos peores casos SIN url: aqui no hay campo libre que ceda, asi
+        // que la linea entera tiene que caber. Es el fallo del segundo campo de
+        // longitud libre, medido en su sitio.
+        for msg in [
+            ok(None, true, true, Some("x")),
+            ok(None, false, true, Some("x")),
+        ] {
+            assert!(
+                msg.chars().count() <= STATUS_COLS,
+                "{}: {}",
+                msg.chars().count(),
+                msg
+            );
+        }
     }
 }
 

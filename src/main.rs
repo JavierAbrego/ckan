@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod github;
 mod jira;
 mod jira_board;
 mod jira_check;
@@ -190,13 +191,44 @@ fn load_jira(state: &store::StateDir) -> Result<Jira, String> {
     // El `Option` viaja entero hasta `load`, sin aplanarlo aqui: si tmux no
     // contesta, arrancar el tablero NO puede empezar por borrar el registro.
     let live = tmux::list_pane_ids();
+    // El aviso de `gh` va AQUI dentro y no en `main`, detras de la carga: si la
+    // configuracion o las credenciales fallan, el tablero no llega a abrirse y
+    // avisar de `gh` antes seria hablar de un paso al que no se va a llegar.
+    // Detras de la carga, en cambio, ya es seguro que el usuario se pone a
+    // trabajar.
+    let gh = github::Gh::new();
+    warn_if_gh_unusable(&gh);
     Ok(Jira {
         board,
         client,
         repos,
         mappings: cfg.mappings,
         assignments: store::Assignments::load(state, live.as_deref()),
+        gh,
     })
+}
+
+/// Avisa AL ARRANCAR si `gh` no va a poder publicar, y sigue.
+///
+/// Al arrancar y no al publicar, que es lo que el usuario pidio: enterarse antes
+/// de ponerse a trabajar, no cuando ya ha terminado la story y lo unico que
+/// queda es el paso que no se puede dar.
+///
+/// AVISA Y SIGUE, no aborta. Todo lo demas del tablero —mirar las stories,
+/// arrancarlas, conducir sesiones, bloquearlas— funciona sin `gh`; cerrarle el
+/// tablero al usuario por una herramienta que solo hace falta en el ultimo paso
+/// seria cobrarle el fallo entero por adelantado. Lo que no puede pasar es que
+/// se entere al final, y de eso se encarga este aviso.
+///
+/// Va por stderr y ANTES del alternate screen, igual que los errores de
+/// configuracion: dentro de la TUI el mensaje se perderia al salir.
+fn warn_if_gh_unusable(gh: &github::Gh) {
+    if let Err(e) = gh.check_auth() {
+        eprintln!("ckan: {}", e);
+        eprintln!(
+            "The board opens anyway: this only stops ckan from opening the pull request when a session signals it is done."
+        );
+    }
 }
 
 /// Trae las stories de cada proyecto mapeado y las agrupa en swimlanes.

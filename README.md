@@ -89,6 +89,10 @@ meant to send to the API session went to the frontend one.
 ## Requirements
 
 - tmux (developed against 3.5a)
+- git, for the Jira board: it creates a worktree per story and pushes its branch
+- [`gh`](https://cli.github.com), logged in, for the Jira board: it opens the
+  pull request when a session signals it is done. Everything else works without
+  it, and ckan says so at startup instead of when you have already finished
 - Rust 1.75 or newer, only if you build from source
 
 ## The workflow
@@ -239,7 +243,7 @@ state:
 |---|---|
 | TODO | `To Do`, `Backlog`, `Open`, `New`, and any state ckan does not know |
 | IN PROGRESS | `In Progress`, `In Dev`, `In Development` |
-| WAITING | `Blocked`, `In Review`, `Review`, `Waiting` |
+| WAITING | `Blocked`, `In Review`, `Review`, `Code Review`, `Waiting` |
 
 Stories in a done state are not shown: this is a board of live work, not the
 full history of a project. A state ckan does not recognise lands in TODO rather
@@ -300,6 +304,50 @@ longer exists are dropped when the board loads. For panes you opened yourself,
 the board falls back to matching the story key in the window name or the pane
 title.
 
+### Finishing a story
+
+When a session signals it is done, ckan closes the story for you, in this order:
+
+1. **`git push`** of the worktree branch;
+2. **`gh pr create`**, ready for review and *not* a draft — a draft cannot be
+   approved;
+3. the **card moves** to the first review state the project's workflow offers
+   (`In Review`, `Review` or `Code Review`);
+4. **one comment** on the card with the pull request URL.
+
+The pull request is titled `<KEY>: <story summary>` — the key first, because
+that is how the team finds it coming from Jira — and its body is the link to
+the story and nothing else. The description already travels with the session as
+`.ckan/story.md`, and a second copy would drift the moment somebody edits the
+story in Jira.
+
+**ckan never commits for you.** If the worktree has uncommitted changes it says
+so and stops: nothing is pushed and the card is not moved. Deciding which files
+go into somebody else's commit is the worst kind of automation, so commit in
+that session and signal done again.
+
+The order is local-first, same as starting a story. **If the pull request cannot
+be created, the card is not moved either**: a card sitting in In Review with no
+pull request sends the team to review something that does not exist, while a
+card left in In Progress with a warning only asks you to try again. The message
+says what was done and what was not — including whether the branch made it to
+the remote.
+
+If your project has no review state, the pull request is created anyway and the
+comment is written; the status bar tells you the card stayed put. No state is
+ever invented, the same rule the blocked flow already follows.
+
+Signalling done twice does not open a second pull request: ckan asks GitHub
+first and reuses the one that is already there.
+
+The base branch is the one your remote calls its default, asked repo by repo
+(`git symbolic-ref refs/remotes/origin/HEAD`). It is not assumed to be `main`.
+
+All of this needs [`gh`](https://cli.github.com) installed and logged in. ckan
+checks at startup, when you open the Jira board — not when you have just
+finished a story and the only step left is the one it cannot take. If `gh` is
+missing the board opens anyway: everything else works without it.
+
 ## Where state lives
 
 Swimlanes, prompts, and notes are stored in `~/.local/state/ckan/board.json`
@@ -359,6 +407,7 @@ affected.
 |---|---|
 | `src/tmux.rs` | Everything that talks to tmux, including the state-detection patterns. No other module runs `tmux` |
 | `src/worktree.rs` | Everything that talks to git. No other module runs `git` |
+| `src/github.rs` | Everything that talks to `gh`. No other module runs it |
 | `src/store.rs` | Persistence of swimlanes, prompts, notes, and the story/pane registry |
 | `src/app.rs` | In-memory state, navigation, actions |
 | `src/ui.rs` | Rendering and overlays |
@@ -366,7 +415,7 @@ affected.
 | `src/jira.rs` | Everything that talks to the Jira REST API. No other module makes HTTP requests |
 | `src/jira_board.rs` | Grouping stories into columns. Pure logic: no network, no drawing |
 | `src/jira_check.rs` | The `--jira-check` diagnostic |
-| `src/orchestrator.rs` | Sequencing worktree → pane → transition when a story starts. No drawing, no state of its own |
+| `src/orchestrator.rs` | Sequencing worktree → pane → transition when a story starts, and push → pull request → transition → comment when it finishes. No drawing, no state of its own |
 | `tools/` | Development tooling — screenshot generation, not part of the binary |
 
 Source comments are in Spanish; they are the author's working notes. Everything

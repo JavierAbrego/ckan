@@ -1,0 +1,565 @@
+//! Todo lo que sabe hablar con `gh`.
+//!
+//! FRONTERA: ningun otro modulo invoca `gh`, igual que `tmux.rs` es el unico
+//! que invoca tmux, `worktree.rs` el unico que invoca git y `jira.rs` el unico
+//! que hace HTTP.
+//!
+//! Git y GitHub son cosas distintas y por eso son dos modulos: empujar una rama
+//! es git y lo hace `worktree.rs`; abrir un Pull Request es GitHub y lo hace
+//! esto. Mezclarlos obligaria a un solo modulo a conocer las dos herramientas y
+//! los dos juegos de errores.
+//!
+//! # Por que se pide `gh` y no la API de GitHub a mano
+//!
+//! El token ya esta donde `gh` lo guarda, y volver a pedirlo en el config.toml
+//! seria una credencial mas que el usuario tiene que gestionar. `gh` ademas
+//! resuelve solo el repo del remoto y el host (github.com o Enterprise), que a
+//! mano serian dos supuestos mas que mantener.
+
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::Command;
+
+/// El binario de GitHub. Aislado aqui porque es el supuesto sobre el entorno
+/// del usuario: si algun dia se invoca de otra forma, esta es la linea.
+const GH_BIN: &str = "gh";
+
+/// Como empieza una url de PR que damos por buena.
+///
+/// Un codigo de salida 0 NO prueba que el PR se creara: `gh pr create` imprime
+/// la url en stdout, y si sale con 0 sin imprimirla no hay PR que ensenar ni
+/// que comentar en Jira. Es la misma leccion que el 200-con-HTML de login que
+/// hacia decir "commented" a `add_comment` sin haber escrito nada. Exigimos que
+/// lo que se lee SEA una url, no cualquier cosa que el comando escupa.
+const URL_SCHEME: &str = "https://";
+
+/// Lo que puede salir mal al hablar con GitHub. Uno por CAUSA, porque cada uno
+/// se arregla de una forma distinta y un "gh failed" a secas no le dice al
+/// usuario cual de ellas le toca.
+#[derive(Debug)]
+pub enum GhError {
+    /// No se pudo lanzar `gh` (no esta instalado, o no esta en el PATH).
+    Missing { source: String },
+    /// `gh` esta, pero no hay sesion iniciada.
+    NotAuthenticated { detail: String },
+    /// El repo no tiene remoto en GitHub, o `gh` no lo reconoce como tal.
+    NoRemote { detail: String },
+    /// `gh pr create` fallo.
+    PrFailed { detail: String },
+    /// `gh` salio con 0 pero no imprimio una url. Variante APARTE de
+    /// `PrFailed` a proposito: un codigo de salida no prueba un efecto, y el
+    /// arreglo tampoco es el mismo — aqui no hay un error de GitHub que leer,
+    /// hay una salida que no trae lo que deberia traer.
+    NoUrl { what: String, output: String },
+}
+
+impl std::fmt::Display for GhError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GhError::Missing { source } => write!(
+                f,
+                "cannot run gh: {}. Install the GitHub CLI and make sure it is on your PATH.",
+                source
+            ),
+            GhError::NotAuthenticated { detail } => write!(
+                f,
+                "gh is not logged in: {}. Run gh auth login and try again.",
+                detail
+            ),
+            GhError::NoRemote { detail } => write!(
+                f,
+                "gh does not see a GitHub remote for this worktree: {}. Add one with git remote add origin, or run gh repo set-default.",
+                detail
+            ),
+            GhError::PrFailed { detail } => {
+                write!(f, "gh could not create the pull request: {}", detail)
+            }
+            GhError::NoUrl { what, output } => write!(
+                f,
+                "gh {} exited fine but printed no pull request URL: {}. Nothing proves the pull request exists, so check it on GitHub before retrying.",
+                what,
+                if output.trim().is_empty() {
+                    "no output at all"
+                } else {
+                    output.trim()
+                }
+            ),
+        }
+    }
+}
+
+/// La costura de procesos: por donde se invoca `gh`.
+///
+/// Es un struct y no un parametro suelto en cada funcion porque un `program:
+/// &str` que fuera de los tests SIEMPRE vale `"gh"` es una costura de test
+/// filtrada a produccion. Aqui produccion construye con `new()` —que no admite
+/// nombre— y solo los tests pueden apuntar a otro binario, con un constructor
+/// que el compilador no deja usar fuera de ellos.
+///
+/// Se diseno CON UN CONSUMIDOR REAL DELANTE: todo lo que `gh` necesita pasa por
+/// aqui, no una parte. La costura de estado de T18 se construyo sin consumidor
+/// y cubrio cinco enganches dejando once desnudos; esta cubre los tres unicos
+/// que hay (`auth status`, `pr view`, `pr create`) porque son los del unico
+/// consumidor que existe.
+///
+/// NO cubre `git` ni `tmux`: aquellos siguen invocando su binario directamente.
+/// Extenderla ahi es trabajo aparte, anotado en T20.
+pub struct Gh {
+    /// `OsString` y no `String` porque en los tests es una RUTA a un `gh` de
+    /// mentira, y una ruta no tiene por que ser UTF-8 valido. Convertirla con
+    /// `to_string_lossy` la corromperia en silencio.
+    program: std::ffi::OsString,
+}
+
+impl Default for Gh {
+    fn default() -> Gh {
+        Gh::new()
+    }
+}
+
+impl Gh {
+    /// El `gh` del PATH, que es el unico que produccion usa.
+    pub fn new() -> Gh {
+        Gh {
+            program: std::ffi::OsString::from(GH_BIN),
+        }
+    }
+
+    /// Apunta a otro binario. SOLO para los tests, que ponen un `gh` de mentira
+    /// en un temporal desechable: nunca se crean PRs reales en GitHub. Va
+    /// detras de `cfg(test)` para que produccion no pueda ni escribirlo.
+    #[cfg(test)]
+    pub fn at(program: impl Into<std::ffi::OsString>) -> Gh {
+        Gh {
+            program: program.into(),
+        }
+    }
+
+    /// Un `gh` que no existe, para los tests que montan un `App` de Jira sin
+    /// tener nada que ver con la publicacion.
+    ///
+    /// Es lo que hace el mal uso INEXPRESABLE, mismo criterio que el guarda de
+    /// `StateDir` en T18: si esos tests llevaran `Gh::new()`, cualquiera que
+    /// atravesara un `Done` sin querer llamaria al `gh` DE VERDAD del usuario y
+    /// abriria un Pull Request de verdad en GitHub. Con una ruta que no existe,
+    /// lo peor que puede pasar es un `Missing`, y el test que si quiere medir la
+    /// publicacion tiene que pedir su `gh` de mentira a proposito.
+    #[cfg(test)]
+    pub fn unusable() -> Gh {
+        Gh {
+            program: std::ffi::OsString::from("/nonexistent/ckan-tests-never-call-real-gh"),
+        }
+    }
+
+    /// Que `gh` este instalado y con sesion iniciada.
+    ///
+    /// Se llama AL ARRANCAR del modo Jira y no al publicar, que es lo que el
+    /// usuario pidio: enterarse antes de ponerse a trabajar, no cuando ya ha
+    /// terminado la story y lo unico que queda es el paso que no puede dar.
+    ///
+    /// Se ejecuta desde el directorio actual: `gh auth status` habla de la
+    /// sesion, que es global y no depende del repo. El remoto se comprueba
+    /// despues, ya sobre el worktree.
+    pub fn check_auth(&self) -> Result<(), GhError> {
+        let out = self.run(Path::new("."), &["auth", "status"])?;
+        if out.ok {
+            return Ok(());
+        }
+        // `gh auth status` sale != 0 cuando no hay sesion, y ahi el detalle util
+        // esta en stderr. Se recorta a una linea: acaba en la barra de estado.
+        Err(GhError::NotAuthenticated {
+            detail: first_line(&out.combined()),
+        })
+    }
+
+    /// La url del PR que ya hubiera para esa rama, si lo hay.
+    ///
+    /// Se PREGUNTA antes de crear, en vez de crear y deducir del texto del error
+    /// que ya existia: decidir mirando la cadena de un error por dentro es
+    /// fragil —cambia con la version de `gh` y con el idioma— y este repo ya
+    /// decide con el error TIPADO en todos los demas sitios.
+    ///
+    /// `Ok(None)` es "no hay PR", que es una RESPUESTA y no un fallo: `gh pr
+    /// view` sale != 0 exactamente en ese caso. Un fallo de verdad (sin remoto,
+    /// sin red) tambien sale != 0, asi que no se distinguen aqui: quien llama
+    /// sigue adelante y crea, y si el problema era de verdad sera `pr create`
+    /// quien lo diga con su propio error. Preferimos intentar crear a abortar
+    /// por una consulta que solo era una optimizacion.
+    pub fn find_pr(&self, worktree: &Path, branch: &str) -> Result<Option<String>, GhError> {
+        let out = self.run(
+            worktree,
+            &["pr", "view", branch, "--json", "url", "--jq", ".url"],
+        )?;
+        if !out.ok {
+            return Ok(None);
+        }
+        // Y aqui la misma regla que en `create_pr`: un codigo 0 no prueba que
+        // haya PR. Si no imprimio una url, no hay url que reutilizar — se sigue
+        // como si no existiera, que es lo unico que se puede afirmar.
+        Ok(url_in(&out.stdout))
+    }
+
+    /// Crea el Pull Request y devuelve su url.
+    ///
+    /// Se crea LISTO y no en borrador: un draft no se puede aprobar, asi que
+    /// esperar su revision seria esperar para siempre. La senal `done` de la
+    /// sesion ES el visto bueno para abrirlo.
+    ///
+    /// La rama base se pasa YA RESUELTA por quien llama (`worktree.rs` se la
+    /// pregunta al remoto): cablear `main` aqui convertiria en ley del codigo un
+    /// supuesto medido en dos repos.
+    ///
+    /// Los argumentos van en la `argv` del proceso, sin shell por medio: ni el
+    /// titulo ni el cuerpo —que llevan el summary de la story, texto libre de
+    /// Jira— pueden ejecutar nada por mucho que traigan comillas o backticks.
+    pub fn create_pr(
+        &self,
+        worktree: &Path,
+        base: &str,
+        head: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String, GhError> {
+        let out = self.run(
+            worktree,
+            &[
+                "pr", "create", "--base", base, "--head", head, "--title", title, "--body", body,
+            ],
+        )?;
+        if !out.ok {
+            let detail = first_line(&out.combined());
+            // Un repo sin remoto de GitHub es un arreglo distinto de "GitHub
+            // rechazo el PR", asi que es su propio error. La causa se reconoce
+            // por lo unico que `gh` da aqui —su salida—, y por eso el reparto
+            // vive en UN sitio (`looks_like_no_remote`) y no repartido por el
+            // modulo: ver alli por que esto no contradice la regla de decidir
+            // con el error tipado.
+            if looks_like_no_remote(&out.combined()) {
+                return Err(GhError::NoRemote { detail });
+            }
+            return Err(GhError::PrFailed { detail });
+        }
+        // El codigo de salida NO basta. `gh pr create` imprime la url del PR en
+        // stdout; sin ella no hay nada que ensenar al usuario ni que escribir en
+        // Jira, y anunciar "pull request opened" seria decir "hecho" sin
+        // haberlo hecho.
+        url_in(&out.stdout).ok_or_else(|| GhError::NoUrl {
+            what: "pr create".to_string(),
+            output: out.combined(),
+        })
+    }
+
+    /// Ejecuta `gh` dentro de un directorio y devuelve su salida SIN juzgarla.
+    ///
+    /// Un codigo distinto de cero NO se convierte aqui en error: para `gh pr
+    /// view` es una respuesta ("no hay PR") y para `gh pr create` es un fallo.
+    /// Quien llama tiene el contexto para decidir cual de las dos cosas es; un
+    /// fallo de un comando externo no es un valor de negocio por si solo.
+    ///
+    /// Lo unico que si es error aqui es no poder LANZAR el proceso: eso no
+    /// depende del contexto, es que `gh` no esta.
+    fn run(&self, dir: &Path, args: &[&str]) -> Result<Output, GhError> {
+        let out = Command::new::<&OsStr>(self.program.as_ref())
+            .current_dir(dir)
+            .args(args)
+            // `gh` colorea y pagina si cree que habla con una terminal. Estas
+            // dos lo apagan para que la url que leemos sea la url y no venga
+            // con secuencias de escape pegadas.
+            .env("NO_COLOR", "1")
+            .env("GH_PAGER", "cat")
+            .output()
+            .map_err(|e| GhError::Missing {
+                source: e.to_string(),
+            })?;
+        Ok(Output {
+            ok: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+/// Lo que devolvio el proceso, sin interpretar.
+struct Output {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+impl Output {
+    /// Las dos salidas juntas, para los mensajes: `gh` reparte la explicacion
+    /// entre stdout y stderr segun el subcomando, y quedarse con una sola
+    /// perderia justo la que traia el motivo.
+    fn combined(&self) -> String {
+        let mut s = self.stdout.trim().to_string();
+        let err = self.stderr.trim();
+        if !err.is_empty() {
+            if !s.is_empty() {
+                s.push(' ');
+            }
+            s.push_str(err);
+        }
+        s
+    }
+}
+
+/// La primera linea util de una salida, recortada.
+///
+/// El detalle acaba en la barra de estado, que son 78 columnas de UNA linea sin
+/// wrap: un volcado de varias lineas se veria a medias y sin decir que se corto.
+fn first_line(raw: &str) -> String {
+    raw.lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// La primera url que aparezca en una salida, si es que hay alguna.
+///
+/// Se busca la url y no se coge la salida entera porque `gh` puede imprimir
+/// avisos antes de ella ("Warning: 3 uncommitted changes"), y guardar eso como
+/// "la url del PR" pondria un aviso en el comentario de Jira.
+fn url_in(raw: &str) -> Option<String> {
+    raw.split_whitespace()
+        .find(|w| w.starts_with(URL_SCHEME) && w.len() > URL_SCHEME.len())
+        .map(|w| w.to_string())
+}
+
+/// Lo que dice `gh` cuando el worktree no tiene un remoto de GitHub.
+///
+/// SUPUESTO FRAGIL, aislado aqui a proposito: `gh` no da codigos de salida
+/// distintos por causa —todos los fallos salen con 1—, asi que su salida es lo
+/// UNICO que hay para separar "no hay remoto" de "GitHub rechazo el PR". Esto no
+/// contradice la regla de decidir con el error tipado: la regla habla de no
+/// mirar por dentro un error que YA viene tipado, y aqui el tipo se CREA en este
+/// punto. Lo que la regla protege se conserva —quien llama recibe `NoRemote` o
+/// `PrFailed` y decide con el tipo, no con la cadena— y la fragilidad se queda
+/// dentro de este modulo, en una constante que se retoca en una linea.
+const NO_REMOTE_MARKS: &[&str] = &[
+    "none of the git remotes configured for this repository",
+    "no git remotes found",
+    "not a git repository",
+];
+
+fn looks_like_no_remote(raw: &str) -> bool {
+    let low = raw.to_lowercase();
+    NO_REMOTE_MARKS.iter().any(|m| low.contains(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Un `gh` de mentira en un temporal desechable. NUNCA se llama al `gh` de
+    /// verdad desde los tests: crearia Pull Requests reales en GitHub.
+    ///
+    /// `body` es el cuerpo del script sin el shebang.
+    ///
+    /// Un `gh` de mentira, ESCRITO UNA SOLA VEZ para toda la suite.
+    ///
+    /// Escribirlo en cada llamada era un FLAKY MEDIDO, y el motivo merece
+    /// quedar escrito porque no es evidente: `cargo test` corre en varios
+    /// hilos, y cuando uno tiene un fichero abierto para escritura mientras
+    /// otro hace `fork`+`exec`, el hijo HEREDA ese descriptor. Si lo que ese
+    /// hijo ejecuta es justo ese fichero, el kernel devuelve ETXTBSY ("Text
+    /// file busy"). MEDIDO: los tests de este modulo fallaban una de cada dos
+    /// ejecuciones en paralelo —y ninguna a solas—, con un `Missing` que se
+    /// disfrazaba del error real que el test buscaba. Nombres unicos no
+    /// bastaban, ni escribir-y-renombrar: la ventana la abre CUALQUIER escritura
+    /// concurrente con CUALQUIER exec.
+    ///
+    /// Un flaky es peor que ningun test, y esconderlo con `--test-threads=1` no
+    /// lo arregla: solo lo tapa, y de paso serializa la suite entera.
+    ///
+    /// Con todos los scripts escritos ANTES de que se ejecute el primero, ya no
+    /// hay escrituras que solapar con ningun exec. El `OnceLock` garantiza que
+    /// la creacion pasa una vez y entera, la mire el hilo que la mire.
+    ///
+    /// Cada `body` nuevo hay que darlo de alta en `FAKE_GH`. Es a proposito: si
+    /// se pudiera escribir uno al vuelo, el flaky volveria por la puerta de
+    /// atras. La funcion entra en panico ante un nombre no registrado en vez de
+    /// devolver una ruta que no existe, que se leeria como `Missing` y volveria
+    /// a disfrazar el fallo.
+    fn fake_gh(name: &str) -> PathBuf {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("ckan-gh-tests-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            for (n, body) in FAKE_GH {
+                let path = dir.join(n);
+                let _ = std::fs::write(&path, format!("#!/bin/sh\n{}\n", body));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            dir
+        });
+        assert!(
+            FAKE_GH.iter().any(|(n, _)| *n == name),
+            "{} no esta en FAKE_GH: dalo de alta alli, no lo escribas al vuelo",
+            name
+        );
+        dir.join(name)
+    }
+
+    /// Los `gh` de mentira de este modulo, con su nombre y su cuerpo. Ver
+    /// `fake_gh`: se escriben todos de golpe antes de ejecutar ninguno.
+    const FAKE_GH: &[(&str, &str)] = &[
+        ("gh-noauth", "echo 'You are not logged in' >&2\nexit 1"),
+        ("gh-ok", "exit 0"),
+        ("gh-silent", "exit 0"),
+        ("gh-chatty", "echo 'Creating pull request for ...'\nexit 0"),
+        (
+            "gh-warn",
+            "echo 'Warning: something' >&2\necho https://github.com/me/repo/pull/7\nexit 0",
+        ),
+        (
+            "gh-noremote",
+            "echo 'none of the git remotes configured for this repository point to a known GitHub host' >&2\nexit 1",
+        ),
+        ("gh-prfail", "echo 'pull request already exists' >&2\nexit 1"),
+        ("gh-view", "echo https://github.com/me/repo/pull/3\nexit 0"),
+        ("gh-view-none", "echo 'no pull requests found' >&2\nexit 1"),
+        ("gh-view-empty", "exit 0"),
+    ];
+
+    #[test]
+    fn a_missing_binary_is_its_own_error_and_says_what_to_install() {
+        let gh = Gh::at("/no/such/gh-binary");
+        let e = gh.check_auth().expect_err("no deberia encontrarse");
+        assert!(matches!(e, GhError::Missing { .. }), "{:?}", e);
+        let s = e.to_string();
+        assert!(s.contains("GitHub CLI"), "{}", s);
+        assert!(s.contains("PATH"), "{}", s);
+    }
+
+    #[test]
+    fn not_being_logged_in_is_not_the_same_as_not_being_installed() {
+        // Los dos arreglos son distintos —instalar contra `gh auth login`— y por
+        // eso son dos variantes. Con una sola, el mensaje mandaria a instalar
+        // algo que ya esta.
+        let gh = Gh::at(fake_gh("gh-noauth"));
+        let e = gh.check_auth().expect_err("deberia fallar la sesion");
+        assert!(matches!(e, GhError::NotAuthenticated { .. }), "{:?}", e);
+        assert!(e.to_string().contains("gh auth login"), "{}", e);
+    }
+
+    #[test]
+    fn an_authenticated_gh_passes_the_check() {
+        // SONDA DE CONTROL de la prueba negativa de arriba: sin esto, un
+        // `check_auth` que fallara SIEMPRE pasaria aquel test igual.
+        let gh = Gh::at(fake_gh("gh-ok"));
+        assert!(gh.check_auth().is_ok());
+    }
+
+    #[test]
+    fn an_exit_code_of_zero_without_a_url_is_not_a_pull_request() {
+        // La leccion del 200-con-HTML, en su version de procesos: `add_comment`
+        // decia "commented" ante una pagina de login porque miraba el codigo y
+        // no el cuerpo. Un `gh` que sale con 0 sin imprimir la url no ha creado
+        // ningun PR que podamos ensenar ni comentar en Jira.
+        let gh = Gh::at(fake_gh("gh-silent"));
+        let e = gh
+            .create_pr(Path::new("."), "main", "feat/rm-9", "RM-9: x", "body")
+            .expect_err("sin url no hay PR");
+        assert!(matches!(e, GhError::NoUrl { .. }), "{:?}", e);
+        let s = e.to_string();
+        assert!(s.contains("no pull request URL"), "{}", s);
+
+        // Y algo que no es una url tampoco cuenta: leer "Creating pull
+        // request..." como si fuera la url la meteria en el comentario de Jira.
+        let gh = Gh::at(fake_gh("gh-chatty"));
+        let e = gh
+            .create_pr(Path::new("."), "main", "feat/rm-9", "RM-9: x", "body")
+            .expect_err("eso no es una url");
+        assert!(matches!(e, GhError::NoUrl { .. }), "{:?}", e);
+    }
+
+    #[test]
+    fn the_url_is_read_even_when_gh_prints_warnings_first() {
+        // SONDA DE CONTROL del test de arriba: si `create_pr` fallara siempre,
+        // aquel pasaria sin medir nada. Y ademas mide el caso real: `gh` avisa
+        // por stderr antes de imprimir la url.
+        let gh = Gh::at(fake_gh("gh-warn"));
+        let url = gh
+            .create_pr(Path::new("."), "main", "feat/rm-9", "RM-9: x", "body")
+            .expect("deberia leer la url");
+        assert_eq!(url, "https://github.com/me/repo/pull/7");
+    }
+
+    #[test]
+    fn a_repo_with_no_github_remote_is_its_own_error() {
+        // El arreglo es otro (anadir el remoto, no mirar por que GitHub rechazo
+        // el PR), asi que no puede compartir variante con `PrFailed`.
+        let gh = Gh::at(fake_gh("gh-noremote"));
+        let e = gh
+            .create_pr(Path::new("."), "main", "feat/rm-9", "RM-9: x", "body")
+            .expect_err("sin remoto no hay PR");
+        assert!(matches!(e, GhError::NoRemote { .. }), "{:?}", e);
+
+        // Un rechazo cualquiera SI es `PrFailed`: la sonda de control del
+        // reparto. Sin ella, un `looks_like_no_remote` que dijera que si a todo
+        // pasaria el test de arriba.
+        let gh = Gh::at(fake_gh("gh-prfail"));
+        let e = gh
+            .create_pr(Path::new("."), "main", "feat/rm-9", "RM-9: x", "body")
+            .expect_err("gh rechazo el PR");
+        assert!(matches!(e, GhError::PrFailed { .. }), "{:?}", e);
+    }
+
+    #[test]
+    fn an_existing_pull_request_is_found_instead_of_failing() {
+        // Se PREGUNTA antes de crear, y la url se reutiliza. La alternativa
+        // —crear y mirar la cadena del error para ver si ya existia— decide con
+        // el texto, que es justo lo que este repo no hace.
+        let gh = Gh::at(fake_gh("gh-view"));
+        assert_eq!(
+            gh.find_pr(Path::new("."), "feat/rm-9").ok().flatten(),
+            Some("https://github.com/me/repo/pull/3".to_string())
+        );
+    }
+
+    #[test]
+    fn no_pull_request_is_an_answer_and_not_a_failure() {
+        // `gh pr view` sale != 0 cuando no hay PR. Tratarlo como error abortaria
+        // la publicacion justo en el caso normal: la primera vez.
+        let gh = Gh::at(fake_gh("gh-view-none"));
+        assert_eq!(gh.find_pr(Path::new("."), "feat/rm-9").ok().flatten(), None);
+
+        // Y un 0 sin url tampoco inventa una: seguir con `Some("")` pondria una
+        // url vacia en el comentario de Jira.
+        let gh = Gh::at(fake_gh("gh-view-empty"));
+        assert_eq!(gh.find_pr(Path::new("."), "feat/rm-9").ok().flatten(), None);
+    }
+
+    #[test]
+    fn every_error_says_what_broke_and_what_to_do() {
+        let e = GhError::NotAuthenticated {
+            detail: "not logged in".into(),
+        };
+        assert!(e.to_string().contains("gh auth login"));
+
+        let e = GhError::NoRemote {
+            detail: "no remotes".into(),
+        };
+        assert!(e.to_string().contains("git remote add origin"));
+
+        let e = GhError::PrFailed {
+            detail: "boom".into(),
+        };
+        assert!(e.to_string().contains("boom"));
+
+        let e = GhError::NoUrl {
+            what: "pr create".into(),
+            output: String::new(),
+        };
+        // Sin salida ninguna se dice eso, en vez de dejar el mensaje colgando
+        // con dos puntos y nada detras.
+        assert!(e.to_string().contains("no output at all"), "{}", e);
+    }
+}

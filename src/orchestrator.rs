@@ -36,6 +36,7 @@
 //! llego seria convertir un fallo recuperable (mover la tarjeta a mano) en la
 //! perdida de un worktree y una sesion que ya estaban bien.
 
+use crate::github::{Gh, GhError};
 use crate::jira::{Attachment, JiraClient, JiraError};
 use crate::store::Assignment;
 use crate::tmux;
@@ -135,6 +136,22 @@ const DEV_STATES: &[&str] = &["In Dev", "In Development", "In Progress"];
 /// `DEV_STATES`: mover la tarjeta a un estado que el tablero pinta donde ya
 /// estaba se leeria como que no paso nada.
 const BLOCKED_STATES: &[&str] = &["Blocked", "Impediment", "On Hold"];
+
+/// Estados que valen como "el trabajo esta hecho y espera revision", en orden de
+/// preferencia.
+///
+/// SUPUESTO FRAGIL por el mismo motivo que `DEV_STATES` y `BLOCKED_STATES`: el
+/// nombre lo configura cada proyecto. MEDIDO: RM y VT tienen `In Review`. NO se
+/// inventa ninguno cuando el proyecto no ofrece ninguno de estos — el Pull
+/// Request se crea igual, el comentario se escribe, y se avisa de que la tarjeta
+/// no se movio. Es el mismo reparto que `block_story`, y por la misma razon:
+/// mover una tarjeta a un estado que el equipo no usa es peor que no moverla.
+///
+/// `In Review` y `Review` son ademas de los que `jira_board::WAITING_STATES`
+/// reparte en la columna WAITING, y la coincidencia es necesaria por lo mismo
+/// que en `DEV_STATES`: mover la tarjeta a un estado que el tablero pinta donde
+/// ya estaba se leeria como que no paso nada.
+const REVIEW_STATES: &[&str] = &["In Review", "Review", "Code Review"];
 
 /// Lo que paso con los adjuntos de una story, para poder contarlo entero.
 ///
@@ -1216,6 +1233,348 @@ pub fn unblock_story(client: &JiraClient, key: &str, status: &str) -> Unblocked 
     }
 }
 
+/// Lo que hay que saber de una story para publicarla. Se pasa junta por el mismo
+/// motivo que `StoryRef`: una fila de `&str` se puede intercambiar sin que el
+/// compilador diga nada, y aqui uno de ellos es la rama que se empuja.
+pub struct PublishRef<'a> {
+    pub key: &'a str,
+    /// El summary, que va en el titulo del Pull Request detras de la clave.
+    pub summary: &'a str,
+    /// El worktree desde el que se empuja y se abre el PR. Es el de la
+    /// asignacion que ckan escribio al arrancar la story, no una ruta compuesta:
+    /// el usuario pudo dejar el worktree en otra rama.
+    pub worktree_path: &'a Path,
+    /// La rama que se empuja y que va como `head` del PR. Sale del REGISTRO por
+    /// la misma razon: es la que el worktree tiene de verdad.
+    pub branch: &'a str,
+}
+
+/// Lo que quedo hecho al publicar una story.
+///
+/// El PR es lo obligatorio y por eso viaja como `url` a secas: sin el no se
+/// llega hasta aqui. La transicion es lo OPCIONAL —hay proyectos sin ningun
+/// estado de revision— y por eso se cuenta aparte, con su motivo, igual que en
+/// `BlockedStory`.
+#[derive(Debug, Clone)]
+pub struct Published {
+    /// La url del Pull Request. Leida de la salida de `gh`, no deducida de su
+    /// codigo de salida.
+    pub url: String,
+    /// El PR ya existia y se reutilizo su url, en vez de fallar por duplicado.
+    pub reused_pr: bool,
+    /// Estado al que se movio la tarjeta, si se movio.
+    pub moved_to: Option<String>,
+    /// Si no se movio porque el proyecto no ofrece ningun estado de revision
+    /// (que es un caso normal) y no por una averia.
+    ///
+    /// Se decide en el orchestrator, con el error de Jira aun TIPADO, por el
+    /// mismo motivo que `BlockedStory::no_blocked_state`: en la barra de estado
+    /// no cabe el texto del error, y la frase corta que si cabe tiene que
+    /// afirmar la causa correcta.
+    pub no_review_state: bool,
+    /// Por que no se movio, cuando no se movio.
+    pub move_failed: Option<String>,
+    /// Por que no se pudo comentar la url en la tarjeta. `None` es que quedo
+    /// escrita.
+    pub comment_failed: Option<String>,
+    /// Si el fallo al comentar fue "contesto 2xx sin escribir nada". Aparte del
+    /// texto por el mismo motivo que `no_review_state`.
+    pub comment_rejected: bool,
+}
+
+/// Por que no se pudo publicar una story, con lo que quedo hecho.
+///
+/// Cada variante es una CAUSA distinta y con su arreglo distinto: un "publish
+/// failed" a secas no le dice al usuario si le falta `gh`, si tiene cambios sin
+/// commitear o si el push se rechazo.
+///
+/// Todas comparten una propiedad: LA TARJETA NO SE HA MOVIDO Y EN JIRA NO HAY
+/// NADA ESCRITO. Es lo local primero y lo remoto despues, igual que en el
+/// arranque y en el bloqueo — el usuario prefiere una tarjeta en In Progress y
+/// un aviso a una en In Review sin Pull Request.
+#[derive(Debug)]
+pub enum PublishError {
+    /// El worktree tiene cambios sin commitear. NO se commitea: adivinar que
+    /// entra en un commit ajeno es la peor clase de automatizacion, y el commit
+    /// lo hace la sesion de Claude.
+    Dirty { worktree_path: String },
+    /// No se pudo preguntarle a git si el worktree estaba limpio. Se aborta en
+    /// vez de dar por bueno lo que no consta: publicar aqui abriria un PR sin
+    /// saber si lleva el trabajo dentro.
+    DirtyUnknown {
+        worktree_path: String,
+        source: WorktreeError,
+    },
+    /// Fallo el `git push`. No se ha tocado ni GitHub ni Jira.
+    Push {
+        branch: String,
+        source: WorktreeError,
+    },
+    /// Fallo la creacion del Pull Request. La rama SI se empujo —eso ya esta
+    /// hecho y se dice—, pero Jira no se ha tocado.
+    Pr {
+        branch: String,
+        pushed: bool,
+        source: GhError,
+    },
+}
+
+/// LO QUE PASO VA DELANTE Y LO DE LONGITUD LIBRE DETRAS, en las cuatro
+/// variantes, y no es estilo: es la regla de la barra de estado, que son 78
+/// columnas de UNA linea sin wrap.
+///
+/// MEDIDO en la sonda de T12: con la ruta del worktree al principio, el aviso
+/// del worktree sucio se leia `VT-70 finished · /tmp/claude-1000/-home-ubuntu…`
+/// y ahi se acababa la pantalla. El usuario veia que su sesion habia terminado y
+/// NI UNA PALABRA de por que no habia Pull Request, ni de que ckan no commitea
+/// por el — que es justo lo unico accionable que el mensaje tenia. Es el mismo
+/// fallo del segundo campo de longitud libre, con una ruta en vez de un motivo.
+///
+/// Las rutas y los errores de git y de `gh` son de longitud libre; el veredicto
+/// y la instruccion no. Van primero los segundos.
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // "nothing published" en vez de enumerar "nothing pushed · no pull
+            // request · card NOT moved": las tres cosas son la misma noticia y,
+            // MEDIDO, enumerarlas dejaba el mensaje en 86 columnas para 78 de
+            // barra — se caia la instruccion, que es lo unico accionable.
+            //
+            // La ruta va al final por ser el campo de longitud libre. Lo que se
+            // pierde al recortarla es un dato que el usuario tiene delante en su
+            // pane; lo que se salva es "commit and signal done again".
+            PublishError::Dirty { worktree_path } => write!(
+                f,
+                "uncommitted changes · nothing published · commit and signal done again · {}",
+                worktree_path
+            ),
+            PublishError::DirtyUnknown {
+                worktree_path,
+                source,
+            } => write!(
+                f,
+                "git did not answer · nothing published · {} · {}",
+                worktree_path, source
+            ),
+            PublishError::Push { branch, source } => write!(
+                f,
+                "push of {} FAILED · nothing published · {}",
+                branch, source
+            ),
+            PublishError::Pr {
+                branch,
+                pushed,
+                source,
+            } => write!(
+                f,
+                // Se dice si la rama LLEGO o no, porque es lo unico de la
+                // publicacion que SI quedo hecho y decide si hay que volver a
+                // empujar antes de reintentar. Por eso aqui no vale el
+                // "nothing published" de las otras: no seria cierto.
+                "{} · PR NOT created · card NOT moved · {}",
+                if *pushed {
+                    format!("{} was pushed", branch)
+                } else {
+                    format!("{} already on the remote", branch)
+                },
+                source
+            ),
+        }
+    }
+}
+
+/// Cierra una story: empuja la rama, abre el Pull Request, mueve la tarjeta a
+/// revision y comenta la url.
+///
+/// # El orden, y por que es este
+///
+/// **limpio? -> push -> PR -> transicion -> comentario.** Lo LOCAL primero y lo
+/// REMOTO despues, igual que en el arranque y en el bloqueo. Cada paso solo
+/// ocurre si el anterior salio bien hasta llegar al PR, y a partir de ahi ya no
+/// se aborta: con el PR abierto, la tarjeta y el comentario son lo que queda por
+/// contar y cada uno se reporta por su cuenta.
+///
+/// Si el PR falla, LA TARJETA NO SE MUEVE. Es la decision explicita: una tarjeta
+/// en In Review sin Pull Request manda al equipo a revisar algo que no existe,
+/// mientras que una en In Progress con un aviso solo pide repetir la operacion.
+///
+/// El COMMIT no entra: lo hace la sesion. Un worktree sucio se avisa y se para,
+/// porque decidir por el usuario que ficheros entran en su commit es la peor
+/// clase de automatizacion.
+///
+/// La transicion va ANTES del comentario y su fallo NO impide el segundo, mismo
+/// reparto que `block_story` y por lo mismo: mover la tarjeta es opcional (hay
+/// proyectos sin ningun estado de revision) pero dejar la url donde el equipo la
+/// busca no lo es.
+pub fn publish_story(
+    client: &JiraClient,
+    gh: &Gh,
+    story: &PublishRef,
+) -> Result<Published, PublishError> {
+    let path_str = story.worktree_path.to_string_lossy().into_owned();
+
+    // 1. ¿Limpio? Se pregunta ANTES de empujar: con cambios sin commitear, el
+    // push subiria una rama a la que le falta justo el trabajo que la sesion
+    // acaba de decir que termino, y el PR se abriria sobre eso.
+    match worktree::is_clean(story.worktree_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(PublishError::Dirty {
+                worktree_path: path_str,
+            })
+        }
+        // No saber si hay cambios NO es saber que no los hay. Un fallo de un
+        // comando externo no es un valor de negocio.
+        Err(e) => {
+            return Err(PublishError::DirtyUnknown {
+                worktree_path: path_str,
+                source: e,
+            })
+        }
+    }
+
+    // 2. El push. Es git, asi que lo hace `worktree.rs`: git y GitHub son cosas
+    // distintas y viven en modulos distintos.
+    //
+    // Se empuja SIEMPRE, tambien cuando la rama ya estaba en el remoto: git
+    // resuelve solo el caso de "nada que empujar" y saltarselo exigiria
+    // preguntar antes si el remoto esta al dia, que es una llamada mas para
+    // ahorrar una que ya es barata.
+    //
+    // Si habia algo nuevo se pregunta ANTES —despues la respuesta seria siempre
+    // "nada"— y sirve para UNA sola cosa: que el mensaje de un PR fallido diga
+    // si la rama se subio o ya estaba. En el camino de exito no se nombra, y eso
+    // es una decision de ancho explicada en `app::done_summary`.
+    //
+    // `unwrap_or(true)`: si no se pudo saber, se dice lo que si consta —que se
+    // empujo— en vez de afirmar que no habia nada nuevo, que seria inventarse
+    // media respuesta.
+    let pushed = worktree::has_unpushed(story.worktree_path, story.branch).unwrap_or(true);
+    worktree::push_branch(story.worktree_path, story.branch).map_err(|e| PublishError::Push {
+        branch: story.branch.to_string(),
+        source: e,
+    })?;
+
+    // 3. El Pull Request. Se PREGUNTA primero si ya hay uno para esta rama y se
+    // reutiliza su url, en vez de intentar crearlo y deducir del texto del error
+    // que ya existia: decidir con la cadena de un error es fragil.
+    let (url, reused_pr) = match gh.find_pr(story.worktree_path, story.branch) {
+        Ok(Some(url)) => (url, true),
+        // Ni hay PR, ni se pudo preguntar: se intenta crear igual. Si el
+        // problema era de verdad, `create_pr` lo dira con su propio error.
+        _ => {
+            let base = worktree::base_branch(story.worktree_path);
+            let title = pr_title(story.key, story.summary);
+            let body = pr_body(&client.browse_url(story.key));
+            let url = gh
+                .create_pr(
+                    story.worktree_path,
+                    &base,
+                    story.branch,
+                    &title,
+                    &body,
+                )
+                .map_err(|e| PublishError::Pr {
+                    branch: story.branch.to_string(),
+                    pushed,
+                    source: e,
+                })?;
+            (url, false)
+        }
+    };
+
+    // 4. La tarjeta. Ya con el PR en pie: a partir de aqui nada aborta, porque
+    // el efecto irreversible que importa (el PR) ya ocurrio y lo que queda es
+    // contarlo.
+    let mut out = Published {
+        url,
+        reused_pr,
+        moved_to: None,
+        no_review_state: false,
+        move_failed: None,
+        comment_failed: None,
+        comment_rejected: false,
+    };
+    match move_to_review(client, story.key) {
+        Ok(to) => out.moved_to = Some(to),
+        Err(e) => {
+            // "Este proyecto no tiene estado de revision" se separa de "algo se
+            // rompio" AQUI, con el error aun tipado, igual que en `block_story`.
+            // NO se inventa un estado: el PR ya esta creado y se avisa de que la
+            // tarjeta la mueve el usuario.
+            out.no_review_state = matches!(e, JiraError::TransitionUnavailable { .. });
+            out.move_failed = Some(e.to_string());
+        }
+    }
+
+    // 5. El comentario, con la URL DEL PR dentro. Es el enlace que el equipo
+    // busca desde Jira, y es ademas la unica prueba en la tarjeta de que ckan
+    // llego hasta el final. El prefijo `ckan · ` lo pone `add_comment`.
+    if let Err(e) = client.add_comment(story.key, &format!("pull request: {}", out.url)) {
+        out.comment_rejected = matches!(e, JiraError::BadResponse { .. });
+        out.comment_failed = Some(e.to_string());
+    }
+    Ok(out)
+}
+
+/// El titulo del Pull Request: `<CLAVE>: <summary>`.
+///
+/// La clave DELANTE porque es como el equipo lo encuentra viniendo de Jira, y
+/// como GitHub lo ensena en una lista de PRs donde el resto del titulo se corta.
+///
+/// Sin summary queda la clave SOLA, sin los dos puntos colgando. Pasa cuando la
+/// story ya no esta en el tablero cargado, y ahi la clave sigue siendo cierta:
+/// un `RM-9: ` con nada detras se lee como un titulo a medio escribir.
+pub fn pr_title(key: &str, summary: &str) -> String {
+    let s = summary.trim();
+    if s.is_empty() {
+        return key.to_string();
+    }
+    format!("{}: {}", key, s)
+}
+
+/// El cuerpo del Pull Request: el enlace a la story y NADA MAS.
+///
+/// No se copia la descripcion. La trazabilidad es de HITOS y no un diario, y esa
+/// descripcion ya viaja en el contexto de la sesion (`.ckan/story.md`):
+/// duplicarla aqui crearia una segunda copia que se desincroniza en cuanto
+/// alguien edite la story en Jira. Un enlace no se desincroniza nunca.
+fn pr_body(story_url: &str) -> String {
+    format!("Story: {}", story_url)
+}
+
+/// Mueve la story al primer estado de revision que su workflow acepte.
+///
+/// Misma mecanica que `move_to_dev` y `move_to_blocked`, y por las mismas
+/// razones: se prueban en orden porque el nombre lo configura cada proyecto, y
+/// un fallo que NO sea "ese estado no esta disponible" corta el bucle en vez de
+/// reintentar una escritura que puede haberse aplicado ya.
+fn move_to_review(client: &JiraClient, key: &str) -> Result<String, JiraError> {
+    let mut first: Option<JiraError> = None;
+    for target in REVIEW_STATES {
+        match client.transition_to(key, target) {
+            Ok(t) => return Ok(t.to),
+            Err(e) => {
+                if !matches!(e, JiraError::TransitionUnavailable { .. }) {
+                    return Err(e);
+                }
+                if first.is_none() {
+                    first = Some(e);
+                }
+            }
+        }
+    }
+    Err(first.unwrap_or(JiraError::TransitionUnavailable {
+        key: key.to_string(),
+        target: REVIEW_STATES
+            .first()
+            .copied()
+            .unwrap_or("In Review")
+            .to_string(),
+        available: Vec::new(),
+    }))
+}
+
 /// Como se nombra el destino antes de arrancar, para que la confirmacion diga a
 /// donde va la tarjeta.
 ///
@@ -2030,6 +2389,149 @@ mod tests {
                 d
             );
         }
+    }
+
+    #[test]
+    fn every_review_state_lands_in_the_waiting_column() {
+        // Mismo argumento que con `DEV_STATES` y `BLOCKED_STATES`, y aqui es lo
+        // que hace que el criterio de T12 se cumpla: la tarjeta publicada tiene
+        // que APARECER movida. `code review` no estaba en `WAITING_STATES`, asi
+        // que una tarjeta movida ahi caia en TODO —el destino de lo desconocido—
+        // y el usuario veria su story RETROCEDER a la primera columna justo al
+        // abrirle el Pull Request.
+        use crate::app::Col;
+        use crate::jira::Story;
+        for d in REVIEW_STATES {
+            let s = Story {
+                key: "RM-1".into(),
+                summary: "x".into(),
+                status: (*d).into(),
+                status_category: "indeterminate".into(),
+                attachments: Vec::new(),
+                description: String::new(),
+                description_truncated: false,
+            };
+            assert_eq!(
+                crate::jira_board::column_for(&s),
+                Some(Col::Waiting),
+                "{} no cae en WAITING",
+                d
+            );
+        }
+    }
+
+    #[test]
+    fn a_review_state_is_never_also_a_dev_or_blocked_state() {
+        // Si un nombre estuviera en dos listas, publicar una story podria
+        // moverla a un estado de desarrollo —o bloquearla podria mandarla a
+        // revision—, y las columnas dejarian de significar algo.
+        for r in REVIEW_STATES {
+            assert!(!is_dev_state(r), "{} esta tambien en DEV_STATES", r);
+            assert!(!is_blocked_state(r), "{} esta tambien en BLOCKED_STATES", r);
+        }
+    }
+
+    #[test]
+    fn the_pull_request_title_leads_with_the_key() {
+        // La clave DELANTE porque es como el equipo lo encuentra viniendo de
+        // Jira, y como GitHub lo ensena en una lista donde el titulo se corta.
+        assert_eq!(
+            pr_title("RM-9", "Arreglar el reproductor de audio"),
+            "RM-9: Arreglar el reproductor de audio"
+        );
+        // Un summary que no es ASCII viaja tal cual: no se transforma ni se
+        // recorta, es el texto que el equipo escribio en Jira.
+        assert_eq!(
+            pr_title("VT-3", "Añadir soporte 中文 y emoji 🎧"),
+            "VT-3: Añadir soporte 中文 y emoji 🎧"
+        );
+        // Sin summary queda la clave SOLA, sin dos puntos colgando: un
+        // "RM-9: " con nada detras se lee como un titulo a medio escribir.
+        assert_eq!(pr_title("RM-9", ""), "RM-9");
+        assert_eq!(pr_title("RM-9", "   "), "RM-9");
+    }
+
+    #[test]
+    fn a_publish_failure_says_what_was_done_and_what_was_not_before_anything_long() {
+        // La regla de la barra: lo que ckan HIZO delante, lo de longitud libre
+        // detras. MEDIDO en la sonda de T12 con la ruta al principio, el aviso
+        // del worktree sucio se leia `VT-70 finished · /tmp/claude-1000/-home-…`
+        // y ahi se acababa la pantalla: el usuario no leia NI que faltaba
+        // commitear ni que no habia Pull Request. Lo unico accionable del
+        // mensaje quedaba fuera.
+        //
+        // Se mide la CABECERA —todo menos el ultimo campo, que es el libre— con
+        // una clave y una rama reales.
+        let cases: Vec<(PublishError, &str)> = vec![
+            (
+                PublishError::Dirty {
+                    worktree_path: "/home/me/revolucionmusic.com-vt-70".into(),
+                },
+                "commit and signal done again",
+            ),
+            (
+                PublishError::Push {
+                    branch: "feat/vt-70".into(),
+                    source: WorktreeError::Git {
+                        what: "push -u origin feat/vt-70".into(),
+                        status: Some(1),
+                        stderr: "! [rejected] feat/vt-70 -> feat/vt-70 (fetch first)".into(),
+                    },
+                },
+                "nothing published",
+            ),
+            (
+                PublishError::Pr {
+                    branch: "feat/vt-70".into(),
+                    pushed: true,
+                    source: GhError::PrFailed {
+                        detail: "GraphQL: Resource not accessible by integration".into(),
+                    },
+                },
+                "PR NOT created",
+            ),
+        ];
+        for (e, must_say) in cases {
+            let msg = format!("VT-70 · {}", e);
+            assert!(msg.contains(must_say), "{}", msg);
+            let head = msg.rsplit_once(" · ").map(|(h, _)| h).unwrap_or(&msg);
+            assert!(
+                head.chars().count() <= 78,
+                "{} columnas antes del campo libre: {}",
+                head.chars().count(),
+                msg
+            );
+            // Y NUNCA se dice que la tarjeta se movio: ninguna de estas llega a
+            // tocar Jira. Decirlo seria la peor version de un aviso que miente.
+            assert!(!msg.contains("card moved to"), "{}", msg);
+        }
+    }
+
+    #[test]
+    fn a_publish_failure_never_claims_the_branch_reached_the_remote() {
+        // Lo que SI quedo hecho tiene que ser cierto: si el push no llevo nada,
+        // decir "was pushed" mandaria al usuario a reintentar el PR sobre una
+        // rama que quiza no esta entera en el remoto.
+        let e = PublishError::Pr {
+            branch: "feat/vt-70".into(),
+            pushed: false,
+            source: GhError::PrFailed {
+                detail: "boom".into(),
+            },
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("already on the remote"), "{}", msg);
+        assert!(!msg.contains("was pushed"), "{}", msg);
+    }
+
+    #[test]
+    fn the_pull_request_body_is_the_link_and_nothing_else() {
+        // La descripcion NO se copia: ya viaja en el contexto de la sesion
+        // (`.ckan/story.md`), y una segunda copia se desincroniza en cuanto
+        // alguien edite la story en Jira. Un enlace no se desincroniza nunca.
+        let body = pr_body("https://x.atlassian.net/browse/RM-9");
+        assert_eq!(body, "Story: https://x.atlassian.net/browse/RM-9");
+        assert_eq!(body.lines().count(), 1);
     }
 
     #[test]

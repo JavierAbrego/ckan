@@ -1138,7 +1138,8 @@ const JIRA_HELP: &str = "\
 
    The session has two ways to end the mode, both by
    writing a file under state/ckan/signals/ that ckan reads
-   on the next refresh. Finished: the mode goes off.
+   on the next refresh. Finished: the mode goes off and the
+   story is published — see PUBLISHING below.
    Blocked — it needs a credential, a decision, something
    only you can give — and then the block reaches the card:
 
@@ -1162,6 +1163,47 @@ const JIRA_HELP: &str = "\
    If you already moved it yourself, ckan leaves it alone;
    if your workflow offers no way back, it says so instead
    of inventing a state.
+
+ PUBLISHING
+   When a session signals it is done, ckan closes the story
+   for you, in this order:
+
+     1. git push of the worktree branch
+     2. gh pr create, ready for review and NOT a draft:
+        a draft cannot be approved
+     3. the card moves to In Review / Review / Code Review,
+        whichever your project offers
+     4. one comment on the card with the pull request URL
+
+   The pull request is titled '<KEY>: <story summary>' and
+   its body is the link to the story and nothing else: the
+   description already travels with the session, and a copy
+   would drift the moment somebody edits it in Jira.
+
+   ckan NEVER COMMITS FOR YOU. If the worktree has
+   uncommitted changes it says so and stops: nothing is
+   pushed and the card is not moved. Commit in that session
+   and signal done again.
+
+   If the pull request cannot be created, the card is NOT
+   moved either — a card in In Review with no pull request
+   sends the team to review something that is not there. The
+   message says what was done and what was not.
+
+   If your project has no review state the pull request is
+   created anyway and the comment is written; you get told
+   the card stayed put. No state is ever invented.
+
+   Signalling done twice does not open a second pull
+   request: ckan asks first and reuses the one that is
+   already there.
+
+   The base branch is the one your remote calls its default,
+   asked repo by repo. It is not assumed to be main.
+
+   All of this needs gh installed and logged in. ckan checks
+   at startup and warns then, not when you have just
+   finished a story.
 
  COLUMNS
    The headers are generic on purpose. A column groups
@@ -1942,6 +1984,7 @@ mod tests {
             repos: std::collections::HashMap::new(),
             mappings: Vec::new(),
             assignments: crate::store::Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         }));
         if let Source::Jira(j) = &mut a.source {
             j.assignments.set(crate::store::Assignment {
@@ -2060,6 +2103,7 @@ mod tests {
             repos: std::collections::HashMap::new(),
             mappings: Vec::new(),
             assignments: crate::store::Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         }))
     }
 
@@ -2290,6 +2334,7 @@ mod tests {
             repos: std::collections::HashMap::new(),
             mappings: Vec::new(),
             assignments: crate::store::Assignments::default(),
+            gh: crate::github::Gh::unusable(),
         }))
     }
 

@@ -58,12 +58,18 @@ const IN_PROGRESS_STATES: &[&str] = &["in progress", "in dev", "in development"]
 /// caeria en TODO —el destino de lo desconocido— y el usuario veria su story
 /// retroceder a la primera columna justo cuando la sesion dijo que necesita
 /// algo. Un test lo blinda (`every_blocked_state_lands_in_the_waiting_column`).
+///
+/// `code review` esta por lo MISMO, aplicado a la publicacion: es uno de los
+/// destinos de `orchestrator::REVIEW_STATES`, y sin el una tarjeta movida ahi al
+/// abrir su Pull Request retrocederia hasta TODO. Otro test lo blinda
+/// (`every_review_state_lands_in_the_waiting_column`).
 const WAITING_STATES: &[&str] = &[
     "blocked",
     "impediment",
     "on hold",
     "in review",
     "review",
+    "code review",
     "waiting",
 ];
 

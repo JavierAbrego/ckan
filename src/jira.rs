@@ -84,6 +84,14 @@ const TRANSITIONS_PATH: &str = "/transitions";
 /// Prefijo del endpoint de un issue concreto (`/issue/{key}`).
 const ISSUE_PATH: &str = "/issue";
 
+/// Prefijo de la pagina WEB de un issue (`/browse/{key}`), la que abre una
+/// persona en el navegador.
+///
+/// No cuelga de `API_BASE`: no es un endpoint de la API sino la url que se le
+/// ensena a alguien, y por eso la unica que se pone en el cuerpo de un Pull
+/// Request. Mandar ahi la de la API abriria un JSON.
+const BROWSE_PATH: &str = "/browse";
+
 /// Sufijo del endpoint de comentarios de un issue (`/issue/{key}/comment`).
 ///
 /// Solo se usa para ESCRIBIR. Leer los comentarios de una tarjeta es el mismo
@@ -1409,6 +1417,24 @@ impl JiraClient {
         }
     }
 
+    /// La url de la PAGINA de un issue, la que se abre en un navegador.
+    ///
+    /// Es el unico enlace que se pone en el cuerpo de un Pull Request: quien lo
+    /// lee es una persona, no un cliente de la API. Vive aqui y no en quien lo
+    /// necesita porque la base del sitio es de este modulo — componerla fuera
+    /// obligaria a repartir `self.base` por ahi.
+    ///
+    /// La clave va escapada con el mismo `encode_path_segment` que las rutas de
+    /// la API: nada que venga de fuera se interpola en una url sin sanear.
+    pub fn browse_url(&self, key: &str) -> String {
+        format!(
+            "{}{}/{}",
+            self.base,
+            BROWSE_PATH,
+            encode_path_segment(key)
+        )
+    }
+
     /// La url de comentarios de un issue.
     fn comment_url(&self, key: &str) -> String {
         format!(
@@ -1930,6 +1956,26 @@ mod tests {
     fn base64_handles_non_ascii() {
         // El email puede llevar acentos; codificamos bytes, no caracteres.
         assert_eq!(base64("ñ".as_bytes()), "w7E=");
+    }
+
+    #[test]
+    fn the_browse_url_is_the_page_a_person_opens_and_not_the_api() {
+        // Es el unico enlace que va al cuerpo de un Pull Request, y quien lo
+        // abre es una persona: la url de la API le devolveria un JSON.
+        let c = JiraClient::new(&crate::config::JiraConfig {
+            url: "https://x.atlassian.net".into(),
+            email: "a@b.com".into(),
+            token: crate::config::Secret::new("t"),
+        });
+        assert_eq!(c.browse_url("RM-9"), "https://x.atlassian.net/browse/RM-9");
+        // Sin `/rest/api/3` por ningun lado: es la pagina, no el endpoint.
+        assert!(!c.browse_url("RM-9").contains(API_BASE));
+        // Y la clave va escapada, igual que en las rutas de la API: nada que
+        // venga de fuera se interpola en una url sin sanear.
+        assert_eq!(
+            c.browse_url("RM 9/../x"),
+            "https://x.atlassian.net/browse/RM%209%2F..%2Fx"
+        );
     }
 
     #[test]
