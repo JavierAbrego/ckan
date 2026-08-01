@@ -598,27 +598,48 @@ impl App {
         };
         let key = a.story_key.clone();
         let moved = orchestrator::block_story(&j.client, &key, &b.reason);
-        // La tarjeta se mueve tambien en el modelo en memoria, sin volver a la
-        // red: el estado nuevo lo acabamos de escribir nosotros. Mismo criterio
-        // que el arranque.
-        let moved_card = moved.moved_to.is_some();
-        if let (Source::Jira(j), Some(to)) = (&mut self.source, moved.moved_to.as_ref()) {
-            set_story_status(&mut j.board, &key, to);
-        }
         self.status = block_summary(&key, b, &moved);
+        self.land_card(&key, moved.moved_to.as_deref());
+    }
+
+    /// Aterriza en el tablero la tarjeta que una operacion acaba de mover:
+    /// recoloca la story y lleva la seleccion con ella.
+    ///
+    /// Los dos caminos que mueven una tarjeta (arrancar con `s`, bloquear con
+    /// `c`) hacen exactamente esto detras, asi que lo hacen AQUI y no cada uno
+    /// por su cuenta: era codigo repetido, y el fallo de la ronda 2 —el cursor
+    /// abandonado en el hueco de la columna vieja— aparecio primero en uno y
+    /// luego en el otro. Con un solo sitio, arreglarlo una vez lo arregla en los
+    /// dos.
+    ///
+    /// Ademas es la costura que permite PROBAR el enganche: `run_start` y
+    /// `publish_block` empiezan llamando al orchestrator (red y tmux) y no se
+    /// pueden ejercitar en un test, pero esto de aqui es pura y recibe el
+    /// `moved_to` que aquellas le pasan.
+    ///
+    /// `to` es el estado nuevo, o `None` si la tarjeta no se movio.
+    fn land_card(&mut self, key: &str, to: Option<&str>) {
+        // El tablero se actualiza SIN volver a la red: el estado nuevo lo
+        // acabamos de escribir nosotros y lo conocemos. La tecla `r` sigue siendo
+        // para los cambios hechos FUERA.
+        if let (Source::Jira(j), Some(to)) = (&mut self.source, to) {
+            set_story_status(&mut j.board, key, to);
+        }
         self.clamp();
-        // La seleccion sigue a la tarjeta tambien aqui, y por el mismo motivo que
-        // en el arranque: `clamp` solo encoge la fila DENTRO de la columna activa,
-        // asi que no puede cruzar de columna. MEDIDO: con la tarjeta movida a
-        // WAITING el cursor se quedaba en el hueco de IN PROGRESS y la tecla
-        // siguiente respondia "no story selected" sobre una story que se estaba
-        // viendo en pantalla.
+        // La seleccion sigue a la tarjeta a su columna nueva. El usuario acaba de
+        // actuar sobre ESTA story y lo siguiente que hara es actuar otra vez sobre
+        // ella; dejarle el cursor en el hueco donde ya no hay nada le responde
+        // "no story selected" a la tecla siguiente. MEDIDO en el bloqueo: con la
+        // tarjeta movida a WAITING el cursor se quedaba en el hueco de IN PROGRESS
+        // sobre una story que se estaba viendo en pantalla. `clamp` no basta: solo
+        // encoge la fila DENTRO de la columna activa, no cruza de columna.
         //
-        // Solo si la tarjeta se movio de verdad: cuando el proyecto no tiene
-        // ningun estado de bloqueo (MEDIDO: RM) la tarjeta se queda donde estaba y
-        // no hay a donde seguirla.
-        if moved_card {
-            self.select_story(&key);
+        // Solo si la tarjeta SE MOVIO de verdad. Cuando ya estaba en desarrollo, o
+        // cuando el proyecto no tiene ningun estado de bloqueo (MEDIDO: RM), no
+        // hay a donde seguirla y saltar moveria el cursor sin que nada se haya
+        // movido en pantalla.
+        if to.is_some() {
+            self.select_story(key);
         }
     }
 
@@ -1435,28 +1456,11 @@ impl App {
                 let pane_id = done.assignment.pane_id.clone();
                 j.assignments.set(done.assignment.clone());
                 j.assignments.save();
-                // La tarjeta se mueve en el tablero SIN volver a la red: el
-                // estado nuevo lo acabamos de escribir nosotros y lo conocemos.
-                // La tecla `r` sigue siendo para los cambios hechos FUERA.
-                let moved = done.moved_to.is_some();
-                if let Some(to) = &done.moved_to {
-                    set_story_status(&mut j.board, &s.story_key, to);
-                }
                 self.status = start_summary(&s.story_key, &pane_id, &done);
                 opened = Some(pane_id);
-                self.clamp();
-                // La seleccion sigue a la tarjeta a su columna nueva. El usuario
-                // acaba de pulsar `s` sobre ESTA story y lo siguiente que hara es
-                // actuar sobre ella —activar continuous con `c`, por ejemplo—;
-                // dejarle el cursor en el hueco de TODO donde ya no hay nada le
-                // responde "no story selected" a la tecla siguiente.
-                //
-                // Solo si la tarjeta SE MOVIO. Cuando ya estaba en desarrollo no
-                // hay a donde seguirla, y saltar de todas formas moveria el cursor
-                // sin que nada se haya movido en pantalla.
-                if moved {
-                    self.select_story(&s.story_key);
-                }
+                // La tarjeta y la seleccion, en `land_card`: es el mismo aterrizaje
+                // que hace el bloqueo y esta explicado alli.
+                self.land_card(&s.story_key, done.moved_to.as_deref());
             }
             Err(e) => {
                 // El mensaje de cada variante ya dice que quedo hecho y que no.
@@ -1779,11 +1783,12 @@ mod tests {
         a.row = 0;
         assert_eq!(a.selected(), Some((0, 0)));
 
-        // Lo que hace el arranque con exito: mover la tarjeta y seguirla.
-        if let Source::Jira(j) = &mut a.source {
-            set_story_status(&mut j.board, "RM-9", "In Progress");
-        }
-        a.select_story("RM-9");
+        // Se ejercita `land_card`, que es LO QUE LLAMA el arranque, en vez de
+        // repetir sus pasos a mano: una prueba que reprodujera la secuencia por su
+        // cuenta seguiria pasando aunque `run_start` dejara de engancharla, y
+        // entonces no estaria probando el enganche sino a si misma. MEDIDO: con
+        // los pasos a mano, quitar la llamada de `run_start` no rompia ningun test.
+        a.land_card("RM-9", Some("In Progress"));
 
         assert_eq!(a.col, Col::InProgress);
         let Some((lane, i)) = a.selected() else {
@@ -1808,7 +1813,7 @@ mod tests {
         a.row = 1;
         let before = a.selected();
 
-        a.select_story("RM-404");
+        a.land_card("RM-404", Some("In Progress"));
 
         assert_eq!(a.col, Col::Todo);
         assert_eq!(a.row, 1);
@@ -1829,10 +1834,14 @@ mod tests {
         assert_eq!(j.board.stories(0, Col::InProgress).len(), 1);
         assert_eq!(j.board.stories(0, Col::InProgress)[0].key, "RM-9");
 
-        // La condicion que gobierna el salto es `moved_to.is_some()`, y con la
-        // tarjeta quieta es falsa: `select_story` no llega a llamarse. Se
-        // comprueba sobre el valor que `run_start` mira, no sobre el efecto, para
-        // que la prueba falle si alguien salta incondicionalmente.
+        // SONDA DE CONTROL del salto: se pasa por el MISMO sitio que el arranque
+        // (`land_card`) pero con `None`, que es lo que trae un `Started` cuya
+        // tarjeta se quedo donde estaba. El cursor no se toca. Antes esta prueba
+        // repetia el `if` de produccion en el cuerpo del test, con lo que
+        // comprobaba su propia copia de la condicion y no la de `run_start`.
+        let mut a = a;
+        a.col = Col::Todo;
+        a.row = 0;
         let mut done = started(orchestrator::Attachments::default());
         done.moved_to = None; // "stays in In Progress": no hubo transicion
         assert!(
@@ -1840,16 +1849,10 @@ mod tests {
             "sin transicion no hay columna nueva a la que seguir"
         );
 
-        // Y la sonda que de verdad separa los dos casos: seguir una tarjeta que
-        // NO se movio la dejaria igualmente en su columna, asi que lo que se
-        // comprueba es que el cursor no salta al otro extremo del tablero.
-        let mut a = a;
-        a.col = Col::Todo;
-        a.row = 0;
-        if done.moved_to.is_some() {
-            a.select_story("RM-9");
-        }
+        a.land_card("RM-9", done.moved_to.as_deref());
+
         assert_eq!(a.col, Col::Todo, "el cursor no se movio solo");
+        assert_eq!(a.row, 0);
     }
 
     /// Un arranque con exito, para ejercitar el resumen sin ejecutar nada.
@@ -2005,6 +2008,54 @@ mod tests {
         assert!(msg.contains("0 images downloaded"), "{}", msg);
         assert!(msg.contains("shot.png"), "{}", msg);
         assert!(msg.contains("500"), "{}", msg);
+    }
+
+    #[test]
+    fn the_selection_follows_the_card_when_a_block_moves_it_to_waiting() {
+        // EL FALLO DE LA RONDA 2, por el camino del bloqueo: la tarjeta se va a
+        // WAITING y el cursor se quedaba en el hueco de IN PROGRESS, con lo que la
+        // tecla siguiente respondia "no story selected" sobre una story visible.
+        // `clamp` no lo arregla porque no cruza de columna.
+        let mut a = jira_app("In Progress");
+        a.col = Col::InProgress;
+        a.row = 0;
+        let Some((lane, i)) = a.selected() else {
+            panic!("la story de partida tiene que estar seleccionada");
+        };
+        let Source::Jira(j) = &a.source else {
+            panic!("fuente equivocada");
+        };
+        assert_eq!(j.board.stories(lane, Col::InProgress)[i].key, "RM-9");
+
+        // Lo que hace el bloqueo cuando el proyecto SI tiene estado de bloqueo
+        // (MEDIDO: VT). Se pasa por `land_card`, que es lo que llama
+        // `publish_block`.
+        a.land_card("RM-9", Some("Blocked"));
+
+        assert_eq!(a.col, Col::Waiting, "el foco tiene que seguir a la tarjeta");
+        let Some((lane, i)) = a.selected() else {
+            panic!("el cursor se quedo en un hueco sin tarjeta");
+        };
+        let Source::Jira(j) = &a.source else {
+            panic!("fuente equivocada");
+        };
+        assert_eq!(j.board.stories(lane, Col::Waiting)[i].key, "RM-9");
+    }
+
+    #[test]
+    fn a_block_that_could_not_move_the_card_leaves_the_selection_alone() {
+        // SONDA DE CONTROL: en RM no hay ningun estado de bloqueo, asi que la
+        // tarjeta se queda en IN PROGRESS. Seguirla no significa nada ahi, y el
+        // cursor tiene que quedarse sobre la misma story.
+        let mut a = jira_app("In Progress");
+        a.col = Col::InProgress;
+        a.row = 0;
+        let before = a.selected();
+
+        a.land_card("RM-9", None);
+
+        assert_eq!(a.col, Col::InProgress);
+        assert_eq!(a.selected(), before);
     }
 
     fn blocked_at(loc: &str, reason: &str) -> Blocked {
@@ -2580,4 +2631,5 @@ mod tests {
             "con respuesta de tmux la nota huerfana si se descarta"
         );
     }
+
 }
