@@ -51,7 +51,21 @@ const IN_PROGRESS_STATES: &[&str] = &["in progress", "in dev", "in development"]
 /// `Blocked` e `In Review` a proposito: es la misma metafora que ya significa
 /// WAITING en el ckan de tmux (la sesion espera al usuario), y conservarla vale
 /// mas que inventar una columna nueva.
-const WAITING_STATES: &[&str] = &["blocked", "in review", "review", "waiting"];
+///
+/// `impediment` y `on hold` estan aqui porque son los otros dos destinos a los
+/// que `orchestrator::BLOCKED_STATES` puede mover una tarjeta bloqueada, y esa
+/// coincidencia es OBLIGATORIA: sin ellos, una tarjeta movida a `Impediment`
+/// caeria en TODO —el destino de lo desconocido— y el usuario veria su story
+/// retroceder a la primera columna justo cuando la sesion dijo que necesita
+/// algo. Un test lo blinda (`every_blocked_state_lands_in_the_waiting_column`).
+const WAITING_STATES: &[&str] = &[
+    "blocked",
+    "impediment",
+    "on hold",
+    "in review",
+    "review",
+    "waiting",
+];
 
 /// Un proyecto de Jira con sus stories ya repartidas, o el motivo por el que no
 /// se pudieron traer. Una swimlane del tablero.

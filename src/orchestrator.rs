@@ -123,6 +123,19 @@ const MAX_FILENAME_BYTES: usize = 200;
 /// ojos del usuario, que leeria el arranque como que no funciono.
 const DEV_STATES: &[&str] = &["In Dev", "In Development", "In Progress"];
 
+/// Estados que valen como "parado esperando a alguien", en orden de preferencia.
+///
+/// SUPUESTO FRAGIL por el mismo motivo que `DEV_STATES`, y aqui MAS acusado:
+/// medido contra los proyectos reales, VT tiene `Blocked` y RM NO TIENE NINGUNO
+/// de los tres. Que un proyecto no ofrezca ninguno es el caso normal, no el raro,
+/// y por eso no mover la tarjeta no puede tratarse como un fallo del bloqueo.
+///
+/// `Blocked` es ademas de los que `jira_board::WAITING_STATES` reparte en la
+/// columna WAITING, y la coincidencia es necesaria por lo mismo que en
+/// `DEV_STATES`: mover la tarjeta a un estado que el tablero pinta donde ya
+/// estaba se leeria como que no paso nada.
+const BLOCKED_STATES: &[&str] = &["Blocked", "Impediment", "On Hold"];
+
 /// Lo que paso con los adjuntos de una story, para poder contarlo entero.
 ///
 /// Lleva los descartes y no solo los aciertos porque un descarte silencioso es
@@ -1019,6 +1032,87 @@ fn move_to_dev(client: &JiraClient, key: &str) -> Result<String, JiraError> {
     }))
 }
 
+/// Lo que quedo hecho al llevar un bloqueo a la tarjeta.
+///
+/// Las dos mitades se cuentan por separado —y con su motivo cuando fallan—
+/// porque son independientes: la tarjeta puede quedarse donde estaba y el
+/// comentario escribirse igual, que es lo que pasa en un proyecto sin ningun
+/// estado de bloqueo. Un solo `Result` obligaria a elegir cual de las dos manda,
+/// y cualquiera de las dos elecciones perderia informacion que el usuario
+/// necesita.
+#[derive(Debug, Clone, Default)]
+pub struct BlockedStory {
+    /// Estado al que se movio la tarjeta, si se movio.
+    pub moved_to: Option<String>,
+    /// Por que no se movio. `None` con `moved_to` a `Some` es el caso bueno.
+    pub move_failed: Option<String>,
+    /// Por que no se pudo comentar. `None` es que quedo escrito.
+    pub comment_failed: Option<String>,
+}
+
+/// Lleva un bloqueo a la tarjeta: la mueve a un estado de bloqueo y comenta lo
+/// que hace falta.
+///
+/// El orden es mover y DESPUES comentar, y el fallo de lo primero no aborta lo
+/// segundo. Los dos efectos son irreversibles en Jira, asi que no hay un orden
+/// "menos destructivo" que elegir; lo que decide es cual importa mas. Mover la
+/// tarjeta es lo OPCIONAL —hay proyectos que no tienen a donde moverla— y
+/// contar que hace falta es lo que no se puede perder: si solo pudiera hacerse
+/// una de las dos cosas, tiene que ser el comentario.
+///
+/// NO se comprueba antes si la tarjeta ya estaba en un estado de bloqueo. La
+/// transicion se resuelve contra la lista viva, asi que una tarjeta que ya esta
+/// ahi simplemente no encuentra destino y se reporta como no movida, que es la
+/// verdad.
+pub fn block_story(client: &JiraClient, key: &str, reason: &str) -> BlockedStory {
+    let mut out = BlockedStory::default();
+    match move_to_blocked(client, key) {
+        Ok(to) => out.moved_to = Some(to),
+        Err(e) => out.move_failed = Some(e.to_string()),
+    }
+    // El texto del comentario se monta AQUI y no en `jira.rs`: alli esta el
+    // transporte, y como se le cuenta un bloqueo al equipo es una decision de
+    // producto. El prefijo `ckan · ` no entra en esta cadena — lo pone
+    // `add_comment`, que es quien tiene que garantizar que TODO lo que ckan
+    // escribe lleve la firma, incluso lo que se escriba en el futuro.
+    if let Err(e) = client.add_comment(key, &format!("blocked: {}", reason)) {
+        out.comment_failed = Some(e.to_string());
+    }
+    out
+}
+
+/// Mueve la story al primer estado de bloqueo que su workflow acepte.
+///
+/// Misma mecanica que `move_to_dev` y por las mismas razones: se prueban en
+/// orden porque el nombre lo configura cada proyecto, y un fallo que NO sea
+/// "ese estado no esta disponible" corta el bucle en vez de reintentar una
+/// escritura que puede haberse aplicado ya.
+fn move_to_blocked(client: &JiraClient, key: &str) -> Result<String, JiraError> {
+    let mut first: Option<JiraError> = None;
+    for target in BLOCKED_STATES {
+        match client.transition_to(key, target) {
+            Ok(t) => return Ok(t.to),
+            Err(e) => {
+                if !matches!(e, JiraError::TransitionUnavailable { .. }) {
+                    return Err(e);
+                }
+                if first.is_none() {
+                    first = Some(e);
+                }
+            }
+        }
+    }
+    Err(first.unwrap_or(JiraError::TransitionUnavailable {
+        key: key.to_string(),
+        target: BLOCKED_STATES
+            .first()
+            .copied()
+            .unwrap_or("Blocked")
+            .to_string(),
+        available: Vec::new(),
+    }))
+}
+
 /// Como se nombra el destino antes de arrancar, para que la confirmacion diga a
 /// donde va la tarjeta.
 ///
@@ -1805,6 +1899,43 @@ mod tests {
                 "{} no cae en IN PROGRESS",
                 d
             );
+        }
+    }
+
+    #[test]
+    fn every_blocked_state_lands_in_the_waiting_column() {
+        // Mismo argumento que con `DEV_STATES`, y aqui es lo que hace que el
+        // criterio de aceptacion se cumpla: la tarjeta bloqueada tiene que
+        // aparecer en WAITING. Un destino que el tablero pintase en otra columna
+        // dejaria la tarjeta donde estaba a ojos del usuario.
+        use crate::app::Col;
+        use crate::jira::Story;
+        for d in BLOCKED_STATES {
+            let s = Story {
+                key: "RM-1".into(),
+                summary: "x".into(),
+                status: (*d).into(),
+                status_category: "indeterminate".into(),
+                attachments: Vec::new(),
+                description: String::new(),
+                description_truncated: false,
+            };
+            assert_eq!(
+                crate::jira_board::column_for(&s),
+                Some(Col::Waiting),
+                "{} no cae en WAITING",
+                d
+            );
+        }
+    }
+
+    #[test]
+    fn a_blocked_state_is_never_also_a_dev_state() {
+        // Si un nombre estuviera en las dos listas, bloquear una story podria
+        // moverla a un estado de desarrollo —o arrancarla podria mandarla a uno
+        // de bloqueo—, y las dos columnas dejarian de significar algo.
+        for b in BLOCKED_STATES {
+            assert!(!is_dev_state(b), "{} esta en las dos listas", b);
         }
     }
 
