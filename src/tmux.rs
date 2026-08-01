@@ -42,6 +42,21 @@ const SIGNAL_DIR: &str = "signals";
 /// partir un multibyte y mandar a Jira algo que no es UTF-8 valido.
 const MAX_REASON_BYTES: usize = 2 * 1024;
 
+/// Delimitador del heredoc con el que la sesion escribe su senal.
+///
+/// NO es `EOF`, y el supuesto es fragil justo por eso: un heredoc termina en la
+/// linea que sea EXACTAMENTE el delimitador, y `EOF` es precisamente lo que
+/// alguien escribe al hablar de ficheros ("I tried to end the file with EOF").
+/// Esa linea cerraria el heredoc antes de tiempo y todo lo que el motivo trajera
+/// detras se quedaria suelto en la shell COMO COMANDOS. MEDIDO: con `EOF` de
+/// delimitador el motivo se corta en esa linea y la siguiente se EJECUTA.
+///
+/// Con un delimitador que nadie va a teclear por casualidad al explicar que
+/// necesita, el texto del motivo no puede cerrar el heredoc. Es mitigacion, no
+/// una garantia: lo que la vuelve suficiente es que quien escribe el motivo es
+/// la sesion de Claude a la que le hemos dado el comando entero, no un tercero.
+const SIGNAL_HEREDOC_TAG: &str = "CKAN_SIGNAL_EOF";
+
 /// Lo que se dice cuando la sesion senalizo un bloqueo sin explicar por que.
 ///
 /// Un motivo vacio no puede quedarse vacio: el comentario de Jira se escribe
@@ -163,12 +178,14 @@ fn clean_reason(raw: &str) -> String {
 /// cual en cualquier shell.
 ///
 /// Para `blocked` el comando lleva un hueco donde la sesion escribe el motivo, y
-/// se lo damos con `cat <<'EOF'` y no con `echo "..."`: el motivo lo redacta
+/// se lo damos con un heredoc y no con `echo "..."`: el motivo lo redacta
 /// Claude en lenguaje natural, asi que llevara comillas, acentos y muy
 /// probablemente rutas o comandos entre backticks. Dentro de unas comillas
 /// dobles el shell expandiria `$(...)` y `` ` ` `` de ese texto ANTES de
 /// escribirlo, ejecutando lo que la sesion solo queria citar. El heredoc con el
-/// delimitador entrecomillado (`'EOF'`) no expande nada.
+/// delimitador entrecomillado no expande nada.
+///
+/// El delimitador del heredoc es `SIGNAL_HEREDOC_TAG` y NO `EOF`; ver alli.
 pub fn signal_cmd(pane_id: &str, sig: &Signal) -> String {
     match sig {
         Signal::Done => format!(
@@ -177,9 +194,10 @@ pub fn signal_cmd(pane_id: &str, sig: &Signal) -> String {
             path = signal_path(pane_id).display(),
         ),
         Signal::Blocked { .. } => format!(
-            "mkdir -p {dir} && cat > {path} <<'EOF'\nblocked\n<aqui, en una linea, que necesitas de mi>\nEOF",
+            "mkdir -p {dir} && cat > {path} <<'{tag}'\nblocked\n<aqui, en una linea, que necesitas de mi>\n{tag}",
             dir = signal_dir().display(),
             path = signal_path(pane_id).display(),
+            tag = SIGNAL_HEREDOC_TAG,
         ),
     }
 }
@@ -558,11 +576,32 @@ mod tests {
         // ejecutando lo que la sesion solo queria citar. El heredoc con el
         // delimitador entrecomillado no expande nada.
         let cmd = signal_cmd("%17", &Signal::Blocked { reason: String::new() });
-        assert!(cmd.contains("<<'EOF'"), "{}", cmd);
+        assert!(cmd.contains(&format!("<<'{}'", SIGNAL_HEREDOC_TAG)), "{}", cmd);
         assert!(cmd.contains("\nblocked\n"), "{}", cmd);
         // Y el verbo de `done` sigue yendo por el camino simple de siempre.
         let done = signal_cmd("%17", &Signal::Done);
         assert!(done.contains("echo done >"), "{}", done);
+    }
+
+    #[test]
+    fn the_reason_cannot_close_the_heredoc_by_talking_about_files() {
+        // Un heredoc acaba en la linea que sea EXACTAMENTE el delimitador. Con
+        // `EOF` bastaba con que el motivo dijera "termina el fichero con EOF" en
+        // su propia linea para cerrarlo antes de tiempo: el motivo se cortaba ahi
+        // y lo que viniera detras se quedaba suelto en la shell como comandos.
+        // MEDIDO ejecutandolo en bash antes de cambiar el delimitador.
+        let cmd = signal_cmd("%17", &Signal::Blocked { reason: String::new() });
+        assert!(!cmd.contains("<<'EOF'"), "{}", cmd);
+        // El delimitador no puede ser algo que se teclee al explicar un bloqueo.
+        assert!(SIGNAL_HEREDOC_TAG != "EOF");
+        assert!(SIGNAL_HEREDOC_TAG.starts_with("CKAN"), "{}", SIGNAL_HEREDOC_TAG);
+        // Y el fichero que la sesion acabe escribiendo se sigue leyendo igual,
+        // con el motivo que hablaba de EOF ya dentro.
+        let raw = "blocked\nI tried to end the file with\nEOF\n";
+        let Some(Signal::Blocked { reason }) = parse_signal(raw) else {
+            panic!("no se leyo el bloqueo");
+        };
+        assert_eq!(reason, "I tried to end the file with EOF");
     }
 
     #[test]
