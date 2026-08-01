@@ -100,6 +100,24 @@ const COMMENT_PATH: &str = "/comment";
 /// despues. Ponerla ya sale gratis.
 const COMMENT_PREFIX: &str = "ckan · ";
 
+/// Lo que se dice cuando un POST de comentario contesta 2xx con un cuerpo que ni
+/// siquiera es JSON.
+///
+/// SUPUESTO FRAGIL aislado aqui: no es que la API haya cambiado, es que quien
+/// contesta NO es la API. MEDIDO en esta instalacion: con el token caducado,
+/// Atlassian devuelve 200 y el HTML del formulario de login. El texto manda a
+/// mirar las credenciales y no la red, porque es lo que de verdad hay que
+/// arreglar, y es corto a proposito: viaja hasta la barra de estado, que no hace
+/// wrap.
+const NOT_JSON: &str = "the answer was not JSON, so the comment was NOT written. \
+Check that [jira].token is still valid";
+
+/// Lo que se dice cuando el cuerpo si es JSON pero no trae el comentario creado.
+///
+/// Se separa de `NOT_JSON` porque el arreglo es otro: aqui quien contesta habla
+/// JSON, asi que apuntar a las credenciales mandaria a mirar donde no esta.
+const NOT_A_COMMENT: &str = "the answer carried no comment, so nothing was written";
+
 /// Campos que pedimos explicitamente. Sin esto Jira devuelve el issue entero
 /// (decenas de campos, incluido el ADF de la descripcion): kilobytes por story
 /// que ni deserializamos.
@@ -906,11 +924,21 @@ The change MAY OR MAY NOT have been applied: the request was sent but the answer
 Check the current state of {} in Jira before retrying, or this could move it twice.",
                 url, key, target, source, key
             ),
-            JiraError::BadResponse { url, source } => write!(
-                f,
-                "unexpected answer from {}: {}. The Jira API may have changed.",
-                url, source
-            ),
+            // La coletilla "The Jira API may have changed" solo vale cuando lo
+            // que fallo fue encajar un JSON con nuestros tipos. Para un cuerpo
+            // que NI SIQUIERA es JSON la causa medida es otra —un token caducado
+            // que devuelve la pagina de login con un 200— y mandar ahi al
+            // usuario a pensar que la API cambio le haria buscar donde no esta.
+            // Esos dos casos traen su propio arreglo dentro de `source`, asi que
+            // no se les anade nada.
+            JiraError::BadResponse { url, source } => {
+                write!(f, "unexpected answer from {}: {}", url, source)?;
+                if source.starts_with(NOT_JSON) || source == NOT_A_COMMENT {
+                    write!(f, ".")
+                } else {
+                    write!(f, ". The Jira API may have changed.")
+                }
+            }
             JiraError::DownloadFailed {
                 filename,
                 dest,
@@ -1254,7 +1282,8 @@ impl JiraClient {
     ///
     /// Devuelve `()`: la respuesta trae el comentario creado entero (id, autor,
     /// fechas, el ADF de vuelta) y nada de eso le hace falta a quien llama, que
-    /// solo necesita saber si quedo escrito.
+    /// solo necesita saber si quedo escrito. Que quedara escrito SI se
+    /// comprueba, mirando que el cuerpo sea JSON; ver el final del cuerpo.
     pub fn add_comment(&self, key: &str, text: &str) -> Result<(), JiraError> {
         let url = self.comment_url(key);
         let body = serde_json::json!({ "body": comment_doc(text) });
@@ -1298,10 +1327,39 @@ impl JiraClient {
             ));
         }
 
-        // El exito es 201 con el comentario creado en el cuerpo. No se
-        // deserializa: leerlo solo podria convertir un acierto en un
-        // `BadResponse` por un campo que no nos importa.
-        Ok(())
+        // El exito es 201 con el comentario creado en el cuerpo. NO se
+        // deserializa a un tipo: leerlo campo a campo solo podria convertir un
+        // acierto en un `BadResponse` por algo que no nos importa (un `author`
+        // que cambia de forma, un `renderedBody` que aparece).
+        //
+        // Pero que el cuerpo SEA JSON si se comprueba, y esto es distinto de lo
+        // anterior: un 2xx no prueba que la escritura ocurriera. MEDIDO en esta
+        // instalacion, un token caducado devuelve 200 con el HTML del formulario
+        // de login de Atlassian, no un 401; sin esta comprobacion ese caso se
+        // reportaba como "commented" y el usuario se iba creyendo que el bloqueo
+        // estaba en la tarjeta. Se pide ademas `id` o `self`, que es lo que
+        // distingue el comentario creado de cualquier otro JSON que un proxy
+        // pueda devolver; ninguno de los dos se USA, solo se exige.
+        let raw = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| JiraError::BadResponse {
+                url: url.clone(),
+                source: e.to_string(),
+            })?;
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(v) if v.get("id").is_some() || v.get("self").is_some() => Ok(()),
+            Ok(_) => Err(JiraError::BadResponse {
+                url,
+                source: NOT_A_COMMENT.to_string(),
+            }),
+            Err(e) => Err(JiraError::BadResponse {
+                url,
+                // El cuerpo NO se interpola: puede ser una pagina de login
+                // entera, y este texto acaba en la barra de estado.
+                source: format!("{} ({})", NOT_JSON, e),
+            }),
+        }
     }
 
     /// La url de comentarios de un issue.
@@ -3193,4 +3251,166 @@ mod tests {
         assert_eq!(s.status, "Done");
         assert_eq!(s.status_category, "done");
     }
+
+    // ---- El POST del comentario contra un servidor de mentira -------------
+    //
+    // Estos tests atraviesan `add_comment` ENTERA —ureq, cabeceras, status,
+    // cuerpo— contra un socket local, en vez de ejercitar una funcion de
+    // parseo extraida. Es la unica forma de medir lo que el defecto era: un
+    // 200 cuyo CUERPO no es JSON. Un test que le pasara la cadena a un
+    // ayudante probaria el ayudante y no el camino, y borrar la llamada de
+    // produccion no lo tumbaria.
+    //
+    // El servidor es `std::net::TcpListener`: sin dependencias nuevas, atiende
+    // UNA peticion y muere. El puerto lo elige el sistema (`:0`) para que dos
+    // tests en paralelo no se peleen.
+
+    /// Levanta un servidor que contesta lo mismo a la primera peticion y
+    /// devuelve su base (`http://127.0.0.1:PORT`).
+    fn fake_server(response: &'static str) -> String {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("the test needs a local port");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("bound socket has an address")
+        );
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut sock, _)) = listener.accept() {
+                // Se lee lo que quepa de una vez: no nos importa la peticion,
+                // pero hay que consumirla para que el cliente no vea un RST
+                // antes de leer la respuesta.
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        base
+    }
+
+    /// Cliente apuntando a un servidor de mentira. `http://` a proposito:
+    /// `config.rs` exige https al PARSEAR la configuracion del usuario, que es
+    /// donde esa garantia hace falta; aqui no hay nada que proteger.
+    fn client_against(base: &str) -> JiraClient {
+        JiraClient::new(&JiraConfig {
+            url: base.to_string(),
+            email: "quien@example.com".into(),
+            token: crate::config::Secret::new("t"),
+        })
+    }
+
+    #[test]
+    fn a_2xx_with_a_login_page_instead_of_json_is_not_a_written_comment() {
+        // Lo que MIDIO el manager que devuelve Atlassian con el token caducado:
+        // 200 y el HTML del formulario de login. Sin mirar el cuerpo esto se
+        // reportaba como "commented" y el bloqueo no quedaba en ninguna parte.
+        let body = "<!DOCTYPE html><html><head><title>Log in</title></head><body>\
+<form action=\"/login\"></form></body></html>";
+        let base = fake_server(Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_boxed_str(),
+        ));
+        let err = client_against(&base)
+            .add_comment("RM-9", "blocked: hace falta la API key")
+            .expect_err("a login page is not a comment");
+        assert!(
+            matches!(err, JiraError::BadResponse { .. }),
+            "the typed error has to be BadResponse, was {:?}",
+            err
+        );
+        let shown = err.to_string();
+        assert!(
+            shown.contains("NOT written"),
+            "the message must say nothing was written: {}",
+            shown
+        );
+        assert!(
+            shown.contains("[jira].token"),
+            "the message must say what to check: {}",
+            shown
+        );
+        // El cuerpo NO se vuelca: es una pagina entera y esto acaba en la barra.
+        assert!(
+            !shown.contains("<form"),
+            "the html body must not be dumped into the message: {}",
+            shown
+        );
+    }
+
+    #[test]
+    fn a_2xx_with_json_that_carries_no_comment_is_not_a_written_comment() {
+        // JSON valido pero sin `id` ni `self`: un proxy que contesta `{}` con
+        // un 200. Habla JSON, asi que el arreglo NO es el token.
+        let body = "{\"ok\":true}";
+        let base = fake_server(Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_boxed_str(),
+        ));
+        let err = client_against(&base)
+            .add_comment("RM-9", "blocked: lo que sea")
+            .expect_err("json without a comment is not a comment");
+        assert!(matches!(err, JiraError::BadResponse { .. }));
+        let shown = err.to_string();
+        assert!(shown.contains("nothing was written"), "{}", shown);
+        assert!(
+            !shown.contains("[jira].token"),
+            "a JSON answer must not blame the credentials: {}",
+            shown
+        );
+    }
+
+    #[test]
+    fn a_201_with_the_created_comment_is_a_written_comment() {
+        // El caso BUENO, con la forma real de la respuesta de Jira: 201 y el
+        // comentario creado. Es la sonda que demuestra que la comprobacion
+        // nueva no rompe el camino que ya funcionaba — sin esto, "falla
+        // siempre" pasaria los dos tests de arriba.
+        let body = r#"{"id":"10521","self":"https://x.atlassian.net/rest/api/3/issue/10001/comment/10521","author":{"displayName":"ckan"},"body":{"type":"doc","version":1,"content":[]}}"#;
+        let base = fake_server(Box::leak(
+            format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_boxed_str(),
+        ));
+        client_against(&base)
+            .add_comment("RM-9", "blocked: hace falta la API key")
+            .expect("a 201 with the created comment is a success");
+    }
+
+    #[test]
+    fn no_server_at_all_is_reported_as_a_write_that_may_not_have_happened() {
+        // SONDA DE CONTROL de las de arriba: si `add_comment` devolviera `Ok`
+        // pase lo que pase, este test tambien pasaria en verde con un `Ok`, y
+        // los dos negativos no probarian nada. Aqui no hay servidor, asi que el
+        // fallo es de TRANSPORTE y tiene que llegar como `WriteNetwork` — no
+        // como `BadResponse`, que es lo que distingue "no llego" de "contesto
+        // algo raro".
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("the test needs a local port");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("bound socket has an address")
+        );
+        drop(listener); // el puerto queda libre: nadie escucha
+        let err = client_against(&base)
+            .add_comment("RM-9", "blocked: lo que sea")
+            .expect_err("with nobody listening the comment cannot be written");
+        assert!(
+            matches!(err, JiraError::WriteNetwork { .. }),
+            "a transport failure is not a bad answer, was {:?}",
+            err
+        );
+    }
+
 }
