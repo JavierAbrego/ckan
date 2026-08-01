@@ -100,13 +100,19 @@ fn main() -> io::Result<()> {
         std::process::exit(1);
     }
 
+    // Donde escribe ckan, resuelto UNA vez y aqui: es el unico sitio que lee el
+    // entorno. Antes lo derivaban de `XDG_STATE_HOME` cada `save` y cada lectura
+    // de senal por su cuenta, o sea tres derivaciones de la misma variable
+    // global que nadie podia fijar sin afectar a todo el proceso.
+    let state = store::StateDir::from_env();
+
     // La carga va despues de las comprobaciones locales (baratas) y ANTES de
     // tomar la terminal: un fallo de configuracion o de credenciales tiene que
     // salir por stderr con la pantalla aun normal. Resuelto tras el alternate
     // screen, el usuario veria una pantalla en negro y el mensaje se perderia
     // al salir.
     let source = if want_jira {
-        Some(load_jira_or_exit())
+        Some(load_jira_or_exit(&state))
     } else {
         None
     };
@@ -116,7 +122,7 @@ fn main() -> io::Result<()> {
     execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
     let mut term = Terminal::new(CrosstermBackend::new(out))?;
 
-    let res = run(&mut term, source);
+    let res = run(&mut term, state, source);
 
     disable_raw_mode()?;
     execute!(
@@ -134,8 +140,8 @@ fn main() -> io::Result<()> {
 /// Se sale por stderr y no se abre la TUI: sin configuracion o sin credenciales
 /// no hay tablero que pintar, y una pantalla en blanco dentro del alternate
 /// screen esconderia el motivo.
-fn load_jira_or_exit() -> Jira {
-    match load_jira() {
+fn load_jira_or_exit(state: &store::StateDir) -> Jira {
+    match load_jira(state) {
         Ok(j) => j,
         Err(e) => {
             eprintln!("ckan: {}", e);
@@ -155,7 +161,7 @@ fn load_jira_or_exit() -> Jira {
 /// config, las credenciales no valen, no hay ningun mapeo). El fallo de UN
 /// proyecto no llega aqui: se queda dentro de su swimlane, para que un proyecto
 /// roto no borre a los demas.
-fn load_jira() -> Result<Jira, String> {
+fn load_jira(state: &store::StateDir) -> Result<Jira, String> {
     let cfg = config::load().map_err(|e| e.to_string())?;
     if cfg.mappings.is_empty() {
         return Err(format!(
@@ -189,7 +195,7 @@ fn load_jira() -> Result<Jira, String> {
         client,
         repos,
         mappings: cfg.mappings,
-        assignments: store::Assignments::load(live.as_deref()),
+        assignments: store::Assignments::load(state, live.as_deref()),
     })
 }
 
@@ -250,10 +256,14 @@ fn print_usage() {
     println!("Jira settings live in {}", config::config_path().display());
 }
 
-fn run<B: Backend>(term: &mut Terminal<B>, jira: Option<Jira>) -> io::Result<()> {
+fn run<B: Backend>(
+    term: &mut Terminal<B>,
+    state: store::StateDir,
+    jira: Option<Jira>,
+) -> io::Result<()> {
     let mut app = match jira {
-        Some(j) => App::new_jira(j),
-        None => App::new(),
+        Some(j) => App::new_jira(state, j),
+        None => App::new(state),
     };
     let mut last = Instant::now();
 

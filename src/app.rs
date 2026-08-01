@@ -3,7 +3,7 @@
 use crate::jira::JiraClient;
 use crate::jira_board::JiraBoard;
 use crate::orchestrator::{self, StoryRef};
-use crate::store::{now, Assignments, Note, Prompt, Store};
+use crate::store::{now, Assignments, Note, Prompt, StateDir, Store};
 use crate::tmux::{self, Pane, State};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -198,6 +198,13 @@ pub struct Start {
 pub struct App {
     /// De donde salen las tarjetas. Ver `Source`.
     pub source: Source,
+    /// Donde se escribe el board y de donde se leen las senales.
+    ///
+    /// Se recibe ya resuelto en vez de derivarlo del entorno en cada escritura:
+    /// ver `store::StateDir`. Es lo que permite ejercitar `persist` y el motor
+    /// del modo continuous SIN tocar una variable del proceso, que es lo que
+    /// volvia flaky la unica prueba posible de este camino.
+    pub(crate) state: StateDir,
     pub store: Store,
     pub panes: Vec<Pane>,
     /// Ids de TODOS los panes vivos, tengan marca de Claude en el titulo o no.
@@ -260,16 +267,16 @@ pub struct App {
 }
 
 impl App {
-    pub fn new() -> App {
-        let mut a = App::empty(Source::Tmux);
+    pub fn new(state: StateDir) -> App {
+        let mut a = App::empty(state, Source::Tmux);
         a.refresh();
         a
     }
 
     /// El tablero de Jira. La carga de stories NO se hace aqui: viene ya hecha
     /// desde `main.rs`, que es quien lee la configuracion y habla con la red.
-    pub fn new_jira(jira: Jira) -> App {
-        let mut a = App::empty(Source::Jira(jira));
+    pub fn new_jira(state: StateDir, jira: Jira) -> App {
+        let mut a = App::empty(state, Source::Jira(jira));
         // Refrescamos igual: en modo Jira la marca de estado del pane que va
         // dentro de cada tarjeta sale de tmux, asi que la lista de panes hace
         // falta tambien aqui.
@@ -281,10 +288,11 @@ impl App {
     /// necesitan un `App` de verdad: sin el tendrian que fabricar el estado a
     /// mano, y eso probaria el dibujado sin atravesar el camino que lo produce.
     /// No la usa nada de produccion fuera de este modulo.
-    pub(crate) fn empty(source: Source) -> App {
+    pub(crate) fn empty(state: StateDir, source: Source) -> App {
         App {
+            store: Store::load(&state),
+            state,
             source,
-            store: Store::load(),
             panes: Vec::new(),
             live_panes: Vec::new(),
             // Hasta que un refresco diga lo contrario no hemos hablado con
@@ -414,10 +422,13 @@ impl App {
         // permanentemente y sin decir nada. No saber que panes viven no es saber
         // que no vive ninguno: se deja el registro tal cual y el siguiente
         // refresco, con tmux respondiendo, lo poda de verdad.
+        // `self.state` y `self.source` son campos distintos: el prestamo
+        // disjunto deja usar el uno mientras el otro esta prestado.
+        let state = &self.state;
         if let Source::Jira(j) = &mut self.source {
             if let Some(live) = &live {
                 if j.assignments.prune(live) {
-                    j.assignments.save();
+                    j.assignments.save(state);
                 }
             }
         }
@@ -452,7 +463,7 @@ impl App {
     /// chat": desde el tablero de Jira ese texto acaba en la tarjeta, y lo que
     /// la sesion escriba en su propio chat no lo lee nadie que no este mirando
     /// ese pane — que es justo a quien el comentario quiere avisar.
-    fn continue_msg(pane_id: &str) -> String {
+    fn continue_msg(state: &StateDir, pane_id: &str) -> String {
         format!(
             "continua. Cuando hayas terminado del todo y no quede nada por hacer, \
              ejecuta en una shell: {done}  (asi me avisas; no lo hagas hasta acabar \
@@ -463,8 +474,9 @@ impl App {
              para mi. Este mensaje es automatico: lo escribe ckan cuando tu sesion \
              se para, no lo tecleo yo. Si el trabajo ya esta hecho, senaliza y para \
              — no te inventes tareas nuevas ni toques nada que no te hayan pedido.",
-            done = tmux::signal_cmd(pane_id, &tmux::Signal::Done),
+            done = tmux::signal_cmd(state, pane_id, &tmux::Signal::Done),
             blocked = tmux::signal_cmd(
+                state,
                 pane_id,
                 &tmux::Signal::Blocked {
                     reason: String::new()
@@ -520,8 +532,8 @@ impl App {
             // que una que se bloquea antes de pintar marca no se leia NUNCA — se
             // quedaba bloqueada para siempre, sin comentario y con el modo
             // encendido. La senal es un fichero: no depende del titulo para nada.
-            if let Some(sig) = tmux::read_signal(&id) {
-                tmux::clear_signal(&id);
+            if let Some(sig) = tmux::read_signal(&self.state, &id) {
+                tmux::clear_signal(&self.state, &id);
                 self.store.clear_continuous(&id);
                 self.cont_armed.remove(&id);
                 match sig {
@@ -568,7 +580,7 @@ impl App {
                 State::Waiting => {
                     let armed = self.cont_armed.get(&id).copied().unwrap_or(true);
                     if armed {
-                        tmux::send_line(&id, &Self::continue_msg(&id));
+                        tmux::send_line(&id, &Self::continue_msg(&self.state, &id));
                         self.cont_armed.insert(id.clone(), false);
                         self.status = format!("continuous · nudged {}", p.loc);
                     }
@@ -1124,11 +1136,11 @@ impl App {
         // una sesion conduciendose sola y al volver ya no lo estaba, sin que
         // nadie se lo dijera.
         if !self.tmux_answered || self.is_read_only() {
-            self.store.save_without_pruning();
+            self.store.save_without_pruning(&self.state);
             return;
         }
         let ids = self.marked_ids();
-        self.store.save(&ids);
+        self.store.save(&self.state, &ids);
     }
 
     // ---- acciones ----
@@ -1412,7 +1424,7 @@ impl App {
             // esta parado, en el siguiente refresco). Descartamos cualquier
             // senal vieja que quedase sin consumir, para que no apague el modo
             // nada mas encenderlo.
-            tmux::clear_signal(&id);
+            tmux::clear_signal(&self.state, &id);
             self.cont_armed.insert(id.clone(), true);
             self.status = format!("continuous ON · {} — I'll keep it going", loc);
             // Y la tarjeta vuelve al estado de trabajo. Es lo que cierra la
@@ -1658,6 +1670,9 @@ impl App {
     /// que necesita y se traduce el resultado a estado de la aplicacion:
     /// registro en disco, tarjeta movida en el modelo en memoria, y mensaje.
     pub fn run_start(&mut self, s: Start) {
+        // Copia del destino antes de prestar `self.source`: guardar el registro
+        // ocurre con `j` vivo, y `self.state` no se puede leer ahi dentro.
+        let state = self.state.clone();
         let Source::Jira(j) = &mut self.source else {
             return;
         };
@@ -1679,7 +1694,7 @@ impl App {
             Ok(done) => {
                 let pane_id = done.assignment.pane_id.clone();
                 j.assignments.set(done.assignment.clone());
-                j.assignments.save();
+                j.assignments.save(&state);
                 self.status = start_summary(&s.story_key, &pane_id, &done);
                 opened = Some(pane_id);
                 // La tarjeta y la seleccion, en `land_card`: es el mismo aterrizaje
@@ -2203,7 +2218,7 @@ mod tests {
         // colgada. `y` solo deja el arranque PEDIDO y pone el texto; ejecutar es
         // cosa de `main.rs`, que dibuja antes. Si esto volviera a ejecutar aqui,
         // el aviso no se veria nunca.
-        let mut a = App::empty(Source::Jira(Jira {
+        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
             board: board_with("To Do"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -2255,7 +2270,7 @@ mod tests {
     /// Un tablero de Jira con las dos stories de `board_with`, para las pruebas
     /// que solo necesitan navegar.
     fn jira_app(status: &str) -> App {
-        App::empty(Source::Jira(Jira {
+        App::empty(scratch_state(), Source::Jira(Jira {
             board: board_with(status),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3163,7 +3178,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // que "no se escribio nada en Jira": no habia nada que escribir. Pero SI
         // tiene que anunciarse, y con varios en el mismo refresco tampoco puede
         // pisarse — antes lo escribia el bucle y el ultimo borraba a los demas.
-        let mut a = App::empty(Source::Tmux);
+        let mut a = App::empty(scratch_state(), Source::Tmux);
         let b = Blocked {
             pane_id: "%99".into(),
             loc: "0:3.0".into(),
@@ -3188,8 +3203,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     // contra un socket local en vez de comprobar el flag a mano: lo que estaba
     // mal era el ORDEN —`clear_blocked` corria incondicionalmente ANTES de
     // `unblock_card`—, y una prueba que llamara al store directamente no lo
-    // tocaria. (Inyectar el cliente es T18; mientras tanto, el servidor de
-    // mentira es la costura que hay.)
+    // tocaria.
 
     /// Un servidor que contesta lo mismo a todas las peticiones que le lleguen.
     /// `Connection: close` para que ureq no reuse una conexion ya atendida.
@@ -3212,18 +3226,358 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         base
     }
 
+    // ---- Los dos enganches de `land_card`, por el camino real --------------
+    //
+    // MEDIDO por el manager antes de T18: quitar la llamada a `land_card` de
+    // `run_start` o de `publish_block` dejaba TODOS los tests verdes. Los tests
+    // que habia llamaban a `land_card` DIRECTAMENTE, asi que protegian el cuerpo
+    // y no el enganche — "la secuencia real, llamada a mano". Los dos de aqui
+    // entran por `run_start` y por `drive_continuous`, que son las funciones que
+    // el usuario dispara con `s` y con `c`.
+
+    /// Un servidor que contesta segun el METODO y la RUTA de lo que le piden,
+    /// no segun el orden en que llegan.
+    ///
+    /// Por el orden no vale: `move_to_dev` recorre `DEV_STATES` y hace un GET de
+    /// transiciones POR CADA nombre hasta encontrar uno disponible, asi que
+    /// cuantas peticiones preceden al POST depende de la lista de estados y no
+    /// del test. Enrutar por metodo lo hace independiente de eso.
+    ///
+    /// `Connection: close` en las respuestas para que ureq no reuse una conexion
+    /// ya atendida.
+    fn answers_by_request(routes: Vec<(&'static str, String)>) -> String {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("el test necesita un puerto local");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("el socket tiene direccion")
+        );
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                // La primera linea es "METODO /ruta HTTP/1.1".
+                let head = req.lines().next().unwrap_or("").to_string();
+                let r = routes
+                    .iter()
+                    .find(|(pat, _)| {
+                        pat.split_whitespace().all(|tok| head.contains(tok))
+                    })
+                    .map(|(_, r)| r.clone());
+                match r {
+                    Some(r) => {
+                        let _ = sock.write_all(r.as_bytes());
+                    }
+                    // Lo que no se enruta se contesta 404 en vez de callar: un
+                    // cuelgue aqui seria un test que tarda hasta el timeout sin
+                    // decir por que.
+                    None => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                    }
+                }
+                let _ = sock.flush();
+            }
+        });
+        base
+    }
+
+    /// Una respuesta HTTP con cuerpo JSON. `Connection: close` para que ureq no
+    /// reuse una conexion ya atendida.
+    fn json_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    /// La transicion completa: el GET ofrece `In Progress` y el POST contesta
+    /// 204 sin cuerpo, que es como Jira confirma una transicion aplicada.
+    fn a_jira_that_moves_the_card() -> String {
+        answers_by_request(vec![
+            (
+                "GET /transitions",
+                json_response(
+                    r#"{"transitions":[{"id":"21","name":"Start","to":{"name":"In Progress"}}]}"#,
+                ),
+            ),
+            (
+                "POST /transitions",
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+            ),
+        ])
+    }
+
+    /// Un repo desechable con el worktree de `RM-9` YA CREADO.
+    ///
+    /// Ya creado a proposito: asi `orchestrator::start` lo REUTILIZA en vez de
+    /// crear uno, que es lo que permite atravesar `run_start` entero sin dejar
+    /// nada que recoger fuera del scratch. Nunca es un repo del usuario.
+    ///
+    /// Devuelve `(repo, base)`: la raiz que se le pasa al arranque y el
+    /// directorio que hay que BORRAR al terminar. El worktree es hermano del
+    /// repo, asi que los dos cuelgan de `base` y se recogen de una vez; sin
+    /// eso cada `cargo test` dejaria un repo de git mas en el temporal.
+    fn scratch_repo_with_worktree(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::process::Command;
+        let base = std::env::temp_dir().join(format!(
+            "ckan-app-start-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let root = base.join(name);
+        let wt = base.join(format!("{}-rm-9", name));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::create_dir_all(&root);
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "t"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            let _ = Command::new("git").arg("-C").arg(&root).args(&args).output();
+        }
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["worktree", "add", "-q"])
+            .arg(&wt)
+            .args(["-b", "feat/rm-9"])
+            .output();
+        (root, base)
+    }
+
+    /// Un pane de una sesion de tmux DESECHABLE, y el nombre de esa sesion para
+    /// poder destruirla al terminar.
+    ///
+    /// Desechable y nunca una del usuario: `orchestrator::start` pregunta por
+    /// `pane_exists` y solo reutiliza el pane si tmux dice que vive. Con un id
+    /// inventado la respuesta seria `false` y el arranque intentaria ABRIR uno,
+    /// que en la sesion del usuario le partiria la ventana en dos.
+    ///
+    /// `None` si no hay tmux utilizable: el test que lo pide se salta entero en
+    /// vez de fallar por el entorno.
+    fn disposable_pane(name: &str) -> Option<(String, String)> {
+        use std::process::Command;
+        let session = format!("ckan-t18-{}-{}", name, std::process::id());
+        // `-f /dev/null` para no leer la configuracion del usuario, y tamano
+        // fijo para no depender de la terminal que ejecute los tests.
+        let ok = Command::new("tmux")
+            .args(["-f", "/dev/null", "new-session", "-d", "-s", &session])
+            .args(["-x", "80", "-y", "24"])
+            .output()
+            .ok()?;
+        if !ok.status.success() {
+            return None;
+        }
+        let out = Command::new("tmux")
+            .args(["list-panes", "-t", &session, "-F", "#{pane_id}"])
+            .output()
+            .ok()?;
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if id.is_empty() {
+            let _ = Command::new("tmux")
+                .args(["kill-session", "-t", &session])
+                .output();
+            return None;
+        }
+        Some((id, session))
+    }
+
+    fn kill_session(session: &str) {
+        let _ = std::process::Command::new("tmux")
+            .args(["kill-session", "-t", session])
+            .output();
+    }
+
+    #[test]
+    fn starting_a_story_lands_its_card_in_the_new_column() {
+        // ATRAVIESA `run_start`, que es el enganche que no tenia red: el test
+        // que habia llamaba a `land_card` a mano y por eso quitarla de aqui
+        // dejaba todo verde.
+        //
+        // El arranque se lleva por su camino mas barato y sin efectos que
+        // recoger: worktree YA creado (se reutiliza), pane YA vivo en una sesion
+        // desechable (se reutiliza), story sin adjuntos ni descripcion (no se
+        // baja nada). Lo unico que queda es la transicion, que va al servidor de
+        // mentira.
+        let Some((pane_id, session)) = disposable_pane("start") else {
+            // Sin tmux no hay nada que medir aqui; el resto de la suite cubre la
+            // parte pura.
+            return;
+        };
+        let (repo, scratch) = scratch_repo_with_worktree("start");
+        let base = a_jira_that_moves_the_card();
+
+        let mut a = App::empty(
+            scratch_state(),
+            Source::Jira(Jira {
+                board: board_with("To Do"),
+                client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                    url: base.clone(),
+                    email: "x@example.com".into(),
+                    token: crate::config::Secret::new("t"),
+                }),
+                repos: HashMap::new(),
+                mappings: Vec::new(),
+                assignments: Assignments::default(),
+            }),
+        );
+        // La asignacion previa es la que hace que el pane se REUTILICE.
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: pane_id.clone(),
+                worktree_path: "/x".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        a.col = Col::Todo;
+        a.row = 0;
+
+        // Sonda de control: la tarjeta empieza en TODO y ahi esta el cursor.
+        assert_eq!(a.selected(), Some((0, 0)), "RM-9 empieza seleccionada en TODO");
+        assert_eq!(a.cards_in(0, Col::InProgress), 0);
+
+        a.run_start(Start {
+            story_key: "RM-9".into(),
+            summary: "Arreglar el reproductor".into(),
+            status: "To Do".into(),
+            project_key: "RM".into(),
+            repo,
+            worktree_path: "/x".into(),
+            branch: "feat/rm-9".into(),
+            nominal_branch: "feat/rm-9".into(),
+            target: "In Progress".into(),
+            attachments: Vec::new(),
+            description: String::new(),
+            description_truncated: false,
+        });
+        // Se recoge ANTES de afirmar: una asercion que falle corta el test ahi
+        // mismo, y con la limpieza detras dejaria la sesion de tmux viva y el
+        // repo en el temporal cada vez que el test se pusiera rojo.
+        kill_session(&session);
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        // Lo que hace `land_card` y solo el: la tarjeta cambia de columna en el
+        // tablero y la seleccion se va detras. Sin la llamada, RM-9 se quedaria
+        // en TODO y el cursor sobre un hueco.
+        assert_eq!(
+            a.cards_in(0, Col::InProgress),
+            1,
+            "la tarjeta tiene que aterrizar en IN PROGRESS: {}",
+            a.status
+        );
+        assert_eq!(
+            a.col,
+            Col::InProgress,
+            "y la seleccion sigue a la tarjeta: {}",
+            a.status
+        );
+    }
+
+    #[test]
+    fn a_blocked_session_lands_its_card_in_the_new_column() {
+        // ATRAVIESA `drive_continuous` -> `publish_block`, el otro enganche que
+        // el manager midio sin red. La senal se escribe como fichero y el bucle
+        // la lee sola, igual que en el camino real.
+        let state = scratch_state();
+        // El GET de transiciones ofrece `Blocked`, el POST confirma con 204 y la
+        // tercera respuesta es la del comentario, que `add_comment` exige que
+        // sea JSON con `id` y `self`.
+        let base = answers_by_request(vec![
+            (
+                "GET /transitions",
+                json_response(
+                    r#"{"transitions":[{"id":"31","name":"Block","to":{"name":"Blocked"}}]}"#,
+                ),
+            ),
+            (
+                "POST /transitions",
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+            ),
+            (
+                "POST /comment",
+                json_response(r#"{"id":"10001","self":"http://x/rest/api/3/comment/10001"}"#),
+            ),
+        ]);
+        let mut a = App::empty(
+            state.clone(),
+            Source::Jira(Jira {
+                board: board_with("In Progress"),
+                client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                    url: base.clone(),
+                    email: "x@example.com".into(),
+                    token: crate::config::Secret::new("t"),
+                }),
+                repos: HashMap::new(),
+                mappings: Vec::new(),
+                assignments: Assignments {
+                    items: vec![crate::store::Assignment {
+                        story_key: "RM-9".into(),
+                        pane_id: "%77002".into(),
+                        worktree_path: "/tmp/wt".into(),
+                        branch: "feat/rm-9".into(),
+                        project_key: "RM".into(),
+                    }],
+                },
+            }),
+        );
+        a.store.continuous.clear();
+        a.store.blocked.clear();
+        a.tmux_answered = true;
+        a.store.toggle_continuous("%77002");
+        a.select_story("RM-9");
+
+        // Sonda de control: la tarjeta esta en IN PROGRESS antes de la senal.
+        assert_eq!(a.cards_in(0, Col::InProgress), 1, "RM-9 empieza en desarrollo");
+        assert_eq!(a.cards_in(0, Col::Waiting), 0);
+
+        // La sesion senaliza que no puede seguir.
+        let dir = crate::tmux::signal_dir(&state);
+        std::fs::create_dir_all(&dir).expect("el test necesita su directorio de senales");
+        std::fs::write(
+            crate::tmux::signal_path(&state, "%77002"),
+            "blocked\nnecesito la API key de Stripe\n",
+        )
+        .expect("el test necesita escribir su senal");
+
+        a.drive_continuous();
+
+        // `publish_block` movio la tarjeta en Jira y `land_card` la recoloca en
+        // el tablero. Quitar esa llamada deja RM-9 en IN PROGRESS aunque en Jira
+        // este en Blocked: el tablero mentiria hasta el siguiente `r`.
+        assert_eq!(
+            a.cards_in(0, Col::Waiting),
+            1,
+            "la tarjeta bloqueada tiene que aterrizar en WAITING: {}",
+            a.status
+        );
+        assert_eq!(
+            a.cards_in(0, Col::InProgress),
+            0,
+            "y dejar la columna de desarrollo: {}",
+            a.status
+        );
+    }
+
     /// Una app con la story `RM-9` en `Blocked`, su pane avisado y en
     /// continuous apagado, hablando con `base`. Pulsar `c` la reactiva, que es
     /// el camino donde vive el defecto.
     fn app_with_blocked_card(base: &str) -> App {
-        // `toggle_continuous` termina en `persist()`, que ESCRIBE en disco.
-        // MEDIDO: sin esto los tests dejaban su pane en el `board.json` REAL del
-        // usuario. El id es propio (`%77001`, que no existe en ningun tmux) y no
-        // el `%334` que usan los tests de al lado: compartirlo los volvia flaky
-        // entre si segun el orden en que el runner los pusiera en paralelo, y un
-        // test flaky es peor que ninguno.
-        scratch_state();
-        let mut a = App::empty(Source::Jira(Jira {
+        // `toggle_continuous` termina en `persist()`, que ESCRIBE en disco: por
+        // eso el `App` va contra un `StateDir` desechable y PROPIO, y no contra
+        // el `board.json` real del usuario. Ya no hace falta que el `pane_id`
+        // sea distinto del de los tests de al lado —antes compartirlo los volvia
+        // flaky entre si—, porque ahora cada uno escribe en su directorio; se
+        // conserva `%77001` igualmente, que no existe en ningun tmux.
+        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
             board: board_with("Blocked"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: base.to_string(),
@@ -3355,8 +3709,9 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // hubiera hecho a lo bruto —"no limpiar salvo que Jira confirme"—,
         // `ckan` a secas se quedaria con avisos que no se pueden quitar con
         // nada, porque ahi nunca hay confirmacion de Jira.
-        scratch_state(); // aqui tambien se llega a `persist()`
-        let mut a = App::empty(Source::Tmux);
+        // Aqui tambien se llega a `persist()`: el `StateDir` desechable evita
+        // escribir en el board real del usuario.
+        let mut a = App::empty(scratch_state(), Source::Tmux);
         a.store.continuous.clear();
         a.store.blocked.clear();
         a.tmux_answered = true;
@@ -3387,10 +3742,13 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // estaba, sin que nadie se lo dijera. Medido: `board.json` no existia
         // siquiera despues de activar el modo.
         //
-        // No se comprueba el fichero sino la DECISION de podar o no, que es lo
-        // que hacia inservible el guardado aqui: la poda mide contra los panes
-        // con marca en el titulo, y un pane recien abierto no la tiene.
-        let mut a = App::empty(Source::Jira(Jira {
+        // Se comprueba EL FICHERO, no un valor en memoria. La version anterior
+        // afirmaba sobre `store.is_continuous()`, que `persist` no toca en este
+        // camino: reponer el `return` no la tumbaba, o sea que el defecto seguia
+        // sin red. Aqui se relee el disco con `Store::load`, que es lo que hace
+        // el arranque siguiente — que es exactamente lo que el usuario perdia.
+        let state = scratch_state();
+        let mut a = App::empty(state.clone(), Source::Jira(Jira {
             board: board_with("In Progress"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3407,7 +3765,22 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         a.tmux_answered = true;
         a.store.toggle_continuous("%334");
         assert!(a.marked_ids().is_empty(), "el pane no tiene marca todavia");
+
+        // Sonda de control: ANTES de guardar, en el disco no hay nada. Sin
+        // esto, un `load` que devolviera el modo encendido por cualquier otra
+        // razon daria el test por bueno sin que `persist` hubiera escrito.
+        assert!(
+            !Store::load(&state).is_continuous("%334"),
+            "sonda de control: el modo no puede estar en disco antes de guardar"
+        );
+
         a.persist();
+
+        // Lo que leeria el ckan siguiente al abrirse.
+        assert!(
+            Store::load(&state).is_continuous("%334"),
+            "el modo continuous tiene que sobrevivir en disco a cerrar ckan"
+        );
         assert!(
             a.store.is_continuous("%334"),
             "guardar en la vista de Jira no puede podar lo que se acaba de activar"
@@ -3427,17 +3800,17 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         //
         // La senal es un FICHERO y no depende del titulo para nada; el estado
         // del pane solo hace falta para decidir el nudge, que es otra cosa.
-        // Lo que se comprueba es la DECISION que estaba mal: el bucle recorre
-        // los panes de `store.continuous` y solo mira `self.panes` para el
-        // nudge. Se ejercita sobre la lista de panes CON MARCA, que es la que
-        // servia de filtro: un pane en continuous que no esta en ella tiene que
-        // seguir llegando a la lectura de su senal.
         //
-        // No se escribe ningun fichero de senal: `signal_dir()` sale de
-        // XDG_STATE_HOME, que es del PROCESO, y los tests corren en paralelo —
-        // tocarlo aqui condicionaria a los demas y ademas escribiria en el
-        // directorio real del usuario.
-        let mut a = App::empty(Source::Tmux);
+        // Se ESCRIBE la senal de verdad y se deja que `drive_continuous` la lea.
+        // La version anterior no escribia ninguna —no podia: `signal_dir()` salia
+        // de `XDG_STATE_HOME`, que es del proceso— y en su lugar reconstruia el
+        // filtro DENTRO del test. Eso probaba la expresion escrita en el test, no
+        // la del bucle: reponer el `let Some(p) = ... else { continue }` en
+        // produccion no la tumbaba. Con el `StateDir` inyectado la senal se puede
+        // dejar en un directorio propio, asi que el bucle la lee por el camino
+        // real.
+        let state = scratch_state();
+        let mut a = App::empty(state.clone(), Source::Tmux);
         a.tmux_answered = false;
         // El store se vacia primero: `App::empty` LEE el board del usuario, y un
         // test que dependiera de lo que haya ahi mediria otra cosa cada vez.
@@ -3449,29 +3822,40 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "el pane no ensena marca: no esta en la lista"
         );
 
-        // La lista que el bucle recorre es la del store, NO la de panes con
-        // marca. Si volviera a filtrarse por `self.panes`, esta interseccion
-        // seria vacia y la senal de ese pane no se leeria nunca.
-        let driven: Vec<&String> = a
-            .store
-            .continuous
-            .iter()
-            .filter(|id| a.panes.iter().any(|p| &p.id == *id))
-            .collect();
-        assert!(
-            driven.is_empty(),
-            "sonda de control: filtrando por marca no queda ningun pane que conducir"
-        );
-        assert_eq!(
-            a.store.continuous.len(),
-            1,
-            "y sin ese filtro si queda: es el pane cuya senal hay que leer"
-        );
+        // La senal de un bloqueo, escrita como la escribe la sesion: el verbo en
+        // la primera linea y el motivo detras.
+        let dir = crate::tmux::signal_dir(&state);
+        std::fs::create_dir_all(&dir).expect("el test necesita su directorio de senales");
+        std::fs::write(
+            crate::tmux::signal_path(&state, "%334"),
+            "blocked\nnecesito la API key de Stripe\n",
+        )
+        .expect("el test necesita escribir su senal");
 
-        // Y el bucle corre sin panico sobre ese pane sin marca, que es la otra
-        // mitad: antes ni siquiera llegaba a intentarlo.
         a.drive_continuous();
-        a.store.clear_continuous("%334");
+
+        // Lo que prueba que la senal se LEYO por el camino real: el modo se
+        // apago, el pane quedo avisado y la senal se consumio. Con el filtro por
+        // marca repuesto, este pane ni se miraba y las tres siguen como estaban.
+        assert!(
+            !a.store.is_continuous("%334"),
+            "leer la senal tiene que apagar el modo continuous"
+        );
+        assert!(
+            a.store.is_blocked("%334"),
+            "un bloqueo deja el pane avisado"
+        );
+        assert!(
+            crate::tmux::read_signal(&state, "%334").is_none(),
+            "la senal se consume al leerla, para que no vuelva a apagar el modo"
+        );
+        // Y el motivo que escribio la sesion llega a la barra: es lo unico que
+        // el usuario ve de un bloqueo en el tablero de tmux.
+        assert!(
+            a.status.contains("necesito la API key de Stripe"),
+            "el motivo tiene que llegar a la barra: {}",
+            a.status
+        );
     }
 
     #[test]
@@ -3486,7 +3870,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     fn the_registry_answers_before_the_name_heuristic() {
         // Un pane cuyo titulo menciona OTRA story. Sin registro, la heuristica
         // lo daria por bueno; con registro, la respuesta es la del registro.
-        let mut a = App::empty(Source::Jira(Jira {
+        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
             board: board_with("To Do"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3533,7 +3917,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     fn an_orphan_assignment_reads_as_no_pane_and_never_falls_back() {
         // Si el registro apunta a un pane muerto, la respuesta es "no hay pane".
         // Caer a la heuristica ahi solo podria devolver un pane que NO es suyo.
-        let mut a = App::empty(Source::Jira(Jira {
+        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
             board: board_with("To Do"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3574,7 +3958,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // que `list_claude_panes` no lo devuelve. Decidir la existencia por esa
         // lista daba la story por huerfana y la tarjeta pedia pulsar `s` sobre
         // una sesion viva: obedecerla abre un segundo pane en el mismo worktree.
-        let mut a = App::empty(Source::Jira(Jira {
+        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
             board: board_with("In Progress"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3611,7 +3995,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // La existencia se decide por id, pero el ESTADO que se ensena sigue
         // saliendo de la marca del titulo: para eso sirve. Un pane vivo Y con
         // marca no puede degradarse a `Silent`.
-        let mut a = App::empty(Source::Jira(Jira {
+        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
             board: board_with("In Progress"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3655,7 +4039,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // la marca, y tienen que hacerlo: un pane anonimo no se puede atar a
         // ninguna story. La existencia por id solo vale con registro delante,
         // que es quien dice de quien es ese pane.
-        let mut a = App::empty(Source::Jira(Jira {
+        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
             board: board_with("In Progress"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3687,20 +4071,35 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         assert!(mentions_key("añadir RM-9 al índice", "RM-9"));
     }
 
-    /// Estado en disco desechable para los tests que llegan a `save()`.
+    /// Estado en disco desechable y PROPIO de quien lo pide.
     ///
-    /// La poda del registro escribe, y escribir en el `~/.local/state` real
-    /// destrozaria las asignaciones del usuario que ejecuta `cargo test`.
-    fn scratch_state() {
-        let dir = std::env::temp_dir().join(format!("ckan-app-tests-{}", std::process::id()));
+    /// Cada llamada devuelve un directorio distinto, y por eso ya no toca
+    /// `XDG_STATE_HOME`: esa variable es del PROCESO, asi que fijarla se la
+    /// fijaba tambien a los demas tests, que corren en paralelo en ese mismo
+    /// proceso. De ahi salia la flakiness que retiro la prueba de `persist()` —
+    /// otro test cambiaba la variable entre el guardado y la lectura— y por eso
+    /// aquella solo pasaba con `--test-threads=1`. Con un directorio por test no
+    /// hay nada compartido que sincronizar: la causa desaparece en vez de
+    /// esconderse.
+    ///
+    /// El nombre lleva un contador ademas del pid porque dos tests del mismo
+    /// proceso pedirian el mismo directorio si solo dependiera de el.
+    fn scratch_state() -> StateDir {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ckan-app-tests-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("XDG_STATE_HOME", &dir);
+        StateDir::at(dir)
     }
 
     /// Un tablero de Jira con una asignacion ya registrada, listo para
     /// refrescar. Los tests de abajo miden que le pasa a esa asignacion.
     fn jira_app_with_assignment(pane_id: &str) -> App {
-        let mut a = App::empty(Source::Jira(Jira {
+        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
             board: board_with("In Progress"),
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -3818,7 +4217,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // cuando el comando falla. Sin la bandera, guardar cualquier cambio con
         // tmux caido borraria las notas de TODAS las sesiones.
         scratch_state();
-        let mut a = App::empty(Source::Tmux);
+        let mut a = App::empty(scratch_state(), Source::Tmux);
         a.store.notes.insert(
             "%9999".into(),
             crate::store::Note {

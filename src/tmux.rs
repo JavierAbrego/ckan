@@ -5,6 +5,7 @@
 //! version futura, todo cae a la columna equivocada. Los patrones estan
 //! aislados aqui abajo para que retocarlos sea una linea.
 
+use crate::store::StateDir;
 use std::process::Command;
 
 /// Prefijo que Claude Code pone cuando esta idle esperando input.
@@ -93,19 +94,11 @@ pub enum Signal {
     Blocked { reason: String },
 }
 
-/// Directorio donde las sesiones dejan sus senales. Mismo criterio que el
-/// board: respeta XDG_STATE_HOME y cae a ~/.local/state.
-pub fn signal_dir() -> std::path::PathBuf {
-    let base = match std::env::var("XDG_STATE_HOME") {
-        Ok(x) if !x.is_empty() => std::path::PathBuf::from(x),
-        _ => {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            let mut p = std::path::PathBuf::from(home);
-            p.push(".local/state");
-            p
-        }
-    };
-    base.join("ckan").join(SIGNAL_DIR)
+/// Directorio donde las sesiones dejan sus senales. Cuelga del MISMO
+/// `StateDir` que el board y las asignaciones: antes cada uno derivaba la ruta
+/// del entorno por su cuenta, y ahora se recibe ya resuelta (ver `StateDir`).
+pub fn signal_dir(state: &StateDir) -> std::path::PathBuf {
+    state.file(SIGNAL_DIR)
 }
 
 /// Nombre de fichero para un pane. El id de tmux (`%17`) lleva un `%` que no
@@ -118,8 +111,8 @@ fn signal_name(pane_id: &str) -> String {
 }
 
 /// Ruta del fichero de senal de un pane.
-pub fn signal_path(pane_id: &str) -> std::path::PathBuf {
-    signal_dir().join(signal_name(pane_id))
+pub fn signal_path(state: &StateDir, pane_id: &str) -> std::path::PathBuf {
+    signal_dir(state).join(signal_name(pane_id))
 }
 
 /// Lee la senal que haya dejado un pane, si la hay.
@@ -129,8 +122,8 @@ pub fn signal_path(pane_id: &str) -> std::path::PathBuf {
 /// (`raw.trim()` contra `"done"`/`"blocked"`) porque ahora puede traer texto
 /// detras; un fichero con SOLO el verbo se sigue leyendo igual, que es lo que
 /// escriben las sesiones a las que ya se les dijo el comando viejo.
-pub fn read_signal(pane_id: &str) -> Option<Signal> {
-    let raw = std::fs::read_to_string(signal_path(pane_id)).ok()?;
+pub fn read_signal(state: &StateDir, pane_id: &str) -> Option<Signal> {
+    let raw = std::fs::read_to_string(signal_path(state, pane_id)).ok()?;
     parse_signal(&raw)
 }
 
@@ -209,17 +202,17 @@ fn clean_reason(raw: &str) -> String {
 /// delimitador entrecomillado no expande nada.
 ///
 /// El delimitador del heredoc es `SIGNAL_HEREDOC_TAG` y NO `EOF`; ver alli.
-pub fn signal_cmd(pane_id: &str, sig: &Signal) -> String {
+pub fn signal_cmd(state: &StateDir, pane_id: &str, sig: &Signal) -> String {
     match sig {
         Signal::Done => format!(
             "mkdir -p {dir} && echo done > {path}",
-            dir = signal_dir().display(),
-            path = signal_path(pane_id).display(),
+            dir = signal_dir(state).display(),
+            path = signal_path(state, pane_id).display(),
         ),
         Signal::Blocked { .. } => format!(
             "mkdir -p {dir} && cat > {path} <<'{tag}'\nblocked\n{hole}\n{tag}",
-            dir = signal_dir().display(),
-            path = signal_path(pane_id).display(),
+            dir = signal_dir(state).display(),
+            path = signal_path(state, pane_id).display(),
             tag = SIGNAL_HEREDOC_TAG,
             hole = REASON_PLACEHOLDER,
         ),
@@ -228,8 +221,8 @@ pub fn signal_cmd(pane_id: &str, sig: &Signal) -> String {
 
 /// Borra la senal de un pane. La consumimos al actuar sobre ella para que una
 /// senal vieja no vuelva a cerrar el modo la proxima vez que lo actives.
-pub fn clear_signal(pane_id: &str) {
-    let _ = std::fs::remove_file(signal_path(pane_id));
+pub fn clear_signal(state: &StateDir, pane_id: &str) {
+    let _ = std::fs::remove_file(signal_path(state, pane_id));
 }
 
 /// Caracteres de spinner braille que usa mientras trabaja. Todos caen en el
@@ -504,6 +497,13 @@ pub fn copy(text: &str) {
 mod tests {
     use super::*;
 
+    /// Un `StateDir` de mentira para los tests que solo COMPONEN rutas o
+    /// comandos. Ninguno de ellos escribe: lo que miden es la forma de la ruta,
+    /// asi que basta con una raiz fija y no hace falta crear nada en disco.
+    fn a_state() -> StateDir {
+        StateDir::at("/tmp/ckan-tmux-tests")
+    }
+
     #[test]
     fn a_file_with_only_the_verb_still_works() {
         // COMPATIBILIDAD HACIA ATRAS, y no es teorica: es lo que escriben las
@@ -602,7 +602,7 @@ mod tests {
         // lo dijera y el comentario vacio volveria. El comando REAL se genera
         // aqui en vez de escribirse a mano, que es lo que hace que la prueba
         // mida el enganche y no una copia.
-        let cmd = signal_cmd("%17", &Signal::Blocked { reason: String::new() });
+        let cmd = signal_cmd(&a_state(), "%17", &Signal::Blocked { reason: String::new() });
         assert!(cmd.contains(REASON_PLACEHOLDER), "{}", cmd);
         // Y el fichero que ese comando escribe, leido tal cual, no publica nada.
         let written = cmd
@@ -677,11 +677,11 @@ mod tests {
         // "..."` el shell expandiria `$(...)` de ese texto ANTES de escribirlo,
         // ejecutando lo que la sesion solo queria citar. El heredoc con el
         // delimitador entrecomillado no expande nada.
-        let cmd = signal_cmd("%17", &Signal::Blocked { reason: String::new() });
+        let cmd = signal_cmd(&a_state(), "%17", &Signal::Blocked { reason: String::new() });
         assert!(cmd.contains(&format!("<<'{}'", SIGNAL_HEREDOC_TAG)), "{}", cmd);
         assert!(cmd.contains("\nblocked\n"), "{}", cmd);
         // Y el verbo de `done` sigue yendo por el camino simple de siempre.
-        let done = signal_cmd("%17", &Signal::Done);
+        let done = signal_cmd(&a_state(), "%17", &Signal::Done);
         assert!(done.contains("echo done >"), "{}", done);
     }
 
@@ -692,7 +692,7 @@ mod tests {
         // su propia linea para cerrarlo antes de tiempo: el motivo se cortaba ahi
         // y lo que viniera detras se quedaba suelto en la shell como comandos.
         // MEDIDO ejecutandolo en bash antes de cambiar el delimitador.
-        let cmd = signal_cmd("%17", &Signal::Blocked { reason: String::new() });
+        let cmd = signal_cmd(&a_state(), "%17", &Signal::Blocked { reason: String::new() });
         assert!(!cmd.contains("<<'EOF'"), "{}", cmd);
         // El delimitador no puede ser algo que se teclee al explicar un bloqueo.
         assert!(SIGNAL_HEREDOC_TAG != "EOF");
@@ -711,8 +711,9 @@ mod tests {
         // El pane_id viene de tmux, pero se usa como nombre de fichero: si algo
         // que no sea alfanumerico llegara a la ruta, un id con `../` escribiria
         // fuera del directorio de senales.
-        let p = signal_path("%17/../../etc/passwd");
-        assert_eq!(p.parent(), Some(signal_dir().as_path()));
+        let state = a_state();
+        let p = signal_path(&state, "%17/../../etc/passwd");
+        assert_eq!(p.parent(), Some(signal_dir(&state).as_path()));
         assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("17etcpasswd"));
     }
 }

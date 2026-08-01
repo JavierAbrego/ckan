@@ -11,12 +11,19 @@ use std::path::PathBuf;
 
 pub const N_LANES: usize = 9;
 
-/// Fichero del registro de asignaciones. Aparte de `board.json` a proposito: el
-/// tablero de tmux se guarda en cada accion del usuario y sus entradas se podan
-/// contra los panes vivos; las asignaciones son de la vista de Jira, que no
-/// escribe el board (ver `App::persist`). Mezclarlas obligaria a una de las dos
-/// vistas a guardar estado de la otra.
+/// Fichero del registro de asignaciones. Aparte de `board.json` a proposito: son
+/// dos estados con DUEÑOS y reglas de poda distintas. El board lo escriben las
+/// dos vistas, pero solo la de tmux poda sus entradas contra los panes con marca;
+/// la de Jira guarda sin podar, porque un pane recien abierto aun no la tiene
+/// (ver `App::persist`). El registro, en cambio, se poda contra los panes VIVOS y
+/// solo lo toca la vista de Jira. Mezclarlos obligaria a una de las dos vistas a
+/// guardar estado de la otra con la poda que no le toca.
 const ASSIGNMENTS_NAME: &str = "assignments.json";
+
+/// Fichero del tablero de tmux. Constante y al lado del de asignaciones para
+/// que se vea de un vistazo que son DOS ficheros distintos en la misma carpeta:
+/// el motivo de que lo sean esta en el comentario de arriba.
+const BOARD_NAME: &str = "board.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prompt {
@@ -81,29 +88,63 @@ impl Default for Store {
     }
 }
 
-fn path() -> PathBuf {
-    let mut p = dirs_state();
-    p.push("ckan");
-    let _ = std::fs::create_dir_all(&p);
-    p.push("board.json");
-    p
-}
+/// Donde vive TODO lo que ckan escribe: el board, el registro de asignaciones y
+/// el directorio de senales.
+///
+/// Es un valor que se resuelve UNA vez al arrancar y viaja, en vez de leerse del
+/// entorno en cada escritura. El motivo es que `XDG_STATE_HOME` es una variable
+/// DEL PROCESO: mientras la ruta se derivaba dentro de cada `save`, un test no
+/// podia fijarla sin condicionar a los demas, que corren en el mismo proceso y
+/// en paralelo. Eso hacia que la unica prueba posible de `persist()` saliera
+/// flaky —otro test cambiaba la variable entre el guardado y la lectura— y por
+/// eso se retiro, dejando sin red el defecto que corrigio.
+///
+/// No es un parametro de mentira que en produccion valga siempre lo mismo: es el
+/// dato real, y quien lo resuelve del entorno es `main.rs` una sola vez. Los
+/// tres ficheros cuelgan del mismo sitio y antes cada uno lo derivaba por su
+/// cuenta, asi que ademas esto los ata: no se puede mover uno y dejarse otro.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateDir(PathBuf);
 
-fn dirs_state() -> PathBuf {
-    if let Ok(x) = std::env::var("XDG_STATE_HOME") {
-        if !x.is_empty() {
-            return PathBuf::from(x);
-        }
+impl StateDir {
+    /// La que manda el entorno: `XDG_STATE_HOME`, o `~/.local/state`. La lee
+    /// `main.rs` al arrancar, que es el unico sitio donde el entorno se
+    /// consulta.
+    pub fn from_env() -> StateDir {
+        let base = match std::env::var("XDG_STATE_HOME") {
+            Ok(x) if !x.is_empty() => PathBuf::from(x),
+            _ => {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                let mut p = PathBuf::from(home);
+                p.push(".local/state");
+                p
+            }
+        };
+        StateDir::at(base)
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let mut p = PathBuf::from(home);
-    p.push(".local/state");
-    p
+
+    /// Enraizada donde se le diga.
+    pub fn at(base: impl Into<PathBuf>) -> StateDir {
+        StateDir(base.into())
+    }
+
+    /// El directorio `<base>/ckan`, creandolo si hace falta. Lo crea aqui y no
+    /// cada llamante porque los tres ficheros comparten carpeta.
+    fn dir(&self) -> PathBuf {
+        let p = self.0.join("ckan");
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }
+
+    /// Ruta de un fichero de estado.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.dir().join(name)
+    }
 }
 
 impl Store {
-    pub fn load() -> Store {
-        match std::fs::read_to_string(path()) {
+    pub fn load(state: &StateDir) -> Store {
+        match std::fs::read_to_string(state.file(BOARD_NAME)) {
             Ok(s) => {
                 let mut st: Store = serde_json::from_str(&s).unwrap_or_default();
                 // Defensivo: si el fichero viene de una version con otro N_LANES.
@@ -121,12 +162,12 @@ impl Store {
     /// comando fallo, la lista llega vacia por el fallo y no porque no queden
     /// sesiones, y esta poda borraria del disco las notas de todos los panes:
     /// para ese caso esta `save_without_pruning`.
-    pub fn save(&mut self, marked_ids: &[String]) {
+    pub fn save(&mut self, state: &StateDir, marked_ids: &[String]) {
         self.pane_lane.retain(|k, _| marked_ids.contains(k));
         self.notes.retain(|k, _| marked_ids.contains(k));
         self.continuous.retain(|k| marked_ids.contains(k));
         self.blocked.retain(|k| marked_ids.contains(k));
-        self.save_without_pruning();
+        self.save_without_pruning(state);
     }
 
     /// Escribe el board tal cual, sin descartar nada.
@@ -134,9 +175,9 @@ impl Store {
     /// Existe para cuando NO SE SABE que panes viven. El cambio del usuario
     /// tiene que llegar al disco igual; lo que no puede pasar es que la
     /// ignorancia se cobre las notas de sesiones que siguen ahi.
-    pub fn save_without_pruning(&self) {
+    pub fn save_without_pruning(&self, state: &StateDir) {
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let p = path();
+            let p = state.file(BOARD_NAME);
             // Escritura atomica: si algo peta a media escritura, no corrompemos
             // el fichero bueno.
             let tmp = p.with_extension("json.tmp");
@@ -287,14 +328,6 @@ pub struct Assignments {
     pub items: Vec<Assignment>,
 }
 
-fn assignments_path() -> PathBuf {
-    let mut p = dirs_state();
-    p.push("ckan");
-    let _ = std::fs::create_dir_all(&p);
-    p.push(ASSIGNMENTS_NAME);
-    p
-}
-
 impl Assignments {
     /// Lee el registro y descarta los huerfanos: entradas cuyo pane ya no
     /// existe.
@@ -311,8 +344,8 @@ impl Assignments {
     /// `live_pane_ids` es `None` cuando no se pudo preguntar a tmux. En ese caso
     /// el registro se carga TAL CUAL, sin podar: abrir el tablero con tmux
     /// mudo no puede empezar por borrar todas las asignaciones del disco.
-    pub fn load(live_pane_ids: Option<&[String]>) -> Assignments {
-        let mut a: Assignments = match std::fs::read_to_string(assignments_path()) {
+    pub fn load(state: &StateDir, live_pane_ids: Option<&[String]>) -> Assignments {
+        let mut a: Assignments = match std::fs::read_to_string(state.file(ASSIGNMENTS_NAME)) {
             // Un fichero corrupto no puede impedir abrir el tablero: se
             // descarta y se sigue sin registro, que degrada a la heuristica.
             Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
@@ -320,7 +353,7 @@ impl Assignments {
         };
         if let Some(live) = live_pane_ids {
             if a.prune(live) {
-                a.save();
+                a.save(state);
             }
         }
         a
@@ -367,9 +400,9 @@ impl Assignments {
 
     /// Escritura atomica, mismo criterio que `Store::save`: si algo peta a
     /// media escritura, el fichero bueno sigue entero.
-    pub fn save(&self) {
+    pub fn save(&self, state: &StateDir) {
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let p = assignments_path();
+            let p = state.file(ASSIGNMENTS_NAME);
             let tmp = p.with_extension("json.tmp");
             if std::fs::write(&tmp, s).is_ok() {
                 let _ = std::fs::rename(&tmp, &p);

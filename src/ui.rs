@@ -1632,6 +1632,25 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
 mod tests {
     use super::*;
 
+    /// Un directorio de estado propio para cada `App` que se construya aqui.
+    ///
+    /// Estos tests solo DIBUJAN y no llegan a escribir, pero `App::empty` lee el
+    /// board al construirse: sin esto leerian el del usuario que ejecuta
+    /// `cargo test` y mediria cada vez una cosa distinta segun lo que hubiera
+    /// dentro. Es ademas propio de cada llamada, por lo mismo que en `app.rs`:
+    /// nada compartido entre tests que corren en paralelo.
+    fn scratch_state() -> crate::store::StateDir {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ckan-ui-tests-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        crate::store::StateDir::at(dir)
+    }
+
     /// Lo que la pista ocupa EN COLUMNAS de terminal, que es la unidad en la que
     /// se mide la seccion. Contar caracteres coincide hoy porque el texto es
     /// ASCII mas `·`, pero traducirlo con un caracter CJK (2 columnas) dejaria
@@ -1911,7 +1930,7 @@ mod tests {
                 }],
             )],
         };
-        let mut a = App::empty(Source::Jira(Jira {
+        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
             board,
             client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: "https://example.atlassian.net".into(),
@@ -2027,7 +2046,7 @@ mod tests {
                 description_truncated: false,
             })
             .collect();
-        App::empty(Source::Jira(Jira {
+        App::empty(scratch_state(), Source::Jira(Jira {
             board: JiraBoard {
                 lanes: vec![ProjectLane::new("VT".into(), "vortextual".into(), stories)],
             },
@@ -2080,7 +2099,7 @@ mod tests {
         // El MISMO fallo en el otro tablero: un dato medido en un sitio no es un
         // dato universal, y las dos vistas comparten `draw_section` pero no las
         // tarjetas — una de pane gasta 6 lineas y una de story 5.
-        let mut a = App::empty(Source::Tmux);
+        let mut a = App::empty(scratch_state(), Source::Tmux);
         for i in 1..=8 {
             a.store.prompts.push(crate::store::Prompt {
                 text: format!("Prompt numero {} para la sesion", i),
@@ -2257,7 +2276,7 @@ mod tests {
         push(todo, "To Do", "new", "VT", &mut stories);
         push(doing, "In Progress", "indeterminate", "VP", &mut stories);
         push(waiting, "Blocked", "indeterminate", "VW", &mut stories);
-        App::empty(Source::Jira(Jira {
+        App::empty(scratch_state(), Source::Jira(Jira {
             board: JiraBoard {
                 lanes: vec![ProjectLane::new("VT".into(), "vortextual".into(), stories)],
             },
@@ -2342,7 +2361,7 @@ mod tests {
         // Un dato medido en un sitio no es un dato universal: `render_cards` es
         // comun, pero las tarjetas no —una de prompt gasta 3 lineas y una de
         // story 5—, asi que el scroll cae en sitios distintos.
-        let mut a = App::empty(Source::Tmux);
+        let mut a = App::empty(scratch_state(), Source::Tmux);
         for i in 1..=15 {
             a.store.prompts.push(crate::store::Prompt {
                 // El texto tiene que LLEGAR al borde derecho de la caja: ahi
