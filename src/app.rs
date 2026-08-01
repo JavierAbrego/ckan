@@ -581,8 +581,8 @@ impl App {
         }
     }
 
-    /// Corta en seco una accion que muta el tablero cuando la fuente es de solo
-    /// lectura, y lo dice. Devuelve `true` si hay que abortar.
+    /// Corta en seco una accion del tablero de tmux cuando la fuente es Jira, y
+    /// lo dice. Devuelve `true` si hay que abortar.
     ///
     /// `main.rs` ya no ata esas teclas en modo Jira, asi que esto es la segunda
     /// linea. Vale la pena: el indice de la seleccion apunta a las stories de la
@@ -590,7 +590,7 @@ impl App {
     /// lista que no es la suya. Un mensaje es mejor que un panico.
     fn deny_if_read_only(&mut self) -> bool {
         if self.is_read_only() {
-            self.status = "the Jira board is read-only — [r] reloads it, [q] quits".into();
+            self.status = "not available on the Jira board — [s] starts a story, [r] reloads, [q] quits".into();
             return true;
         }
         false
@@ -966,7 +966,7 @@ impl App {
             worktree_path: crate::worktree::path_for_slug(&repo, &slug),
             branch: crate::worktree::branch_for_slug(&slug),
             repo,
-            target: orchestrator::dev_state_label().to_string(),
+            target: orchestrator::dev_state_label(),
         });
     }
 

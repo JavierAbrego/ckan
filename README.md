@@ -214,14 +214,14 @@ ckan --jira
 ```
 
 opens the same swimlane board over your Jira projects instead of your tmux
-sessions: one swimlane per mapped project, one card per story. It is
-**read-only** — it shows what is in Jira, and does not create worktrees, open
-panes, or move cards. Plain `ckan` keeps its manual swimlanes untouched; the two
-are separate boards, not a mixed one.
+sessions: one swimlane per mapped project, one card per story. Plain `ckan`
+keeps its manual swimlanes untouched; the two are separate boards, not a mixed
+one.
 
 The keys are the ones you already know — arrows to navigate, `q` to quit, `?`
-for help — plus `r` to reload from Jira. There is no background polling: the
-board is fetched once at start and again whenever you press `r`.
+for help — plus `r` to reload from Jira and `s` to start a story. There is no
+background polling: the board is fetched once at start and again whenever you
+press `r`.
 
 Each card shows the story key, the real name of its Jira state in brackets, and
 the state of the pane working on it:
@@ -262,6 +262,43 @@ A project that fails to load keeps its swimlane, with the reason on its bottom
 border, so one broken project does not hide the rest. Without a config or with
 bad credentials, `ckan --jira` explains what is wrong and exits instead of
 opening an empty board.
+
+### Starting a story
+
+Pressing `s` on a story asks first, showing the exact worktree path, the branch
+and the target state. Only `y` goes ahead; any other key cancels and nothing is
+created. It is not `Enter` on purpose: `Enter` already jumps to a pane on the
+session board, and the same key should not mean both "jump somewhere" and
+"create directories and move cards in Jira".
+
+Three things then happen, in this order:
+
+1. a **worktree** next to the repo — `<repo>-<key>` on branch `feat/<key>`,
+   branched from the remote main branch, the same convention as a hand-made one;
+2. a **tmux pane** split into the current window, with a Claude session running
+   in that worktree and told which story it is on;
+3. the **card moves** to the first in-progress state the project's workflow
+   offers (`In Dev`, `In Development` or `In Progress` — the name is per
+   project).
+
+The order is not arbitrary. A worktree can be removed and a pane killed, but a
+Jira transition leaves a permanent entry in the card's history, so the
+irreversible step goes last. If something fails halfway, **only local work is
+undone**: a failed pane removes the worktree and the branch and never calls
+Jira, while a failed transition keeps both, because destroying a valid worktree
+and a running session over a network error would be worse than moving the card
+by hand. The message always says what was done and what was not.
+
+The focus stays on the board, so you can watch the card move to its new column
+without pressing `r`. Starting the same story twice reuses its worktree and its
+pane instead of opening a second one, and a story already in progress is not
+moved again — a redundant transition still writes to the card history.
+
+The pane working on a story is looked up in a registry ckan writes when it opens
+the pane, under `$XDG_STATE_HOME/ckan/assignments.json`. Entries whose pane no
+longer exists are dropped when the board loads. For panes you opened yourself,
+the board falls back to matching the story key in the window name or the pane
+title.
 
 ## Where state lives
 
@@ -320,14 +357,16 @@ affected.
 
 | File | Contents |
 |---|---|
-| `src/tmux.rs` | Everything that talks to tmux, including the state-detection patterns |
-| `src/store.rs` | Persistence of swimlanes, prompts, and notes |
+| `src/tmux.rs` | Everything that talks to tmux, including the state-detection patterns. No other module runs `tmux` |
+| `src/worktree.rs` | Everything that talks to git. No other module runs `git` |
+| `src/store.rs` | Persistence of swimlanes, prompts, notes, and the story/pane registry |
 | `src/app.rs` | In-memory state, navigation, actions |
 | `src/ui.rs` | Rendering and overlays |
 | `src/config.rs` | Reading `config.toml`: Jira credentials and project mappings |
 | `src/jira.rs` | Everything that talks to the Jira REST API. No other module makes HTTP requests |
 | `src/jira_board.rs` | Grouping stories into columns. Pure logic: no network, no drawing |
 | `src/jira_check.rs` | The `--jira-check` diagnostic |
+| `src/orchestrator.rs` | Sequencing worktree → pane → transition when a story starts. No drawing, no state of its own |
 | `tools/` | Development tooling — screenshot generation, not part of the binary |
 
 Source comments are in Spanish; they are the author's working notes. Everything

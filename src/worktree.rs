@@ -35,6 +35,14 @@ pub struct Worktree {
     /// un paso posterior falla — deshacer lo que no hemos hecho destruiria
     /// trabajo previo.
     pub reused: bool,
+    /// Si la RAMA la creamos nosotros en esta llamada.
+    ///
+    /// Se distingue del worktree porque `git worktree remove` NO borra la rama:
+    /// deshacer solo el worktree dejaria un `feat/<slug>` colgado. Y solo se
+    /// borra la que hemos creado: una rama preexistente puede llevar commits del
+    /// usuario, y perderlos por un fallo al abrir un pane seria mucho peor que
+    /// el fallo.
+    pub branch_created: bool,
 }
 
 #[derive(Debug)]
@@ -166,6 +174,7 @@ pub fn ensure_for_key(repo: &Path, key: &str) -> Result<Worktree, WorktreeError>
             path,
             branch,
             reused: true,
+            branch_created: false,
         });
     }
     // Existe en disco pero git no lo conoce: no es nuestro y no se toca.
@@ -174,32 +183,43 @@ pub fn ensure_for_key(repo: &Path, key: &str) -> Result<Worktree, WorktreeError>
     }
 
     let path_str = path.to_string_lossy().into_owned();
-    if branch_exists(repo, &branch)? {
+    let branch_created = !branch_exists(repo, &branch)?;
+    if branch_created {
+        let start = start_point(repo);
+        run(repo, &["worktree", "add", &path_str, "-b", &branch, &start])?;
+    } else {
         // La rama ya existe (trabajo previo cuyo worktree se cerro): se
         // reutiliza tal cual. Crearla de nuevo fallaria, y partir de la
         // principal descartaria los commits que ya tuviera.
         run(repo, &["worktree", "add", &path_str, &branch])?;
-    } else {
-        let start = start_point(repo);
-        run(repo, &["worktree", "add", &path_str, "-b", &branch, &start])?;
     }
 
     Ok(Worktree {
         path,
         branch,
         reused: false,
+        branch_created,
     })
 }
 
-/// Elimina un worktree creado por nosotros. Es el deshacer del arranque cuando
-/// un paso posterior falla.
+/// Deshace lo que creo `ensure_for_key`: el worktree y, si la creamos nosotros,
+/// tambien la rama.
 ///
-/// `--force` porque el worktree que acabamos de crear esta recien salido de la
-/// rama base: no hay nada que perder, y sin el git se niega a borrar si algun
-/// proceso ya dejo un fichero dentro.
-pub fn remove(repo: &Path, path: &Path) -> Result<(), WorktreeError> {
-    let p = path.to_string_lossy().into_owned();
+/// La rama se borra aparte porque `git worktree remove` NO la borra, y quedarse
+/// solo a medias dejaria un `feat/<slug>` colgado que el usuario no pidio. Se
+/// usa `-D` y no `-d` porque la rama recien creada no esta mergeada en ningun
+/// sitio y `-d` se negaria; es seguro precisamente porque solo se llega aqui con
+/// una rama que acabamos de crear y en la que nadie ha commiteado nada.
+///
+/// `--force` en el worktree porque el que acabamos de crear esta recien salido
+/// de la rama base: no hay nada que perder, y sin el git se niega a borrar si
+/// algun proceso ya dejo un fichero dentro.
+pub fn remove(repo: &Path, wt: &Worktree) -> Result<(), WorktreeError> {
+    let p = wt.path.to_string_lossy().into_owned();
     run(repo, &["worktree", "remove", "--force", &p])?;
+    if wt.branch_created {
+        run(repo, &["branch", "-D", &wt.branch])?;
+    }
     Ok(())
 }
 

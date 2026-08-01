@@ -234,7 +234,7 @@ fn print_usage() {
     println!();
     println!("Usage:");
     println!("  ckan                          open the board (must run inside tmux)");
-    println!("  ckan --jira                   open the read-only Jira board: one swimlane per project");
+    println!("  ckan --jira                   open the Jira board: one swimlane per project, [s] starts a story");
     println!("  ckan --jira-check [PROJECT]   check the Jira config, credentials and mappings");
     println!("  ckan --help, -h               show this help");
     println!("  ckan --version, -V            show the version");
@@ -479,9 +479,9 @@ fn on_key(app: &mut App, k: KeyEvent) {
 }
 
 fn on_board_key(app: &mut App, k: KeyEvent, ctrl: bool) {
-    // El tablero de Jira es de solo lectura y tiene su propio juego de teclas:
-    // no se atan las que crean, editan o envian, para que no haya forma de
-    // llegar a ellas desde esta vista.
+    // El tablero de Jira tiene su propio juego de teclas: no se atan las que
+    // crean prompts, editan notas o mueven lanes, porque ahi las tarjetas son
+    // stories y el indice de la seleccion apunta a otra lista.
     if app.is_read_only() {
         on_jira_board_key(app, k);
         return;

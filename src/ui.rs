@@ -687,10 +687,9 @@ fn status_color(col: Col) -> Color {
 
 /// Los spans de la marca de estado del pane de una story.
 ///
-/// "no pane yet" no es un fallo: en esta vista, que es de solo lectura, todavia
-/// no hay nada que abra sesiones. Se dice tal cual para que el usuario sepa que
-/// esa story no tiene trabajo en marcha, en vez de dejar la linea en blanco y
-/// que parezca un dato que falta.
+/// "no pane yet" no es un fallo: significa que esa story no tiene trabajo en
+/// marcha todavia, y se dice tal cual en vez de dejar la linea en blanco, que
+/// pareceria un dato que falta. Es ademas la invitacion a pulsar `s`.
 fn pane_mark(app: &App, key: &str, sel: bool, color: Color) -> Vec<Span<'static>> {
     let mut out = vec![bar(sel, color), Span::raw(" ")];
     match app.pane_for_story(key) {
@@ -738,8 +737,7 @@ pub fn projects(n: usize) -> String {
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     // En Jira solo se anuncian las teclas que hacen algo. Prometer [n]ew o
-    // [s]end en un tablero de solo lectura seria decirle al usuario que puede
-    // hacer cosas que no puede.
+    // [e]dit ahi seria decirle al usuario que puede hacer cosas que no puede.
     let keys = match (&app.mode, &app.source) {
         (Mode::Board, Source::Tmux) => "[←→↑↓] nav  [J/K] move swimlane  [1-9] assign  [n]ew [e]dit [d]el  [y] copy  [s] send  [c]ontinuous  [enter] jump  [R] rename  [?] help  [q] quit",
         (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [s] start story  [r] reload from Jira  [?] help  [q] quit",
@@ -1049,7 +1047,11 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
     let card = if crate::orchestrator::is_dev_state(&s.status) {
         format!("stays in {} (already in progress)", s.status)
     } else {
-        format!("{}  →  {}", s.status, s.target)
+        // El destino se nombra como la lista de candidatos y no como un estado
+        // concreto: el nombre del estado de desarrollo lo configura cada
+        // proyecto, y prometer uno que su workflow no tenga seria ensenar en la
+        // confirmacion algo que no va a pasar.
+        format!("{}  →  first of: {}", s.status, s.target)
     };
 
     let lines = vec![

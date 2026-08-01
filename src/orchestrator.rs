@@ -94,6 +94,13 @@ pub enum StartError {
         worktree_path: String,
         branch: String,
     },
+    /// Fallo abrir el pane sobre un worktree que YA EXISTIA. No se deshace nada:
+    /// es trabajo previo del usuario y borrarlo por un fallo del pane seria
+    /// destruir lo que no habiamos creado. Jira sigue sin tocarse.
+    PaneKeptExisting {
+        worktree_path: String,
+        branch: String,
+    },
     /// Fallo abrir el pane Y ademas no se pudo eliminar el worktree. Jira sigue
     /// sin tocarse. Se distingue del anterior porque aqui queda algo en disco
     /// que el usuario tiene que quitar el mismo.
@@ -121,7 +128,15 @@ impl std::fmt::Display for StartError {
                 branch,
             } => write!(
                 f,
-                "could not open the tmux pane. The worktree {} ({}) was removed and Jira was not touched, so nothing is left behind. Check that tmux can split this window and try again.",
+                "could not open the tmux pane. The worktree {} and the branch {} were removed and Jira was not touched, so nothing is left behind. Check that tmux can split this window and try again.",
+                worktree_path, branch
+            ),
+            StartError::PaneKeptExisting {
+                worktree_path,
+                branch,
+            } => write!(
+                f,
+                "could not open the tmux pane. The worktree {} ({}) already existed and was kept as it was, and Jira was not touched. Check that tmux can split this window and try again.",
                 worktree_path, branch
             ),
             StartError::PaneAndCleanup {
@@ -130,8 +145,8 @@ impl std::fmt::Display for StartError {
                 cleanup,
             } => write!(
                 f,
-                "could not open the tmux pane, and the worktree {} ({}) could NOT be removed: {}. Jira was not touched. Remove it yourself with: git worktree remove --force {}",
-                worktree_path, branch, cleanup, worktree_path
+                "could not open the tmux pane, and the worktree {} could NOT be removed: {}. Jira was not touched. Remove it yourself with: git worktree remove --force {} && git branch -D {}",
+                worktree_path, cleanup, worktree_path, branch
             ),
             StartError::Transition {
                 worktree_path,
@@ -234,9 +249,14 @@ fn open_pane(cwd: &str, story: &StoryRef, branch: &str) -> Option<String> {
 }
 
 /// El texto que recibe la sesion recien abierta.
+///
+/// UNA SOLA LINEA, y esta MEDIDO: con el salto de linea dentro, `send-keys -l`
+/// lo entrega tal cual y el prompt de Claude junta las dos partes sin separacion
+/// ("...audioWorktree: /home/..."), que es justo el dato que la frase existe
+/// para dar. El separador es " · " porque sobrevive a cualquier campo de texto.
 pub fn context_msg(story: &StoryRef, worktree_path: &str, branch: &str) -> String {
     format!(
-        "Working on {}: {}\nWorktree: {} (branch {})",
+        "Working on {}: {} · Worktree: {} (branch {})",
         story.key, story.summary, worktree_path, branch
     )
 }
@@ -248,12 +268,12 @@ pub fn context_msg(story: &StoryRef, worktree_path: &str, branch: &str) -> Strin
 /// trabajo previo del usuario por un fallo que no tiene nada que ver con el.
 fn undo_worktree(repo: &Path, wt: &worktree::Worktree, path_str: &str) -> StartError {
     if wt.reused {
-        return StartError::PaneRolledBack {
+        return StartError::PaneKeptExisting {
             worktree_path: path_str.to_string(),
             branch: wt.branch.clone(),
         };
     }
-    match worktree::remove(repo, &wt.path) {
+    match worktree::remove(repo, wt) {
         Ok(()) => StartError::PaneRolledBack {
             worktree_path: path_str.to_string(),
             branch: wt.branch.clone(),
@@ -301,11 +321,13 @@ fn move_to_dev(client: &JiraClient, key: &str) -> Result<String, JiraError> {
 /// Como se nombra el destino antes de arrancar, para que la confirmacion diga a
 /// donde va la tarjeta.
 ///
-/// Se nombra el preferido y no la lista entera: cual acabara aplicandose depende
-/// del workflow del proyecto, y una confirmacion con tres nombres alternativos
-/// confunde mas de lo que informa.
-pub fn dev_state_label() -> &'static str {
-    DEV_STATES.first().copied().unwrap_or("In Dev")
+/// Se nombran TODOS los candidatos y no solo el preferido: cual se aplica
+/// depende del workflow del proyecto, y prometer "In Dev" a un proyecto que solo
+/// tiene "In Progress" (que es el caso MEDIDO de RM y VT) seria ensenar en la
+/// confirmacion un estado al que la tarjeta no va a ir. La confirmacion existe
+/// justo para que lo que se acepta sea lo que ocurre.
+pub fn dev_state_label() -> String {
+    DEV_STATES.join(" / ")
 }
 
 /// Si un nombre de estado ya es de desarrollo. Compara con el mismo plegado que
@@ -336,9 +358,11 @@ mod tests {
         let msg = context_msg(&story(), "/home/me/revolucionmusic.com-rm-9", "feat/rm-9");
         assert_eq!(
             msg,
-            "Working on RM-9: Arreglar el reproductor de audio\n\
+            "Working on RM-9: Arreglar el reproductor de audio · \
              Worktree: /home/me/revolucionmusic.com-rm-9 (branch feat/rm-9)"
         );
+        // Una sola linea: ver el doc de `context_msg`.
+        assert_eq!(msg.lines().count(), 1);
     }
 
     #[test]
@@ -418,7 +442,20 @@ mod tests {
             branch: "feat/rm-9".into(),
         };
         let s = e.to_string();
-        assert!(s.contains("was removed"));
+        assert!(s.contains("were removed"));
+        // La rama tambien: `git worktree remove` no la borra, y deshacer a
+        // medias dejaria un feat/<slug> colgado que nadie pidio.
+        assert!(s.contains("feat/rm-9"));
+        assert!(s.contains("Jira was not touched"));
+
+        // Un worktree que YA estaba no se destruye por un fallo del pane: es
+        // trabajo previo del usuario, y el mensaje tiene que decir que se dejo.
+        let e = StartError::PaneKeptExisting {
+            worktree_path: "/home/me/repo-rm-9".into(),
+            branch: "feat/rm-9".into(),
+        };
+        let s = e.to_string();
+        assert!(s.contains("already existed and was kept"));
         assert!(s.contains("Jira was not touched"));
 
         let e = StartError::PaneAndCleanup {

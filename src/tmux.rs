@@ -241,14 +241,25 @@ pub fn send_line(pane_id: &str, text: &str) {
 /// sin escribir su titulo) daria el id equivocado, y el registro story<->pane
 /// apuntaria a la sesion de otro.
 ///
-/// SIN `-d`: el foco tiene que quedarse en el tablero. `split-window` no lo
-/// mueve por defecto, pero el default de tmux es lo que estamos afirmando, asi
-/// que se verifica ejecutando.
+/// `-d` es OBLIGATORIO y esta MEDIDO: sin el, tmux deja el foco en el pane
+/// nuevo. Se creia lo contrario (que `split-window` no movia el foco) y al
+/// ejecutarlo resulto ser falso — el tablero desaparecia de la vista justo
+/// cuando el usuario tiene que comprobar que la tarjeta se ha movido. El foco se
+/// queda donde estaba; para saltar al pane ya existe la tecla de siempre.
 ///
 /// Split en la ventana actual y no ventana nueva: el sentido de ckan es ver a
 /// Claude trabajando AL LADO del tablero; una ventana nueva esconderia el pane.
 pub fn split_pane(cwd: &str, cmd: &str) -> Option<String> {
-    let out = tmux(&["split-window", "-c", cwd, "-P", "-F", "#{pane_id}", cmd])?;
+    let out = tmux(&[
+        "split-window",
+        "-d",
+        "-c",
+        cwd,
+        "-P",
+        "-F",
+        "#{pane_id}",
+        cmd,
+    ])?;
     let id = out.trim();
     // tmux puede salir con exito y no imprimir nada si el formato no resuelve.
     // Un id vacio es peor que un fallo: se registraria como pane bueno y
