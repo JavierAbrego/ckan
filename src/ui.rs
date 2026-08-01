@@ -1177,6 +1177,12 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
     // descripcion es el caso MAS COMUN en Jira (es el estado por defecto), y es
     // justo cuando el usuario querra saber que la sesion va a arrancar sin
     // contexto escrito, mientras aun puede cancelar y rellenarla.
+    //
+    // Es DELIBERADAMENTE distinta de la fila `images` de mas abajo, que si se
+    // omite entera cuando no hay adjuntos: no adjuntar nada es lo normal y no
+    // cambia lo que la sesion va a saber, asi que anunciarlo seria ruido.
+    // Igualarlas "por simetria" romperia el test que exige ver `description
+    // none`. Si se cambia una, hay que decidir la otra a proposito.
     let desc = match crate::orchestrator::preview_description(&s.description) {
         Some(n) => {
             let mut t = crate::orchestrator::lines(n);

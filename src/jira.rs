@@ -283,6 +283,13 @@ struct Sink {
     /// Donde empieza el ultimo `---` puesto por un `rule`, si nada lo ha
     /// tapado ya. `None` en cuanto se escribe cualquier otra cosa detras.
     trailing_rule: Option<usize>,
+    /// Si lo que se esta acumulando es el CONTENIDO DE UN ITEM de lista.
+    ///
+    /// Solo cambia una cosa: una sublista se pega a su item en la linea
+    /// siguiente en vez de abrir bloque. Una lista suelta si separa del parrafo
+    /// anterior, pero una sublista separada de su propio item por una linea en
+    /// blanco se lee como una lista nueva, y a 80x24 gasta una linea por nivel.
+    in_list_item: bool,
 }
 
 impl Sink {
@@ -357,7 +364,21 @@ fn walk_adf(node: &serde_json::Value, out: &mut Sink) {
     match kind {
         // --- hojas de texto ---
         "text" => {
-            out.push(obj.get("text").and_then(|t| t.as_str()).unwrap_or(""));
+            let text = obj.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            // Un `text` con marca `link` LLEVA la url, y solo ahi: enlazar el
+            // diseno, el log o el PR dentro de una frase es como se escribe una
+            // descripcion normal en Jira, y quedarse con el ancla dejaria a la
+            // sesion leyendo "ver el diseno en Figma" sin forma de llegar a
+            // Figma. Es el mismo dato que `inlineCard` ya conserva, y perderlo
+            // aqui seria el descarte silencioso que este aplanador evita.
+            //
+            // Las demas marcas (`strong`, `em`, `code`) se siguen ignorando A
+            // PROPOSITO: solo son estilo, no llevan informacion que se pierda.
+            match link_href(obj) {
+                Some(href) if href == text => out.push(text),
+                Some(href) => out.push(&format!("[{}]({})", text, href)),
+                None => out.push(text),
+            }
             return;
         }
         "hardBreak" => {
@@ -432,10 +453,46 @@ fn walk_adf(node: &serde_json::Value, out: &mut Sink) {
                 .clamp(1, 6) as usize;
             format!("{} ", "#".repeat(level))
         }
-        "listItem" => "- ".to_string(),
         "blockquote" => "> ".to_string(),
         _ => String::new(),
     };
+
+    // Las listas se recorren AQUI y no por la recursion generica porque el
+    // marcador de cada item depende del PADRE: en una `orderedList` es su
+    // numero de orden, un dato que el `listItem` no tiene. Lo demas que cuelgue
+    // de una lista (ADF no lo hace hoy, pero manana puede) sigue cayendo en la
+    // recursion generica, asi que la regla nuclear no se toca.
+    if kind == "bulletList" || kind == "orderedList" {
+        let ordered = kind == "orderedList";
+        let mut inner = Sink::default();
+        let mut n = 0usize;
+        if let Some(items) = obj.get("content").and_then(|c| c.as_array()) {
+            for item in items {
+                let is_item =
+                    item.get("type").and_then(|t| t.as_str()) == Some("listItem");
+                if !is_item {
+                    walk_adf(item, &mut inner);
+                    continue;
+                }
+                n += 1;
+                let marker = if ordered {
+                    format!("{}. ", n)
+                } else {
+                    "- ".to_string()
+                };
+                push_list_item(item, &marker, &mut inner);
+            }
+        }
+        let inner = inner.finish();
+        let inner = inner.trim_matches('\n');
+        if !inner.is_empty() {
+            // Las listas son un bloque que contiene lineas; los items ya se
+            // separaron solos. Si la lista es hija de un item, `push_block` la
+            // pega a su padre sin hueco: ver `Sink::in_list_item`.
+            push_block(out, inner);
+        }
+        return;
+    }
 
     // El codigo se envuelve en vallas para que se vea que lo es: en un `.md` un
     // bloque sin marcar se confunde con prosa mal escrita.
@@ -463,16 +520,6 @@ fn walk_adf(node: &serde_json::Value, out: &mut Sink) {
         "paragraph" | "heading" | "blockquote" | "panel" => {
             push_block(out, &format!("{}{}", prefix, inner));
         }
-        // Un item de lista ocupa su LINEA, no un bloque: separarlos con una
-        // linea en blanco convertiria toda lista en una lista suelta.
-        "listItem" => {
-            push_line(out, &format!("{}{}", prefix, inner));
-        }
-        // Las listas son un bloque que contiene lineas; los items ya se
-        // separaron solos.
-        "bulletList" | "orderedList" => {
-            push_block(out, inner);
-        }
         // TODO LO DEMAS, conocido o no (`doc`, `table`, `mediaSingle`,
         // `expand`, y lo que Atlassian invente manana): se aporta lo que sus
         // hijos dieron, sin formato propio. Es la regla del doc: perder el
@@ -481,8 +528,82 @@ fn walk_adf(node: &serde_json::Value, out: &mut Sink) {
     }
 }
 
+/// Cuantos espacios se sangra cada nivel de lista anidada.
+///
+/// Dos y no cuatro: es lo que Markdown pide como minimo para que la sublista
+/// cuelgue de su padre, y a 80 columnas cada nivel que se gasta en sangria es
+/// texto que se envuelve.
+const LIST_INDENT: &str = "  ";
+
+/// Vuelca un `listItem` en `out` con su marcador delante.
+///
+/// La primera linea lleva el marcador ("- " o "3. ") y TODAS las demas se
+/// sangran: un item puede contener varios parrafos y una sublista entera, y sin
+/// sangrar lo que viene detras el hijo sale al mismo nivel que el padre y la
+/// jerarquia que el usuario escribio se pierde. El texto no se toca, solo se
+/// desplaza: esto es fidelidad, no contenido.
+fn push_list_item(item: &serde_json::Value, marker: &str, out: &mut Sink) {
+    let mut inner = Sink {
+        in_list_item: true,
+        ..Sink::default()
+    };
+    walk_adf(item.get("content").unwrap_or(&serde_json::Value::Null), &mut inner);
+    let inner = inner.finish();
+    let inner = inner.trim_matches('\n');
+    if inner.is_empty() {
+        // Un item que no aporto texto no aporta tampoco su marcador: un "- "
+        // suelto seria ruido que aparenta contenido.
+        return;
+    }
+
+    // Un item ocupa sus LINEAS, no un bloque: separar los items con una linea
+    // en blanco convertiria toda lista en una sucesion de listas de uno.
+    let mut rendered = String::with_capacity(inner.len() + marker.len());
+    for (i, line) in inner.lines().enumerate() {
+        if i > 0 {
+            rendered.push('\n');
+        }
+        if i == 0 {
+            rendered.push_str(marker);
+        } else if !line.is_empty() {
+            // Las lineas en blanco se quedan vacias: sangrarlas dejaria
+            // espacios al final que `normalize_text` quitaria de todas formas.
+            rendered.push_str(LIST_INDENT);
+        }
+        rendered.push_str(line);
+    }
+    push_line(out, &rendered);
+}
+
+/// La url de la marca `link` de un nodo `text`, si la lleva y no esta vacia.
+///
+/// Devuelve `None` tambien cuando el `href` falta o viene vacio: emitir
+/// `[texto]()` seria peor que el texto solo, porque aparenta un enlace que no
+/// lleva a ningun sitio. Sin `unwrap()`: todo el camino va por `.get()`, y un
+/// ADF con la forma cambiada degrada a solo-texto.
+fn link_href(obj: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    let marks = obj.get("marks")?.as_array()?;
+    marks
+        .iter()
+        .find(|m| m.get("type").and_then(|t| t.as_str()) == Some("link"))
+        .and_then(|m| m.get("attrs"))
+        .and_then(|a| a.get("href"))
+        .and_then(|h| h.as_str())
+        .filter(|h| !h.is_empty())
+}
+
 /// Anade `s` como bloque: separado del contenido previo por una linea en blanco.
+///
+/// DENTRO DE UN ITEM de lista no separa: se comporta como `push_line`. Un item
+/// puede llevar parrafos y una sublista, y la linea en blanco entre ellos rompe
+/// el item en pedazos que se leen como elementos sueltos —justo la jerarquia que
+/// esto existe para conservar—, ademas de gastar una linea por nivel a 80x24.
+/// Nada se pierde: el texto sigue entero, solo sin el hueco.
 fn push_block(out: &mut Sink, s: &str) {
+    if out.in_list_item {
+        push_line(out, s);
+        return;
+    }
     if !out.is_empty() && !out.ends_with("\n\n") {
         out.push(if out.ends_with("\n") { "\n" } else { "\n\n" });
     }
@@ -2197,6 +2318,78 @@ mod tests {
     }
 
     #[test]
+    fn a_link_inside_a_sentence_keeps_its_url() {
+        // EL caso corriente: enlazar el diseno, el log o el PR en medio de una
+        // frase. Con solo el ancla, la sesion lee "ver el diseno en Figma" y no
+        // tiene forma de llegar a Figma.
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[
+                {"type":"text","text":"Ver el diseno en "},
+                {"type":"text","text":"Figma","marks":[{"type":"link","attrs":{"href":"https://figma.test/abc123"}}]},
+                {"type":"text","text":" antes de empezar."}
+            ]}]}"#,
+        );
+        assert_eq!(
+            out,
+            "Ver el diseno en [Figma](https://figma.test/abc123) antes de empezar."
+        );
+    }
+
+    #[test]
+    fn a_link_whose_anchor_is_the_url_is_not_written_twice() {
+        // Lo que sale al PEGAR un enlace en el editor. "[url](url)" seria el
+        // doble de largo y no diria nada mas.
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[
+                {"type":"text","text":"https://figma.test/abc","marks":[{"type":"link","attrs":{"href":"https://figma.test/abc"}}]}
+            ]}]}"#,
+        );
+        assert_eq!(out, "https://figma.test/abc");
+    }
+
+    #[test]
+    fn a_link_without_a_usable_href_degrades_to_the_text_alone() {
+        // Ni `[texto]()` ni corchetes huerfanos: un enlace que no lleva a
+        // ningun sitio aparenta mas de lo que hay.
+        for attrs in [r#"{}"#, r#"{"href":""}"#] {
+            let out = flat(&format!(
+                r#"{{"type":"doc","content":[{{"type":"paragraph","content":[
+                    {{"type":"text","text":"Figma","marks":[{{"type":"link","attrs":{}}}]}}
+                ]}}]}}"#,
+                attrs
+            ));
+            assert_eq!(out, "Figma", "attrs {}", attrs);
+        }
+    }
+
+    #[test]
+    fn the_style_marks_are_still_ignored_and_only_the_link_is_rendered() {
+        // SONDA DE CONTROL de la decision: `strong`/`em`/`code` son estilo y no
+        // llevan informacion que se pierda, asi que no se convierten. Pero un
+        // `link` que viaja JUNTO a ellos si tiene que salir.
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[
+                {"type":"text","text":"en negrita","marks":[{"type":"strong"}]},
+                {"type":"text","text":" y "},
+                {"type":"text","text":"el PR","marks":[{"type":"strong"},{"type":"link","attrs":{"href":"https://gh.test/1"}}]}
+            ]}]}"#,
+        );
+        assert_eq!(out, "en negrita y [el PR](https://gh.test/1)");
+        assert!(!out.contains("**"), "{}", out);
+    }
+
+    #[test]
+    fn a_link_with_non_ascii_text_and_url_survives_whole() {
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[
+                {"type":"text","text":"設計は "},
+                {"type":"text","text":"ここ","marks":[{"type":"link","attrs":{"href":"https://figma.test/日本"}}]}
+            ]}]}"#,
+        );
+        assert_eq!(out, "設計は [ここ](https://figma.test/日本)");
+    }
+
+    #[test]
     fn headings_and_lists_survive_as_markdown() {
         // Es por esto que el fichero es `.md` y no `.txt`.
         let out = flat(
@@ -2215,14 +2408,78 @@ mod tests {
     }
 
     #[test]
-    fn an_ordered_list_flattens_too() {
+    fn an_ordered_list_is_numbered_and_not_bulleted() {
+        // Una lista ordenada dice el ORDEN: "el paso 2 falla" no se puede
+        // escribir si todos los pasos salen con el mismo guion.
         let out = flat(
             r#"{"type":"doc","content":[{"type":"orderedList","content":[
                 {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"uno"}]}]},
-                {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"dos"}]}]}
+                {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"dos"}]}]},
+                {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"tres"}]}]}
             ]}]}"#,
         );
-        assert_eq!(out, "- uno\n- dos");
+        assert_eq!(out, "1. uno\n2. dos\n3. tres");
+        // La numeracion es de verdad y no un "1." repetido.
+        assert!(!out.contains("- uno"), "{}", out);
+    }
+
+    #[test]
+    fn a_nested_list_keeps_the_hierarchy_the_user_wrote() {
+        // Sin sangrar, el hijo sale al mismo nivel que el padre y "iPhone" pasa
+        // de ser un caso de "Movil" a ser un apartado propio.
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"bulletList","content":[
+                {"type":"listItem","content":[
+                    {"type":"paragraph","content":[{"type":"text","text":"Movil"}]},
+                    {"type":"bulletList","content":[
+                        {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"iPhone: falla"}]}]},
+                        {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"Android: OK"}]}]}
+                    ]}
+                ]},
+                {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"Escritorio"}]}]}
+            ]}]}"#,
+        );
+        assert_eq!(
+            out,
+            "- Movil\n  - iPhone: falla\n  - Android: OK\n- Escritorio"
+        );
+    }
+
+    #[test]
+    fn a_list_item_with_several_blocks_keeps_them_all_under_its_marker() {
+        // Un item puede llevar mas de un bloque. Se pegan sin linea en blanco
+        // (ver `push_block`), pero NO se pierde ninguno ni se sale del item.
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"bulletList","content":[
+                {"type":"listItem","content":[
+                    {"type":"paragraph","content":[{"type":"text","text":"Reproducir"}]},
+                    {"type":"codeBlock","content":[{"type":"text","text":"cargo test"}]}
+                ]}
+            ]}]}"#,
+        );
+        assert_eq!(out, "- Reproducir\n  ```\n  cargo test\n  ```");
+    }
+
+    #[test]
+    fn a_list_nested_inside_a_list_item_restarts_its_own_numbering() {
+        // Cada lista cuenta sus PROPIOS items: si el contador fuera del
+        // recorrido entero, la sublista seguiria numerando desde el padre.
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"orderedList","content":[
+                {"type":"listItem","content":[
+                    {"type":"paragraph","content":[{"type":"text","text":"Preparar"}]},
+                    {"type":"orderedList","content":[
+                        {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"abrir"}]}]},
+                        {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"cerrar"}]}]}
+                    ]}
+                ]},
+                {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"Ejecutar"}]}]}
+            ]}]}"#,
+        );
+        assert_eq!(
+            out,
+            "1. Preparar\n  1. abrir\n  2. cerrar\n2. Ejecutar"
+        );
     }
 
     #[test]
