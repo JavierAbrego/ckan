@@ -873,7 +873,10 @@ const JIRA_HELP: &str = "\
    Each card shows the story key, its real Jira state and
    the state of the pane working on it (working / waiting
    for you / needs you). 'no pane yet' means no session is
-   on that story — press s to open one.
+   on that story — press s to open one. On a card already
+   in progress the same case reads 'no pane · s restarts'
+   in yellow, because there it is not the normal start but
+   a session that went away.
 
    The pane of a story is looked up in the registry ckan
    writes when it opens it, so it is exact. For panes you
