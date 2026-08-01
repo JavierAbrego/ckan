@@ -375,6 +375,10 @@ fn walk_adf(node: &serde_json::Value, out: &mut Sink) {
             // Las demas marcas (`strong`, `em`, `code`) se siguen ignorando A
             // PROPOSITO: solo son estilo, no llevan informacion que se pierda.
             match link_href(obj) {
+                // Ancla vacia: la url sola, por el mismo motivo que el href
+                // vacio degrada al texto solo. `[](url)` es una etiqueta hueca
+                // que no se lee, y aqui la informacion que importa es la url.
+                Some(href) if text.is_empty() => out.push(href),
                 Some(href) if href == text => out.push(text),
                 Some(href) => out.push(&format!("[{}]({})", text, href)),
                 None => out.push(text),
@@ -2360,6 +2364,21 @@ mod tests {
             ));
             assert_eq!(out, "Figma", "attrs {}", attrs);
         }
+    }
+
+    #[test]
+    fn a_link_with_an_empty_anchor_degrades_to_the_url_alone() {
+        // El espejo del test de arriba: alli falta el href, aqui falta el
+        // ancla. `[](url)` es la misma forma vacia, y la url es lo que hay que
+        // conservar.
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[
+                {"type":"text","text":"Ver ","marks":[]},
+                {"type":"text","text":"","marks":[{"type":"link","attrs":{"href":"https://x.test"}}]}
+            ]}]}"#,
+        );
+        assert_eq!(out, "Ver https://x.test");
+        assert!(!out.contains("[]"), "{}", out);
     }
 
     #[test]
