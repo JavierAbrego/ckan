@@ -339,6 +339,22 @@ impl Assignments {
         self.items.iter().find(|a| a.story_key == key)
     }
 
+    /// La asignacion que atiende un pane, si la hay.
+    ///
+    /// Es la busqueda INVERSA de `for_story` y existe porque el modo continuous
+    /// trabaja con `pane_id` —es lo unico que tmux le da— mientras que comentar
+    /// en Jira necesita la clave de la story. Sin este puente habria que
+    /// deducirla del titulo del pane, que es justo la heuristica fragil que el
+    /// registro existe para no usar.
+    ///
+    /// Devuelve `Option` y no un valor por defecto a proposito: una senal de un
+    /// pane SIN asignacion (el usuario activo continuous sobre una sesion suya,
+    /// o la entrada se podo) es un caso legitimo, y quien pregunta tiene que
+    /// poder no comentar en vez de comentar en la story equivocada.
+    pub fn for_pane(&self, pane_id: &str) -> Option<&Assignment> {
+        self.items.iter().find(|a| a.pane_id == pane_id)
+    }
+
     /// Registra una asignacion, sustituyendo la que hubiera para esa story.
     ///
     /// Se sustituye y no se acumula: una story tiene un pane. Si el anterior
@@ -519,6 +535,32 @@ mod tests {
         a.set(assignment("RM-9", "%20"));
         assert_eq!(a.items.len(), 1);
         assert_eq!(a.for_story("RM-9").map(|x| x.pane_id.as_str()), Some("%20"));
+    }
+
+    #[test]
+    fn a_pane_finds_its_story_and_an_unknown_one_finds_nothing() {
+        // La busqueda que hace posible comentar: el modo continuous solo tiene
+        // el `pane_id`, y para comentar hace falta la clave. Un pane sin
+        // asignacion tiene que dar `None` y no un valor por defecto: comentar en
+        // "la primera story de la lista" seria comentar en la tarjeta de otro.
+        let mut a = Assignments::default();
+        a.set(assignment("RM-9", "%17"));
+        a.set(assignment("VT-3", "%18"));
+        assert_eq!(a.for_pane("%18").map(|x| x.story_key.as_str()), Some("VT-3"));
+        assert!(a.for_pane("%99").is_none());
+        assert!(a.for_pane("").is_none());
+    }
+
+    #[test]
+    fn looking_up_by_pane_is_the_exact_inverse_of_looking_up_by_story() {
+        // Las dos busquedas tienen que dar la MISMA entrada: si divergieran, un
+        // bloqueo detectado en un pane se comentaria en una story distinta de la
+        // que la tarjeta dice estar atendiendo.
+        let mut a = Assignments::default();
+        a.set(assignment("RM-9", "%17"));
+        let by_story = a.for_story("RM-9").expect("esta");
+        let by_pane = a.for_pane("%17").expect("esta");
+        assert_eq!(by_story, by_pane);
     }
 
     #[test]
