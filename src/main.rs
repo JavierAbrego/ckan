@@ -524,6 +524,15 @@ fn on_jira_board_key(app: &mut App, k: KeyEvent) {
         // directorios y mover tarjetas en Jira" es como se dispara algo sin
         // querer. Aqui solo se PREPARA: nada se crea hasta confirmar.
         KeyCode::Char('s') => app.start_selected(),
+        // `c` de continuous, la MISMA tecla que en el tablero de tmux y con el
+        // mismo significado. NO se reutiliza `s`: `s` arranca la story, y juntar
+        // "arrancar" con "empezar a teclear en tu sesion" en una tecla es como se
+        // dispara sin querer lo segundo queriendo lo primero.
+        //
+        // Sin confirmacion, al reves que `s`: activar continuous no crea nada, no
+        // toca Jira y se apaga con la misma tecla. La confirmacion se guarda para
+        // lo irreversible.
+        KeyCode::Char('c') => app.toggle_continuous(),
         _ => {}
     }
 }

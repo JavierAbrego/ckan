@@ -743,6 +743,21 @@ fn status_color(col: Col) -> Color {
 /// le haria abrir un segundo pane sobre el mismo worktree.
 fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Span<'static>> {
     let mut out = vec![bar(sel, color), Span::raw(" ")];
+    // Mismo distintivo que en el tablero de tmux, y a proposito el MISMO simbolo:
+    // es el mismo modo sobre el mismo pane, visto desde otra tarjeta. Inventar
+    // aqui otra marca haria creer que son dos cosas distintas.
+    //
+    // Va DELANTE del estado del pane y no detras: el estado ya se lleva el `loc`
+    // detras, y colgar la marca al final la dejaria fuera de la tarjeta en cuanto
+    // la sub-columna se estrecha, que es lo normal a 80 columnas.
+    if continuous_here(app, key) {
+        out.push(Span::styled(
+            "⟳ ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     match app.pane_for_story(key) {
         StoryPane::Marked(p) if app.store.is_blocked(&p.id) => out.push(Span::styled(
             "⚑ needs you",
@@ -800,6 +815,26 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
     out
 }
 
+/// Si la sesion que atiende a una story tiene el modo continuous encendido.
+///
+/// Pregunta por el pane y no por la story porque el modo se guarda por
+/// `pane_id`: es el pane el que recibe los nudges, y la tarjeta solo es desde
+/// donde se mira. Un pane `Silent` cuenta igual que uno con marca — el modo esta
+/// encendido aunque todavia no sepamos que hace la sesion — y por eso se resuelve
+/// contra el registro y no contra la lista de panes con marca.
+fn continuous_here(app: &App, key: &str) -> bool {
+    match app.pane_for_story(key) {
+        StoryPane::Marked(p) => app.store.is_continuous(&p.id),
+        StoryPane::Silent | StoryPane::None => match &app.source {
+            Source::Jira(j) => j
+                .assignments
+                .for_story(key)
+                .is_some_and(|a| app.store.is_continuous(&a.pane_id)),
+            Source::Tmux => false,
+        },
+    }
+}
+
 /// "1 project" / "3 projects". Mismo criterio que el "1 story" de
 /// `--jira-check`: un plural mal puesto resta credibilidad a lo demas.
 pub fn projects(n: usize) -> String {
@@ -815,7 +850,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     // [e]dit ahi seria decirle al usuario que puede hacer cosas que no puede.
     let keys = match (&app.mode, &app.source) {
         (Mode::Board, Source::Tmux) => "[←→↑↓] nav  [J/K] move swimlane  [1-9] assign  [n]ew [e]dit [d]el  [y] copy  [s] send  [c]ontinuous  [enter] jump  [R] rename  [?] help  [q] quit",
-        (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [s] start story  [r] reload from Jira  [?] help  [q] quit",
+        (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [s] start story  [c]ontinuous  [r] reload  [?] help  [q] quit",
         _ => "[esc] cancel",
     };
     let line = Line::from(vec![
@@ -843,6 +878,7 @@ const JIRA_HELP: &str = "\
                it switches column (TODO / IN PROGRESS / WAITING)
    ↑  ↓        move up/down within the card column
    s           start the selected story
+   c           keep its session going (continuous mode)
    r           reload the stories from Jira
    q           quit
 
@@ -877,6 +913,40 @@ const JIRA_HELP: &str = "\
    move. Starting the same story twice reuses its worktree
    and its pane instead of opening a second one.
 
+ CONTINUOUS MODE
+   c turns it on for the session behind the selected card,
+   marked ⟳ on the card. While it is on, every time that
+   session stops and waits, ckan types 'continua' + Enter
+   for it, so the story moves on unattended. c again turns
+   it off; it asks nothing first, because it creates
+   nothing and touches nothing in Jira.
+
+   It is never on by default. Starting a story opens the
+   session and stops there: ckan does not type into your
+   sessions unless you ask it to, story by story.
+
+   The session has two ways to end the mode, both by
+   writing a file under state/ckan/signals/ that ckan reads
+   on the next refresh. Finished: the mode goes off.
+   Blocked — it needs a credential, a decision, something
+   only you can give — and then the block reaches the card:
+
+     · the mode goes off, since 'continua' unblocks nothing
+     · the card is flagged ⚑ needs you
+     · the card moves to Blocked / Impediment / On Hold,
+       whichever your project offers
+     · one comment is written on it, prefixed 'ckan · ',
+       saying what the session needs
+
+   Only ONE comment per block, not one per refresh. If your
+   project has no blocked state the card stays where it is
+   and the comment is written anyway: the message on the
+   status bar says which of the two happened, so a card
+   that did not move is never a silent surprise.
+
+   Press c again once you have unblocked it: turning the
+   mode back on clears the flag and hands back the wheel.
+
  COLUMNS
    The headers are generic on purpose. A column groups
    several Jira states, and each project has its own
@@ -899,11 +969,12 @@ const JIRA_HELP: &str = "\
  CARDS
    Each card shows the story key, its real Jira state and
    the state of the pane working on it (working / waiting
-   for you / needs you). 'no pane yet' means no session is
-   on that story — press s to open one. On a card already
-   in progress the same case reads 'no pane · s restarts'
-   in yellow, because there it is not the normal start but
-   a session that went away.
+   for you / needs you), with ⟳ in front when continuous
+   mode is on for that session. 'no pane yet' means no
+   session is on that story — press s to open one. On a
+   card already in progress the same case reads
+   'no pane · s restarts' in yellow, because there it is
+   not the normal start but a session that went away.
 
    The pane of a story is looked up in the registry ckan
    writes when it opens it, so it is exact. For panes you

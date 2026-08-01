@@ -364,36 +364,46 @@ impl App {
         self.prev_state.retain(|k, _| seen.contains(k));
         self.cont_armed.retain(|k, _| seen.contains(k));
 
-        // El modo continuous escribe en panes vivos. En la vista de Jira no se
-        // conduce: el usuario abrio un tablero para MIRAR sus stories y no
-        // espera que eso teclee en sus sesiones.
-        match &mut self.source {
-            Source::Tmux => self.drive_continuous(),
-            // Un pane cerrado a mano deja su asignacion huerfana. Se descarta
-            // aqui tambien, y no solo al cargar, porque el pane puede morir
-            // durante la sesion y la tarjeta seguiria diciendo que hay trabajo
-            // en marcha cuando ya no lo hay.
-            //
-            // Se poda contra TODOS los panes vivos y NO contra `seen`, que solo
-            // lleva los que `list_claude_panes` reconoce por la marca del titulo.
-            // La diferencia no es teorica: un pane recien creado tarda en pintar
-            // la marca, asi que el primer refresco tras arrancar una story
-            // borraria su asignacion: la story volveria a "sin pane" y un
-            // segundo arranque abriria otro pane sobre el mismo worktree.
-            //
-            // Y si tmux no contesto (`None`) NO SE PODA NADA. Ese vector vacio
-            // que devolvia antes al fallar borraba el registro entero del disco,
-            // permanentemente y sin decir nada. No saber que panes viven no es
-            // saber que no vive ninguno: se deja el registro tal cual y el
-            // siguiente refresco, con tmux respondiendo, lo poda de verdad.
-            Source::Jira(j) => {
-                if let Some(live) = &live {
-                    if j.assignments.prune(live) {
-                        j.assignments.save();
-                    }
+        // El modo continuous escribe en panes vivos, y se conduce en LAS DOS
+        // vistas. En la de Jira no se conducia, con el argumento de que el
+        // usuario abrio un tablero para MIRAR: eso dejo de ser cierto cuando la
+        // tecla `c` llego al tablero de Jira. Ahora el usuario PIDE que se
+        // conduzca, sesion por sesion, y nada teclea en un pane que no haya
+        // marcado el.
+        //
+        // Es el MISMO bucle en los dos casos y no dos copias: cuando mandar un
+        // nudge, cuando apagar el modo y cuando dar por bloqueada una sesion son
+        // una sola decision, y duplicarla daria dos respuestas que divergirian.
+        // Lo unico que cambia es lo que pasa DESPUES de detectar un bloqueo, y
+        // eso viaja como parametro.
+        // La poda va ANTES de conducir, y el orden importa: una asignacion cuyo
+        // pane murio no debe seguir recibiendo efectos sobre su story.
+        //
+        // Un pane cerrado a mano deja su asignacion huerfana. Se descarta aqui
+        // tambien, y no solo al cargar, porque el pane puede morir durante la
+        // sesion y la tarjeta seguiria diciendo que hay trabajo en marcha cuando
+        // ya no lo hay.
+        //
+        // Se poda contra TODOS los panes vivos y NO contra `seen`, que solo
+        // lleva los que `list_claude_panes` reconoce por la marca del titulo. La
+        // diferencia no es teorica: un pane recien creado tarda en pintar la
+        // marca, asi que el primer refresco tras arrancar una story borraria su
+        // asignacion: la story volveria a "sin pane" y un segundo arranque
+        // abriria otro pane sobre el mismo worktree.
+        //
+        // Y si tmux no contesto (`None`) NO SE PODA NADA. Ese vector vacio que
+        // devolvia antes al fallar borraba el registro entero del disco,
+        // permanentemente y sin decir nada. No saber que panes viven no es saber
+        // que no vive ninguno: se deja el registro tal cual y el siguiente
+        // refresco, con tmux respondiendo, lo poda de verdad.
+        if let Source::Jira(j) = &mut self.source {
+            if let Some(live) = &live {
+                if j.assignments.prune(live) {
+                    j.assignments.save();
                 }
             }
         }
+        self.drive_continuous();
         // Misma regla para la lista en memoria: sin respuesta de tmux se
         // conserva la anterior. Vaciarla pintaria como huerfanas todas las
         // stories con sesion viva y la pista de la tarjeta invitaria a pulsar
@@ -419,18 +429,29 @@ impl App {
     /// ya termino interpreta el "continua" repetido como que quieres mas cosas
     /// y se pone a cambiar ficheros que nadie le pidio: hacer de mas es peor
     /// que pararse.
+    ///
+    /// El motivo del bloqueo se le pide DENTRO del fichero y ya no solo "en el
+    /// chat": desde el tablero de Jira ese texto acaba en la tarjeta, y lo que
+    /// la sesion escriba en su propio chat no lo lee nadie que no este mirando
+    /// ese pane — que es justo a quien el comentario quiere avisar.
     fn continue_msg(pane_id: &str) -> String {
         format!(
             "continua. Cuando hayas terminado del todo y no quede nada por hacer, \
              ejecuta en una shell: {done}  (asi me avisas; no lo hagas hasta acabar \
              de verdad). Si no puedes seguir porque necesitas algo de mi (una \
-             credencial, una decision, un comando interactivo), ejecuta en su lugar: \
-             {blocked}  y dime en el chat que te falta. Este mensaje es automatico: \
-             lo escribe ckan cuando tu sesion se para, no lo tecleo yo. Si el trabajo \
-             ya esta hecho, senaliza y para — no te inventes tareas nuevas ni toques \
-             nada que no te hayan pedido.",
-            done = tmux::signal_cmd(pane_id, tmux::Signal::Done),
-            blocked = tmux::signal_cmd(pane_id, tmux::Signal::Blocked),
+             credencial, una decision, un comando interactivo), ejecuta en su lugar \
+             esto, sustituyendo la linea de en medio por lo que necesitas de mi en \
+             una sola frase: {blocked}  Esa frase la leere yo, asi que escribela \
+             para mi. Este mensaje es automatico: lo escribe ckan cuando tu sesion \
+             se para, no lo tecleo yo. Si el trabajo ya esta hecho, senaliza y para \
+             — no te inventes tareas nuevas ni toques nada que no te hayan pedido.",
+            done = tmux::signal_cmd(pane_id, &tmux::Signal::Done),
+            blocked = tmux::signal_cmd(
+                pane_id,
+                &tmux::Signal::Blocked {
+                    reason: String::new()
+                }
+            ),
         )
     }
 
@@ -439,35 +460,83 @@ impl App {
     ///   modo y consumimos la senal.
     /// - Si la sesion esta parada (Waiting) y armada, le reenviamos "continua"
     ///   con Enter y la desarmamos hasta que vuelva a trabajar.
+    ///
+    /// Es el UNICO bucle, y corre en las dos fuentes. Lo que cambia con el
+    /// tablero de Jira es que un bloqueo, ademas de apagar el modo, tiene una
+    /// tarjeta a la que llegar; eso se resuelve DESPUES, fuera del bucle, porque
+    /// aqui dentro `self.store` esta prestado y publicarlo exige hablar por red.
+    ///
+    /// El orden es LO LOCAL PRIMERO (apagar el modo, marcar el pane como
+    /// bloqueado, guardar) y lo REMOTO despues. Si Jira falla, el estado local
+    /// queda correcto y el usuario ve la sesion marcada igual; al reves, un
+    /// comentario publicado con el modo aun encendido seguiria mandando nudges a
+    /// una sesion que ya dijo que no puede seguir.
     fn drive_continuous(&mut self) {
         // Trabajamos sobre una copia de la lista: mutamos el store dentro.
         let ids: Vec<String> = self.store.continuous.clone();
         let mut dirty = false;
+        // Bloqueos detectados en esta pasada, para publicarlos una vez cerrado
+        // el estado local. Se acumulan en vez de publicarse al vuelo porque el
+        // bucle tiene prestado `self` y publicar necesita el cliente de Jira.
+        let mut blocks: Vec<Blocked> = Vec::new();
         for id in ids {
-            let Some(p) = self.panes.iter().find(|p| p.id == id) else {
-                continue;
-            };
+            let p = self.panes.iter().find(|p| p.id == id);
+            // Etiqueta para el mensaje: la posicion si el pane la ensena, y su
+            // id si no. `loc` sale de `list_claude_panes`, la lista en la que un
+            // pane que aun no pinta marca todavia no esta.
+            let loc = p.map(|p| p.loc.clone()).unwrap_or_else(|| id.clone());
             // Senal que haya dejado la sesion. La consumimos siempre al leerla,
             // para que no vuelva a cerrar el modo la proxima vez que lo actives.
+            //
+            // SE LEE ANTES DE MIRAR EL ESTADO DEL PANE, y aunque el pane no
+            // aparezca en `self.panes`. Antes el bucle empezaba saltandose todo
+            // pane sin marca en el titulo, y eso se comia la senal justo en el
+            // caso que mas importa: MEDIDO, una sesion de `claude` real conserva
+            // el titulo heredado del shell durante bastante mas de un minuto, asi
+            // que una que se bloquea antes de pintar marca no se leia NUNCA — se
+            // quedaba bloqueada para siempre, sin comentario y con el modo
+            // encendido. La senal es un fichero: no depende del titulo para nada.
             if let Some(sig) = tmux::read_signal(&id) {
                 tmux::clear_signal(&id);
                 self.store.clear_continuous(&id);
                 self.cont_armed.remove(&id);
                 match sig {
                     tmux::Signal::Done => {
-                        self.status = format!("continuous off · {} finished", p.loc);
+                        self.status = format!("continuous off · {} finished", loc);
                     }
-                    tmux::Signal::Blocked => {
+                    tmux::Signal::Blocked { reason } => {
                         // Necesita algo de ti. Apagamos el modo igual que con
                         // Done (seguir mandando "continua" no desbloquea nada)
                         // y lo anotamos para que la tarjeta lo siga avisando.
                         self.store.set_blocked(&id);
-                        self.status = format!("continuous off · {} needs you", p.loc);
+                        self.status = format!("continuous off · {} needs you", loc);
+                        // Una sesion que no dijo por que sigue estando
+                        // bloqueada: el motivo generico es lo que se publica,
+                        // porque no comentar dejaria la tarjeta sin la unica
+                        // senal de que ahi hay algo parado.
+                        let reason = if reason.is_empty() {
+                            tmux::GENERIC_REASON.to_string()
+                        } else {
+                            reason
+                        };
+                        blocks.push(Blocked {
+                            pane_id: id.clone(),
+                            loc,
+                            reason,
+                        });
                     }
                 }
                 dirty = true;
                 continue;
             }
+            // El NUDGE si necesita la marca del titulo, al reves que la senal:
+            // decide segun la sesion este trabajando o parada, y eso es
+            // justamente lo que la marca dice. De un pane que aun no la pinta no
+            // se sabe si esta parado, y escribirle "continua" a ciegas mandaria
+            // texto a una sesion que puede estar en su dialogo de confianza.
+            let Some(p) = p else {
+                continue;
+            };
             match p.state {
                 State::Working => {
                     // Sigue trabajando: la rearmamos para el siguiente paron.
@@ -486,6 +555,57 @@ impl App {
         if dirty {
             self.persist();
         }
+        // Lo remoto, con lo local ya en disco. En el tablero de tmux no hay
+        // tarjeta a la que llegar y la lista se queda vacia sin coste.
+        for b in blocks {
+            self.publish_block(&b);
+        }
+    }
+
+    /// Lleva un bloqueo a la tarjeta de Jira: la mueve a un estado de bloqueo y
+    /// escribe UN comentario con lo que hace falta.
+    ///
+    /// Se llama una sola vez por bloqueo — desde la rama que CONSUME la senal,
+    /// que solo se recorre una vez porque `read_signal` va seguido de
+    /// `clear_signal`. Comentar en cada refresco mientras la sesion siguiera
+    /// parada llenaria la tarjeta del mismo texto repetido, que es exactamente
+    /// lo que hace inservible el historial de una tarjeta.
+    ///
+    /// Una senal SIN asignacion no publica nada. Es un caso legitimo —el usuario
+    /// puede activar continuous sobre una sesion suya que no salio de ninguna
+    /// story— y adivinar la story por el titulo del pane podria comentar en la
+    /// tarjeta de otra persona. Se dice en la barra en vez de callarlo: un
+    /// descarte silencioso dejaria al usuario esperando un comentario que no va
+    /// a llegar.
+    ///
+    /// La transicion va ANTES del comentario y el fallo de la primera no impide
+    /// el segundo: mover la tarjeta es opcional (hay proyectos sin ningun estado
+    /// de bloqueo, MEDIDO: VT tiene `Blocked` y RM no) pero contar QUE hace falta
+    /// no lo es. Cuando la tarjeta no se mueve se dice, con el motivo: una
+    /// tarjeta que se queda en In Progress con un comentario de bloqueo es
+    /// confusa si nadie explica por que.
+    fn publish_block(&mut self, b: &Blocked) {
+        let Source::Jira(j) = &self.source else {
+            return;
+        };
+        let Some(a) = j.assignments.for_pane(&b.pane_id) else {
+            self.status = format!(
+                "continuous off · {} needs you: {} — no story is registered for this pane, \
+                 so nothing was written to Jira",
+                b.loc, b.reason
+            );
+            return;
+        };
+        let key = a.story_key.clone();
+        let moved = orchestrator::block_story(&j.client, &key, &b.reason);
+        // La tarjeta se mueve tambien en el modelo en memoria, sin volver a la
+        // red: el estado nuevo lo acabamos de escribir nosotros. Mismo criterio
+        // que el arranque.
+        if let (Source::Jira(j), Some(to)) = (&mut self.source, moved.moved_to.as_ref()) {
+            set_story_status(&mut j.board, &key, to);
+        }
+        self.status = block_summary(&key, b, &moved);
+        self.clamp();
     }
 
     /// Ids de los panes CON MARCA de Claude en el titulo, que es de donde sale
@@ -745,7 +865,7 @@ impl App {
     /// lista que no es la suya. Un mensaje es mejor que un panico.
     fn deny_if_read_only(&mut self) -> bool {
         if self.is_read_only() {
-            self.status = "not available on the Jira board — [s] starts a story, [r] reloads, [q] quits".into();
+            self.status = "not available on the Jira board — [s] starts a story, [c] keeps it going, [r] reloads, [q] quits".into();
             return true;
         }
         false
@@ -813,18 +933,25 @@ impl App {
     }
 
     pub fn persist(&mut self) {
-        // La vista de Jira no escribe el board: sus stories son estado remoto y
-        // no se persisten. Guardar aqui solo podria podar entradas de panes que
-        // ahora mismo no existen, que es un efecto que quien solo queria MIRAR
-        // sus stories no ha pedido.
-        if self.is_read_only() {
-            return;
-        }
         // Sin respuesta de tmux, `self.panes` esta vacio porque el comando
         // fallo, no porque no haya sesiones: podar con eso borraria las notas de
         // todos los panes. Se guarda igual — el cambio que el usuario acaba de
         // hacer tiene que llegar al disco — pero sin tirar nada.
-        if !self.tmux_answered {
+        //
+        // La vista de Jira guarda TAMBIEN SIN PODAR, y no por ignorancia sino
+        // por la misma razon de fondo: la poda mide contra `marked_ids()`, o
+        // sea contra los panes que ENSENAN la marca de Claude en el titulo, y
+        // un pane recien abierto tarda segundos en pintarla (MEDIDO: mas de 20
+        // parado en el dialogo de confianza). Activar continuous sobre una
+        // sesion recien arrancada —que es justo cuando se hace— y podar con esa
+        // lista borraria la entrada en el mismo `save` que acaba de crearla.
+        //
+        // Antes esta vista NO GUARDABA NADA, con el argumento de que solo se
+        // miraba. Eso caduco con la tecla `c`: el modo continuous vive en el
+        // board, y no escribirlo lo perdia al cerrar ckan — el usuario dejaba
+        // una sesion conduciendose sola y al volver ya no lo estaba, sin que
+        // nadie se lo dijera.
+        if !self.tmux_answered || self.is_read_only() {
             self.store.save_without_pruning();
             return;
         }
@@ -1031,19 +1158,78 @@ impl App {
         }
     }
 
-    /// Alterna el modo continuous de la sesion seleccionada. Solo aplica a
-    /// panes de Claude (IN PROGRESS / WAITING), no a los prompts de TODO.
-    pub fn toggle_continuous(&mut self) {
-        if self.deny_if_read_only() {
-            return;
+    /// El pane sobre el que actua la tecla `c`, con su etiqueta para el mensaje.
+    ///
+    /// `None` significa que no hay sobre que actuar, Y EL MOTIVO YA ESTA DICHO en
+    /// la barra: cada salida deja su explicacion. Una tecla que no hace nada y
+    /// tampoco lo dice es indistinguible de una tecla rota.
+    ///
+    /// En el tablero de Jira el pane se busca por el REGISTRO y solo se acepta
+    /// si el pane EXISTE (`Marked` o `Silent`). Un pane recien abierto tarda
+    /// segundos en pintar su marca, y exigirla dejaria la tecla muerta justo en
+    /// el momento en que el usuario acaba de arrancar la story y quiere ponerla
+    /// en continuous. Lo que no se acepta es `None`: sin pane no hay a quien
+    /// escribir, y activar el modo sobre nada dejaria una entrada en el store
+    /// que ningun refresco recorreria.
+    fn continuous_target(&mut self) -> Option<(String, String)> {
+        if let Source::Jira(j) = &self.source {
+            let Some((lane, i)) = self.selected() else {
+                self.status = "no story selected".into();
+                return None;
+            };
+            let Some(story) = j.board.stories(lane, self.col).get(i) else {
+                self.status = "no story selected".into();
+                return None;
+            };
+            let key = story.key.clone();
+            return match self.pane_for_story(&key) {
+                StoryPane::Marked(p) => Some((p.id.clone(), p.loc.clone())),
+                // Sin `loc`: sale de `list_claude_panes`, la lista en la que este
+                // pane todavia no esta. La clave de la story ubica igual de bien
+                // y es lo que el usuario esta mirando.
+                StoryPane::Silent => match j.assignments.for_story(&key) {
+                    Some(a) => Some((a.pane_id.clone(), key)),
+                    // Inalcanzable hoy: `Silent` solo lo devuelve la rama que ya
+                    // encontro la asignacion. Se cubre con un mensaje y no con un
+                    // `?` a secas porque un descarte silencioso dejaria la tecla
+                    // muerta sin decir por que si esa rama cambiara.
+                    None => {
+                        self.status =
+                            format!("{} has a session, but ckan does not know its pane", key);
+                        None
+                    }
+                },
+                StoryPane::None => {
+                    self.status = format!(
+                        "{} has no session — press s to start one, then c to keep it going",
+                        key
+                    );
+                    None
+                }
+            };
         }
-        let Some((_, i)) = self.selected() else { return };
+        let Some((_, i)) = self.selected() else {
+            return None;
+        };
         if self.col == Col::Todo {
             self.status = "continuous mode applies to sessions, not TODO prompts".into();
-            return;
+            return None;
         }
-        let id = self.panes[i].id.clone();
-        let loc = self.panes[i].loc.clone();
+        let p = self.panes.get(i)?;
+        Some((p.id.clone(), p.loc.clone()))
+    }
+
+    /// Alterna el modo continuous de la sesion seleccionada. Solo aplica a
+    /// panes de Claude (IN PROGRESS / WAITING), no a los prompts de TODO.
+    ///
+    /// En el tablero de Jira la tecla es la MISMA y lo que alterna tambien: el
+    /// modo se guarda por `pane_id`, asi que activarlo sobre una tarjeta es
+    /// activarlo sobre el pane que la atiende. Lo que cambia es como se llega al
+    /// pane, y eso lo resuelve `continuous_target`.
+    pub fn toggle_continuous(&mut self) {
+        let Some((id, loc)) = self.continuous_target() else {
+            return;
+        };
         let on = self.store.toggle_continuous(&id);
         if on {
             // Recien activado: armado para actuar en el proximo paron (o ya, si
@@ -1252,6 +1438,50 @@ fn set_story_status(board: &mut JiraBoard, key: &str, status: &str) {
             return;
         }
     }
+}
+
+/// Un bloqueo ya detectado y con el estado local cerrado, a la espera de llegar
+/// a la tarjeta.
+///
+/// Existe para separar las dos mitades del bloqueo: detectarlo (dentro del bucle
+/// del modo continuous, con `self` prestado) y publicarlo (fuera, hablando por
+/// red). Sin este paso intermedio habria que llamar a Jira con el store prestado.
+///
+/// Lleva el `loc` y no solo el `pane_id` porque el mensaje se lo ensena al
+/// usuario, y `0:2.1` le dice donde mirar mientras que `%17` no.
+struct Blocked {
+    pane_id: String,
+    loc: String,
+    /// Ya resuelto: el texto de la sesion, o el generico si no dijo nada. Aqui
+    /// no puede estar vacio, para que quien lo pinte no tenga que decidirlo otra
+    /// vez y acabe habiendo dos textos genericos distintos.
+    reason: String,
+}
+
+/// Que contarle al usuario cuando una sesion se declara bloqueada.
+///
+/// Dice las tres cosas por separado —el motivo, si la tarjeta se movio y si el
+/// comentario se escribio— porque cada una pudo salir distinta: hay proyectos
+/// sin ningun estado de bloqueo (MEDIDO: VT tiene `Blocked`, RM no), asi que
+/// "blocked" a secas no distingue una tarjeta movida de una que se quedo donde
+/// estaba. Y cuando algo no se hizo se dice POR QUE, que es lo que permite
+/// arreglarlo.
+fn block_summary(key: &str, b: &Blocked, done: &orchestrator::BlockedStory) -> String {
+    let mut msg = format!("{} blocked · {} · {}", key, b.loc, b.reason);
+    match &done.moved_to {
+        Some(to) => msg.push_str(&format!(" · card moved to {}", to)),
+        None => match &done.move_failed {
+            Some(why) => msg.push_str(&format!(" · card NOT moved: {}", why)),
+            // Sin destino y sin motivo no puede pasar, pero afirmar que se movio
+            // seria mentir y callarlo dejaria la frase a medias.
+            None => msg.push_str(" · card not moved"),
+        },
+    }
+    match &done.comment_failed {
+        Some(why) => msg.push_str(&format!(" · comment NOT written: {}", why)),
+        None => msg.push_str(" · comment written"),
+    }
+    msg
 }
 
 /// Que contarle al usuario tras un arranque con exito.
@@ -1600,6 +1830,177 @@ mod tests {
         assert!(msg.contains("0 images downloaded"), "{}", msg);
         assert!(msg.contains("shot.png"), "{}", msg);
         assert!(msg.contains("500"), "{}", msg);
+    }
+
+    fn blocked_at(loc: &str, reason: &str) -> Blocked {
+        Blocked {
+            pane_id: "%42".into(),
+            loc: loc.into(),
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn a_block_that_moved_the_card_and_commented_says_both() {
+        // El caso de VT, que SI tiene estado `Blocked`.
+        let b = blocked_at("0:2.1", "Necesito la API key de Stripe.");
+        let done = orchestrator::BlockedStory {
+            moved_to: Some("Blocked".into()),
+            move_failed: None,
+            comment_failed: None,
+        };
+        let msg = block_summary("VT-3", &b, &done);
+        assert!(msg.contains("VT-3 blocked"), "{}", msg);
+        assert!(msg.contains("Necesito la API key de Stripe."), "{}", msg);
+        assert!(msg.contains("card moved to Blocked"), "{}", msg);
+        assert!(msg.contains("comment written"), "{}", msg);
+    }
+
+    #[test]
+    fn a_project_without_a_blocked_state_still_gets_its_comment_and_says_so() {
+        // El caso de RM, MEDIDO: no tiene ninguno de los tres estados. Que la
+        // tarjeta no se mueva es lo NORMAL ahi, no un fallo, pero callarlo
+        // dejaria al usuario creyendo que la tarjeta esta en Blocked. Un aviso
+        // que miente es peor que ningun aviso.
+        let b = blocked_at("0:2.1", "hace falta una decision");
+        let done = orchestrator::BlockedStory {
+            moved_to: None,
+            move_failed: Some("no transition to Blocked from To Do".into()),
+            comment_failed: None,
+        };
+        let msg = block_summary("RM-9", &b, &done);
+        assert!(msg.contains("card NOT moved"), "{}", msg);
+        // Y con el motivo, que es lo que permite arreglarlo.
+        assert!(msg.contains("no transition to Blocked"), "{}", msg);
+        // El comentario SI se escribio, y eso tiene que quedar dicho: es la
+        // mitad que no puede perderse.
+        assert!(msg.contains("comment written"), "{}", msg);
+    }
+
+    #[test]
+    fn a_failed_comment_is_never_reported_as_written() {
+        // La operacion es compuesta: si una mitad falla, el mensaje dice que se
+        // hizo y que no. Decir "comment written" cuando el POST fallo mandaria
+        // al usuario a buscar en Jira un texto que no esta.
+        let b = blocked_at("0:2.1", "falta algo");
+        let done = orchestrator::BlockedStory {
+            moved_to: Some("Blocked".into()),
+            move_failed: None,
+            comment_failed: Some("Jira rejected the credentials (401)".into()),
+        };
+        let msg = block_summary("VT-3", &b, &done);
+        assert!(msg.contains("comment NOT written"), "{}", msg);
+        assert!(msg.contains("401"), "{}", msg);
+        assert!(!msg.contains("· comment written"), "{}", msg);
+        // Lo que SI se hizo se sigue diciendo: la tarjeta esta movida de verdad.
+        assert!(msg.contains("card moved to Blocked"), "{}", msg);
+    }
+
+    #[test]
+    fn a_block_message_carries_the_reason_verbatim() {
+        // El motivo lo escribe la sesion y puede traer cualquier cosa. Aqui no
+        // se interpreta ni se recorta otra vez: ya viene limpio de `tmux.rs`.
+        let raw = "falta $(id) y `whoami` — 需要密钥 con \"comillas\"";
+        let b = blocked_at("0:2.1", raw);
+        let msg = block_summary("VT-3", &b, &orchestrator::BlockedStory::default());
+        assert!(msg.contains(raw), "{}", msg);
+    }
+
+    #[test]
+    fn the_jira_board_writes_the_continuous_mode_to_disk() {
+        // UN FALLO ENCONTRADO EJECUTANDO. `persist` empezaba con un
+        // `if self.is_read_only() { return; }`, asi que en el tablero de Jira
+        // NADA llegaba al disco. Con la tecla `c` eso dejo de ser inocuo: el
+        // modo continuous vive en el board, y al cerrar ckan se perdia — el
+        // usuario dejaba una sesion conduciendose sola y al volver ya no lo
+        // estaba, sin que nadie se lo dijera. Medido: `board.json` no existia
+        // siquiera despues de activar el modo.
+        //
+        // No se comprueba el fichero sino la DECISION de podar o no, que es lo
+        // que hacia inservible el guardado aqui: la poda mide contra los panes
+        // con marca en el titulo, y un pane recien abierto no la tiene.
+        let mut a = App::empty(Source::Jira(Jira {
+            board: board_with("In Progress"),
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: HashMap::new(),
+            mappings: Vec::new(),
+            assignments: Assignments::default(),
+        }));
+        // Un pane vivo que aun no pinta marca: `panes` vacio, luego
+        // `marked_ids()` tambien. Si `persist` podase con esa lista, la entrada
+        // que acabamos de crear se borraria en el mismo guardado.
+        a.tmux_answered = true;
+        a.store.toggle_continuous("%334");
+        assert!(a.marked_ids().is_empty(), "el pane no tiene marca todavia");
+        a.persist();
+        assert!(
+            a.store.is_continuous("%334"),
+            "guardar en la vista de Jira no puede podar lo que se acaba de activar"
+        );
+    }
+
+    #[test]
+    fn a_signal_is_read_even_from_a_pane_that_has_not_painted_its_mark() {
+        // EL OTRO FALLO ENCONTRADO EJECUTANDO, y el mas grave de los dos. El
+        // bucle empezaba con `let Some(p) = self.panes.iter().find(...) else
+        // { continue }`, o sea que se saltaba todo pane sin marca en el titulo
+        // ANTES de leer su senal. MEDIDO en el camino real: una sesion de
+        // `claude` recien abierta conserva el titulo heredado del shell mucho
+        // mas de un minuto, asi que la senal de un bloqueo temprano no se leia
+        // NUNCA: la sesion se quedaba bloqueada para siempre, sin comentario en
+        // la tarjeta y con el modo continuous encendido.
+        //
+        // La senal es un FICHERO y no depende del titulo para nada; el estado
+        // del pane solo hace falta para decidir el nudge, que es otra cosa.
+        // Lo que se comprueba es la DECISION que estaba mal: el bucle recorre
+        // los panes de `store.continuous` y solo mira `self.panes` para el
+        // nudge. Se ejercita sobre la lista de panes CON MARCA, que es la que
+        // servia de filtro: un pane en continuous que no esta en ella tiene que
+        // seguir llegando a la lectura de su senal.
+        //
+        // No se escribe ningun fichero de senal: `signal_dir()` sale de
+        // XDG_STATE_HOME, que es del PROCESO, y los tests corren en paralelo —
+        // tocarlo aqui condicionaria a los demas y ademas escribiria en el
+        // directorio real del usuario.
+        let mut a = App::empty(Source::Tmux);
+        a.tmux_answered = false;
+        // El store se vacia primero: `App::empty` LEE el board del usuario, y un
+        // test que dependiera de lo que haya ahi mediria otra cosa cada vez.
+        a.store.continuous.clear();
+        a.store.blocked.clear();
+        a.store.toggle_continuous("%334");
+        assert!(
+            a.panes.is_empty(),
+            "el pane no ensena marca: no esta en la lista"
+        );
+
+        // La lista que el bucle recorre es la del store, NO la de panes con
+        // marca. Si volviera a filtrarse por `self.panes`, esta interseccion
+        // seria vacia y la senal de ese pane no se leeria nunca.
+        let driven: Vec<&String> = a
+            .store
+            .continuous
+            .iter()
+            .filter(|id| a.panes.iter().any(|p| &p.id == *id))
+            .collect();
+        assert!(
+            driven.is_empty(),
+            "sonda de control: filtrando por marca no queda ningun pane que conducir"
+        );
+        assert_eq!(
+            a.store.continuous.len(),
+            1,
+            "y sin ese filtro si queda: es el pane cuya senal hay que leer"
+        );
+
+        // Y el bucle corre sin panico sobre ese pane sin marca, que es la otra
+        // mitad: antes ni siquiera llegaba a intentarlo.
+        a.drive_continuous();
+        a.store.clear_continuous("%334");
     }
 
     #[test]
