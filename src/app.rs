@@ -8,6 +8,15 @@ use crate::tmux::{self, Pane, State};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// Columnas utiles de la barra de estado. Mismo numero que mide `block_summary`
+/// en sus pruebas: el `Paragraph` de `draw_status` no hace wrap, asi que lo que
+/// pase de aqui no se ve.
+///
+/// Al principio del modulo y no junto a su primer uso: es el supuesto sobre el
+/// tamano de la pantalla del que dependen TODOS los mensajes de este fichero, y
+/// a media pagina no lo encontraba quien iba a escribir el siguiente.
+const STATUS_COLS: usize = 78;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Col {
     Todo = 0,
@@ -199,7 +208,12 @@ pub struct App {
     /// si el pane EXISTE. Confundirlas es justo el fallo que documenta el
     /// doc-comment de `tmux::list_pane_ids`: un pane recien creado, parado en el
     /// dialogo de confianza, conserva el titulo del shell mas de 20 segundos.
-    live_panes: Vec<String>,
+    ///
+    /// `pub(crate)` por lo mismo que `App::empty`: es lo que distingue un pane
+    /// `Silent` de uno muerto, asi que sin ella las pruebas de pintado de
+    /// `ui.rs` no pueden construir el caso que se quiere medir. Solo la escribe
+    /// `refresh`.
+    pub(crate) live_panes: Vec<String>,
     /// Si tmux contesto en el ultimo refresco.
     ///
     /// Se guarda porque `persist` PODA el board (notas, lanes, continuous,
@@ -263,7 +277,11 @@ impl App {
         a
     }
 
-    fn empty(source: Source) -> App {
+    /// `pub(crate)` y no privada porque las pruebas de PINTADO de `ui.rs`
+    /// necesitan un `App` de verdad: sin el tendrian que fabricar el estado a
+    /// mano, y eso probaria el dibujado sin atravesar el camino que lo produce.
+    /// No la usa nada de produccion fuera de este modulo.
+    pub(crate) fn empty(source: Source) -> App {
         App {
             source,
             store: Store::load(),
@@ -1384,6 +1402,10 @@ impl App {
         let Some((id, loc)) = self.continuous_target() else {
             return;
         };
+        // Si estaba avisada, ANTES de limpiar el flag: es lo que distingue
+        // "reactivar una story bloqueada" —la que hay que devolver a Jira— de
+        // "reactivar una que solo tenia el modo apagado".
+        let was_blocked = self.store.is_blocked(&id);
         let on = self.store.toggle_continuous(&id);
         if on {
             // Recien activado: armado para actuar en el proximo paron (o ya, si
@@ -1394,13 +1416,100 @@ impl App {
             // apague el modo nada mas encenderlo.
             self.store.clear_blocked(&id);
             tmux::clear_signal(&id);
-            self.cont_armed.insert(id, true);
+            self.cont_armed.insert(id.clone(), true);
             self.status = format!("continuous ON · {} — I'll keep it going", loc);
+            // Y la tarjeta vuelve al estado de trabajo. Es lo que cierra la
+            // simetria: bloquear la mueve, asi que desbloquear la mueve. Solo
+            // cuando ckan mismo la habia avisado, que es cuando pudo moverla.
+            if was_blocked {
+                self.unblock_card(&id, &loc);
+            }
         } else {
             self.cont_armed.remove(&id);
             self.status = format!("continuous off · {}", loc);
         }
         self.persist();
+    }
+
+    /// Devuelve a In Progress la tarjeta de la sesion que se acaba de reactivar,
+    /// y lo cuenta en la barra.
+    ///
+    /// Solo en el tablero de Jira y solo con asignacion: sin story no hay
+    /// tarjeta que mover, y eso no es un fallo — el usuario puede tener
+    /// continuous sobre una sesion suya que no salio de ninguna story. Ahi el
+    /// mensaje de "continuous ON" que ya se escribio es toda la verdad.
+    ///
+    /// ESCRIBE en `self.status` encima de ese mensaje, y a proposito: el usuario
+    /// acaba de pulsar UNA tecla, asi que hay un solo evento del que hablar y lo
+    /// que ckan HIZO en Jira es la parte que no puede quedarse sin decir. El
+    /// "continuous ON" se conserva delante en TODOS los desenlaces: es lo que el
+    /// usuario acaba de pedir con la tecla, y perderlo por contar lo de Jira
+    /// dejaria sin confirmar la accion misma.
+    ///
+    /// BLOQUEA el bucle mientras habla con la red, y a diferencia del arranque
+    /// (`s`) no deja un aviso antes: son dos peticiones —el GET de transiciones
+    /// y el POST— que MEDIDAS contra Atlassian tardan unos 0,3 s cada una, o sea
+    /// medio segundo largo. El arranque se partio en dos fases porque ademas
+    /// baja adjuntos, clona un worktree y abre un pane, que son SEGUNDOS; aqui
+    /// esa reestructuracion costaria mas de lo que arregla. Es una contrapartida
+    /// aceptada a sabiendas, no un descuido: si algun dia se le anaden pasos a
+    /// esta ruta, hay que partirla como se partio `s`.
+    fn unblock_card(&mut self, pane_id: &str, loc: &str) {
+        let Source::Jira(j) = &self.source else {
+            return;
+        };
+        let Some(a) = j.assignments.for_pane(pane_id) else {
+            return;
+        };
+        let key = a.story_key.clone();
+        // El estado que el tablero tiene de la tarjeta: es el guardian de que
+        // solo se mueva lo que esta bloqueado. Ver `orchestrator::unblock_story`.
+        //
+        // Que la story NO este en el tablero se DICE en vez de callarse: la
+        // tarjeta puede haber acabado en un estado terminal, o su proyecto puede
+        // haber fallado al cargar, y en los dos casos ckan acaba de quitarle el
+        // aviso a algo que en Jira sigue como estuviera. Un descarte silencioso
+        // aqui dejaria al usuario creyendo que la tarjeta volvio.
+        let Some(status) = story_status(&j.board, &key) else {
+            self.status = format!(
+                "continuous ON · {} · {} is not on the board — press r",
+                loc, key
+            );
+            return;
+        };
+        let done = orchestrator::unblock_story(&j.client, &key, &status);
+        match done {
+            orchestrator::Unblocked::Moved(to) => {
+                self.status = format!("continuous ON · {} · {} moved to {}", loc, key, to);
+                // La tarjeta cambia de columna, asi que el tablero se recoloca y
+                // la seleccion la sigue: fue UNA accion del usuario sobre ESTA
+                // story, y lo siguiente que hara sera actuar otra vez sobre ella.
+                self.land_card(&key, Some(&to), true);
+            }
+            // Ya la habia movido el usuario a mano: no se toca, y se dice, para
+            // que no parezca que ckan hizo algo que no hizo.
+            orchestrator::Unblocked::NotBlocked => {
+                self.status = format!("continuous ON · {} · {} was not blocked", loc, key);
+            }
+            // No hay salto disponible: NO se inventa un estado. Mismo criterio y
+            // misma frase corta de tamano fijo que en `block_summary`, decidida
+            // con el error aun tipado en el orchestrator.
+            orchestrator::Unblocked::NoTransition => {
+                self.status = format!(
+                    "continuous ON · {} · {} NOT moved (no transition) — move it yourself",
+                    loc, key
+                );
+            }
+            // Una averia de verdad. No se disfraza de la anterior, y el texto
+            // del error NO se interpola: mide cientos de columnas para las 78 de
+            // la barra, y lo accionable es que la tarjeta sigue en Blocked.
+            orchestrator::Unblocked::Failed(_) => {
+                self.status = format!(
+                    "continuous ON · {} · {} still Blocked (move failed)",
+                    loc, key
+                );
+            }
+        }
     }
 
     pub fn start_rename(&mut self) {
@@ -1569,6 +1678,23 @@ impl App {
 /// Se mueve la story de columna a mano en vez de recalcular el tablero entero:
 /// `ProjectLane::new` agrupa al construirse, asi que reordenar exige sacarla de
 /// donde esta y volver a meterla.
+/// El estado que el tablero tiene de una story, buscandola por CLAVE en todas
+/// las lanes y columnas.
+///
+/// `None` si la story no esta en el tablero: puede haberla movido alguien a un
+/// estado terminal, o venir de un proyecto que ya no se carga. Quien pregunta
+/// decide que hacer con eso; aqui no se inventa un estado por defecto, porque
+/// cualquiera que se eligiera acabaria decidiendo si se mueve una tarjeta.
+fn story_status(board: &JiraBoard, key: &str) -> Option<String> {
+    board
+        .lanes
+        .iter()
+        .flat_map(|l| l.cols.iter())
+        .flat_map(|c| c.iter())
+        .find(|s| s.key == key)
+        .map(|s| s.status.clone())
+}
+
 fn set_story_status(board: &mut JiraBoard, key: &str, status: &str) {
     for lane in &mut board.lanes {
         for c in 0..lane.cols.len() {
@@ -1653,6 +1779,12 @@ struct Blocked {
 /// donde queda algo. Ahi el detalle del fallo vale mas que repetir un motivo que
 /// el usuario acaba de leer en el pane, asi que ocupa el hueco del final —el de
 /// longitud libre— en su lugar. Solo uno de los dos puede ir ahi.
+///
+/// Esa excepcion tiene a su vez UNA excepcion, y por la misma aritmetica de
+/// siempre: cuando el servidor contesta 2xx sin escribir nada (`comment_
+/// rejected`), el error mide 223 columnas y de el solo cabrian las 17 primeras
+/// —la url—, o sea que el usuario leeria "NOT commented" y ni una palabra de que
+/// hacer. Ese caso lleva frase corta igual que el movimiento fallido.
 fn block_summary(key: &str, b: &Blocked, done: &orchestrator::BlockedStory) -> String {
     let mut msg = format!("{} blocked · {}", key, b.loc);
     match &done.moved_to {
@@ -1665,9 +1797,18 @@ fn block_summary(key: &str, b: &Blocked, done: &orchestrator::BlockedStory) -> S
         None => msg.push_str(" · NOT moved (move failed)"),
     }
     match &done.comment_failed {
-        // El unico texto libre que se interpola, y va AL FINAL: ver arriba. Lo
-        // que se pierde por detras es el motivo, que el usuario tiene delante en
-        // el pane; lo que se salva es por que no hay nada en la tarjeta.
+        // El servidor contesto 2xx pero no escribio nada (MEDIDO: token
+        // caducado => 200 + la pagina de login). Frase corta y de tamano fijo
+        // por el mismo motivo que la del movimiento: el error entero mide 223
+        // columnas y de el solo se veria la url. La causa la decide
+        // `comment_rejected`, con el error aun tipado en el orchestrator, y no
+        // se afirma para el otro caso: culpar al token de un corte de red seria
+        // un aviso que miente.
+        Some(_) if done.comment_rejected => msg.push_str(" · NOT commented (check token)"),
+        // Cualquier otro fallo. Aqui el error SI se interpola entero, y va AL
+        // FINAL: ver arriba. Lo que se pierde por detras es el motivo, que el
+        // usuario tiene delante en el pane; lo que se salva es por que no hay
+        // nada en la tarjeta.
         Some(why) => msg.push_str(&format!(" · NOT commented · {}", why)),
         None => {
             msg.push_str(" · commented");
@@ -1701,11 +1842,6 @@ enum Kind {
     /// echar en falta ahi.
     NoJira,
 }
-
-/// Columnas utiles de la barra de estado. Mismo numero que mide `block_summary`
-/// en sus pruebas: el `Paragraph` de `draw_status` no hace wrap, asi que lo que
-/// pase de aqui no se ve.
-const STATUS_COLS: usize = 78;
 
 /// Singular o plural segun el recuento. Existe porque el agregado cuenta varias
 /// poblaciones y cualquiera de ellas puede valer uno: `1 story blocked · … · 1
@@ -2401,6 +2537,7 @@ mod tests {
             move_failed: None,
             no_blocked_state: false,
             comment_failed: None,
+            comment_rejected: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("VT-3 blocked"), "{}", msg);
@@ -2421,6 +2558,7 @@ mod tests {
             move_failed: Some(real_transition_error()),
             no_blocked_state: true,
             comment_failed: None,
+            comment_rejected: false,
         };
         let msg = block_summary("RM-9", &b, &done);
         assert!(msg.contains("not moved"), "{}", msg);
@@ -2442,6 +2580,7 @@ mod tests {
             move_failed: None,
             no_blocked_state: false,
             comment_failed: Some("Jira rejected the credentials (401)".into()),
+            comment_rejected: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("NOT commented"), "{}", msg);
@@ -2461,6 +2600,130 @@ mod tests {
             head.chars().count(),
             head
         );
+    }
+
+    #[test]
+    fn the_board_status_of_a_story_is_found_wherever_its_column_is() {
+        // `story_status` es el GUARDIAN de la vuelta desde Blocked: decide si
+        // `c` mueve la tarjeta o la deja donde esta. Si no encontrara la story
+        // en la columna WAITING —que es justo donde la deja el bloqueo— nunca
+        // se moveria ninguna.
+        let mut board = board_with("In Progress");
+        assert_eq!(story_status(&board, "RM-9").as_deref(), Some("In Progress"));
+        assert_eq!(story_status(&board, "RM-12").as_deref(), Some("To Do"));
+        // Y despues del bloqueo, con la tarjeta ya en WAITING.
+        set_story_status(&mut board, "RM-9", "Blocked");
+        assert_eq!(story_status(&board, "RM-9").as_deref(), Some("Blocked"));
+        // Lo que no esta en el tablero no se inventa: quien pregunta decide.
+        assert_eq!(story_status(&board, "RM-999"), None);
+    }
+
+    #[test]
+    fn a_card_the_block_moved_is_one_the_unblock_would_move_back() {
+        // El enganche entre las dos mitades, medido de punta a punta sobre el
+        // MISMO tablero: lo que `set_story_status` escribe al bloquear tiene
+        // que ser lo que el guardian de la vuelta reconoce. Si los dos lados
+        // usaran nombres distintos, la tarjeta se quedaria en Blocked para
+        // siempre y nadie sabria por que.
+        for target in ["Blocked", "Impediment", "On Hold"] {
+            let mut board = board_with("In Progress");
+            set_story_status(&mut board, "RM-9", target);
+            let status = story_status(&board, "RM-9").expect("la story sigue en el tablero");
+            assert!(
+                orchestrator::is_blocked_state(&status),
+                "{} se pinta pero no se reconoce para volver",
+                target
+            );
+        }
+        // Sonda de control: una tarjeta que el usuario movio a mano NO se
+        // arrastra. Sin esto, un guardian que dijera "si" a todo pasaria.
+        let mut board = board_with("In Progress");
+        set_story_status(&mut board, "RM-9", "In Review");
+        let status = story_status(&board, "RM-9").expect("la story sigue en el tablero");
+        assert!(!orchestrator::is_blocked_state(&status));
+    }
+
+    #[test]
+    fn what_the_unblock_did_is_said_before_anything_of_free_length() {
+        // Los cuatro desenlaces de la vuelta caben a 80x24. No hay ningun campo
+        // de longitud libre aqui a proposito: el error de una transicion mide
+        // cientos de columnas (ver `real_transition_error`) y puesto detras se
+        // llevaria por delante el "still Blocked", que es lo accionable.
+        let loc = "0:2.1";
+        let key = "RM-1234";
+        for msg in [
+            format!("continuous ON · {} · {} moved to In Progress", loc, key),
+            format!("continuous ON · {} · {} was not blocked", loc, key),
+            format!(
+                "continuous ON · {} · {} NOT moved (no transition) — move it yourself",
+                loc, key
+            ),
+            format!("continuous ON · {} · {} still Blocked (move failed)", loc, key),
+            format!(
+                "continuous ON · {} · {} is not on the board — press r",
+                loc, key
+            ),
+        ] {
+            assert!(
+                msg.chars().count() <= STATUS_COLS,
+                "{} columnas: {}",
+                msg.chars().count(),
+                msg
+            );
+            // Lo que el usuario pidio se confirma SIEMPRE, y va delante: contar
+            // lo de Jira no puede costar la confirmacion de la tecla.
+            assert!(msg.starts_with("continuous ON"), "{}", msg);
+            // Y la tarjeta se nombra, para que se sepa de cual se habla.
+            assert!(msg.contains(key), "{}", msg);
+        }
+    }
+
+    #[test]
+    fn a_comment_the_server_never_wrote_is_reported_with_what_to_check() {
+        // EL DEFECTO DE LA RONDA 7, visto desde la barra. Con el token caducado
+        // Atlassian devuelve 200 y la pagina de login; `add_comment` lo detecta
+        // ahora y devuelve `BadResponse`, y aqui se comprueba que el usuario lo
+        // LEE — que era la otra mitad: un `commented` falso dejaba el bloqueo
+        // sin rastro en ninguna parte.
+        let b = blocked_at("0:2.1", "falta la API key de Stripe");
+        let done = orchestrator::BlockedStory {
+            moved_to: Some("Blocked".into()),
+            move_failed: None,
+            no_blocked_state: false,
+            comment_failed: Some(real_bad_response_error()),
+            comment_rejected: true,
+        };
+        let msg = block_summary("VT-3", &b, &done);
+        assert!(msg.contains("NOT commented"), "{}", msg);
+        assert!(!msg.contains("· commented ·"), "{}", msg);
+        // La causa, que es lo accionable: el token, no la red.
+        assert!(msg.contains("check token"), "{}", msg);
+        // El error entero NO se interpola: mide 223 columnas y de el solo se
+        // veria la url. Ver el doc de `block_summary`.
+        assert!(!msg.contains("http"), "the url must not be dumped: {}", msg);
+        // Y el mensaje ENTERO cabe a 80x24 con el `loc` que MIDE tmux para un
+        // pane corriente. No se afirma que quepa SIEMPRE: `loc` es de longitud
+        // libre (una ventana con nombre largo lo estira), y lo que la frase
+        // corta garantiza es que la causa va pegada al veredicto en vez de
+        // detras de 223 columnas de error.
+        assert!(
+            msg.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            msg.chars().count(),
+            msg
+        );
+    }
+
+    /// El `BadResponse` TAL Y COMO LO PRODUCE `jira.rs` con la pagina de login,
+    /// no un literal corto inventado aqui: el tamano es lo que se esta midiendo.
+    fn real_bad_response_error() -> String {
+        crate::jira::JiraError::BadResponse {
+            url: "https://revoluciontech.atlassian.net/rest/api/3/issue/VT-3/comment".into(),
+            source: "the answer was not JSON, so the comment was NOT written. \
+Check that [jira].token is still valid (expected value at line 1 column 1)"
+                .into(),
+        }
+        .to_string()
     }
 
     #[test]
@@ -2517,6 +2780,7 @@ mod tests {
             move_failed: Some(real_transition_error()),
             no_blocked_state: true,
             comment_failed: None,
+            comment_rejected: false,
         };
         let msg = block_summary("RM-9", &b, &done);
         // TODO lo que ckan hizo cabe en la barra, incluido el comentario: se
@@ -2555,6 +2819,7 @@ mod tests {
             move_failed: Some("could not reach Jira: timed out".into()),
             no_blocked_state: false,
             comment_failed: None,
+            comment_rejected: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("NOT moved"), "{}", msg);

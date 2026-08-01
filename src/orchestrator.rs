@@ -1059,6 +1059,16 @@ pub struct BlockedStory {
     pub no_blocked_state: bool,
     /// Por que no se pudo comentar. `None` es que quedo escrito.
     pub comment_failed: Option<String>,
+    /// Si el fallo al comentar fue "el servidor contesto 2xx con algo que no es
+    /// el comentario" (MEDIDO: token caducado => 200 + la pagina de login).
+    ///
+    /// Se guarda APARTE por el mismo motivo que `no_blocked_state`, y decidido
+    /// en el mismo sitio y de la misma forma: con el error TIPADO, aqui, donde
+    /// todavia se conoce. El texto de `comment_failed` mide 223 columnas para
+    /// las 78 de la barra, asi que de el solo se veria la url; la frase corta
+    /// que la barra si puede pintar tiene que decir la causa, y afirmar "check
+    /// the token" ante un corte de red seria un aviso que miente.
+    pub comment_rejected: bool,
 }
 
 /// Lleva un bloqueo a la tarjeta: la mueve a un estado de bloqueo y comenta lo
@@ -1093,6 +1103,11 @@ pub fn block_story(client: &JiraClient, key: &str, reason: &str) -> BlockedStory
     // `add_comment`, que es quien tiene que garantizar que TODO lo que ckan
     // escribe lleve la firma, incluso lo que se escriba en el futuro.
     if let Err(e) = client.add_comment(key, &format!("blocked: {}", reason)) {
+        // Igual que arriba con el movimiento: "contesto que si pero no escribio
+        // nada" se separa de "no se pudo hablar" AQUI, con el error aun tipado.
+        // Son dos arreglos distintos —revisar el token contra revisar la red— y
+        // la barra solo tiene sitio para nombrar uno.
+        out.comment_rejected = matches!(e, JiraError::BadResponse { .. });
         out.comment_failed = Some(e.to_string());
     }
     out
@@ -1128,6 +1143,77 @@ fn move_to_blocked(client: &JiraClient, key: &str) -> Result<String, JiraError> 
             .to_string(),
         available: Vec::new(),
     }))
+}
+
+/// Si el nombre de un estado es uno de los de bloqueo.
+///
+/// Se compara con `normalize_status`, el mismo criterio con el que `jira_board`
+/// reparte las columnas: sin el, un `blocked` en minusculas o un ` Blocked ` con
+/// espacios no casaria y la tarjeta se quedaria donde esta sin que nadie lo
+/// entienda.
+pub fn is_blocked_state(status: &str) -> bool {
+    let name = crate::jira::normalize_status(status);
+    BLOCKED_STATES
+        .iter()
+        .any(|s| crate::jira::normalize_status(s) == name)
+}
+
+/// Lo que quedo hecho al devolver una tarjeta desde un estado de bloqueo.
+///
+/// Los cuatro casos son noticias distintas y por eso son un enum y no un
+/// `Result`: "no habia que moverla" NO es un fallo, y contarlo como tal haria
+/// que la barra avisara de una averia cada vez que el usuario reactiva una story
+/// que ya estaba trabajandose. Y "tu workflow no ofrece el salto" tampoco lo es:
+/// es el caso normal de un proyecto como RM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unblocked {
+    /// Estaba en un estado de bloqueo y volvio al de trabajo.
+    Moved(String),
+    /// No estaba bloqueada, asi que no se toco. Si el usuario ya la movio a
+    /// mano, `c` no puede arrastrarla: la tarjeta esta en el estado que su
+    /// dueno decidio.
+    NotBlocked,
+    /// Estaba bloqueada pero su workflow no ofrece ningun estado de desarrollo
+    /// desde ahi. NO se inventa un destino: se dice, con el mismo criterio que
+    /// `block_story`, para que el usuario sepa que esa la mueve el a mano.
+    NoTransition,
+    /// Se intento mover y algo se rompio de verdad (red, permisos). Lleva el
+    /// error ya formateado.
+    Failed(String),
+}
+
+/// Devuelve la tarjeta al estado de trabajo al reactivar continuous.
+///
+/// Existe por SIMETRIA, que es la decision de producto: si bloquear MUEVE la
+/// tarjeta, desbloquear tambien tiene que moverla. Media automatizacion es peor
+/// que ninguna, porque el usuario deja de saber que le toca a mano — y el
+/// tablero de Jira se llenaba de tarjetas en `Blocked` que ya no lo estaban,
+/// que es lo que ve el equipo que mira Jira y no ckan.
+///
+/// `status` es el estado que el tablero tiene de la tarjeta, y es el GUARDIAN:
+/// solo se mueve lo que esta en un estado de bloqueo. Si el usuario ya la movio
+/// a mano, no se toca. El dato no vuelve a pedirse a la red porque es el que
+/// ckan mismo escribio al bloquear (ver `App::land_card`); la contrapartida
+/// aceptada es que puede quedarse viejo si alguien la mueve en Jira despues del
+/// ultimo refresco, y entonces la transicion simplemente no estara disponible y
+/// se reporta como `NoTransition` — que sigue siendo la verdad.
+///
+/// El destino se resuelve contra la lista VIVA por `to.name`, igual que el
+/// arranque: los ids de transicion no son estables y cual esta disponible
+/// depende del estado actual.
+pub fn unblock_story(client: &JiraClient, key: &str, status: &str) -> Unblocked {
+    if !is_blocked_state(status) {
+        return Unblocked::NotBlocked;
+    }
+    match move_to_dev(client, key) {
+        Ok(to) => Unblocked::Moved(to),
+        // Mismo reparto que en `block_story` y decidido igual, con el error aun
+        // TIPADO: "tu workflow no ofrece ese salto" es una cosa que el usuario
+        // arregla en Jira, y "no se pudo hablar" es otra. Mirar la cadena por
+        // dentro para distinguirlas seria decidir con el texto.
+        Err(e) if matches!(e, JiraError::TransitionUnavailable { .. }) => Unblocked::NoTransition,
+        Err(e) => Unblocked::Failed(e.to_string()),
+    }
 }
 
 /// Como se nombra el destino antes de arrancar, para que la confirmacion diga a
@@ -2328,5 +2414,40 @@ mod tests {
         assert!(STORY_FILE.starts_with(&format!("{}/", CKAN_DIR)), "{}", STORY_FILE);
         assert!(ATTACHMENTS_DIR.starts_with(&format!("{}/", CKAN_DIR)), "{}", ATTACHMENTS_DIR);
     }
-}
 
+    #[test]
+    fn every_state_the_block_moves_to_is_one_the_unblock_recognises() {
+        // El guardian de `unblock_story` tiene que reconocer TODOS los destinos
+        // a los que el bloqueo pudo llevar la tarjeta. Si alguno se le
+        // escapara, la vuelta seria `NotBlocked` y la tarjeta se quedaria en
+        // ese estado para siempre: media automatizacion, que es justo lo que
+        // esta ronda existe para quitar.
+        for s in BLOCKED_STATES {
+            assert!(is_blocked_state(s), "{} no se reconoce como bloqueo", s);
+        }
+    }
+
+    #[test]
+    fn a_state_of_work_is_never_taken_for_a_block() {
+        // La otra mitad: sin esto, un guardian que dijera "si" a todo pasaria
+        // la prueba de arriba y `c` arrastraria una tarjeta que el usuario ya
+        // habia movido a mano.
+        for s in DEV_STATES {
+            assert!(!is_blocked_state(s), "{} no es un bloqueo", s);
+        }
+        assert!(!is_blocked_state("To Do"));
+        assert!(!is_blocked_state("In Review"));
+        assert!(!is_blocked_state("Done"));
+    }
+
+    #[test]
+    fn the_block_gate_folds_case_and_spacing_like_the_board_does() {
+        // El estado llega del tablero tal y como lo escribio Jira. Comparar la
+        // cadena cruda dejaria fuera un ` blocked ` y la tarjeta no volveria,
+        // sin que nadie pudiera entender por que.
+        assert!(is_blocked_state("blocked"));
+        assert!(is_blocked_state("  BLOCKED  "));
+        assert!(is_blocked_state("On  Hold"));
+    }
+
+}
