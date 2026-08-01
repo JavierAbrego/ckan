@@ -1,6 +1,6 @@
 //! Dibujado del tablero.
 
-use crate::app::{App, Col, Mode, Source, Start};
+use crate::app::{App, Col, Mode, Source, Start, StoryPane};
 use crate::store::{fmt_dur, now, N_LANES};
 use crate::tmux::State;
 use ratatui::prelude::*;
@@ -47,6 +47,11 @@ const STALE_SECS: u64 = 3600;
 const ORPHAN_MARK: &str = "· no pane";
 const ORPHAN_KEY: &str = " · s";
 const ORPHAN_TAIL: &str = " restarts";
+
+/// Marca de una sesion viva que aun no ha pintado estado en su titulo. Vive
+/// junto a la pista huerfana y por el mismo motivo: es el texto que sale en su
+/// lugar, y tiene que caber en la misma seccion estrecha.
+const SILENT_MARK: &str = "· session starting";
 
 /// Ancho de la seccion mas estrecha que llega a dibujarse, en columnas.
 ///
@@ -726,14 +731,19 @@ fn status_color(col: Col) -> Color {
 /// 80x24 y ckan vive dentro de tmux, donde los panes son estrechos. En `To Do`
 /// no tener pane es lo normal y no se dice nada: convertir el caso corriente en
 /// un aviso quitaria valor al aviso de verdad.
+///
+/// La pista SOLO sale con `StoryPane::None`, o sea cuando el pane no existe de
+/// verdad. Un pane vivo que aun no ha pintado marca (`Silent`) es el caso mas
+/// frecuente justo despues de arrancar, y decirle ahi al usuario que pulse `s`
+/// le haria abrir un segundo pane sobre el mismo worktree.
 fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Span<'static>> {
     let mut out = vec![bar(sel, color), Span::raw(" ")];
     match app.pane_for_story(key) {
-        Some(p) if app.store.is_blocked(&p.id) => out.push(Span::styled(
+        StoryPane::Marked(p) if app.store.is_blocked(&p.id) => out.push(Span::styled(
             "⚑ needs you",
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )),
-        Some(p) if p.state == State::Working => {
+        StoryPane::Marked(p) if p.state == State::Working => {
             out.push(Span::styled(
                 "⏳ working",
                 Style::default().fg(Color::Cyan),
@@ -743,7 +753,7 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
                 Style::default().fg(FAINT),
             ));
         }
-        Some(p) => {
+        StoryPane::Marked(p) => {
             out.push(Span::styled(
                 "✳ waiting for you",
                 Style::default().fg(Color::Green),
@@ -753,9 +763,21 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
                 Style::default().fg(FAINT),
             ));
         }
+        // El pane existe pero todavia no dice que hace. Se anuncia como sesion
+        // abierta y sin estado, que es la verdad: afirmar `working` o `waiting`
+        // aqui seria inventarse cual de los dos.
+        //
+        // No lleva `loc`: esa columna sale de `list_claude_panes`, que es
+        // precisamente la lista en la que este pane aun no esta. Poner el
+        // `pane_id` en su lugar no ayuda a nadie a llegar al pane y ademas
+        // gastaria las columnas que hacen que el texto quepa entero a 80.
+        StoryPane::Silent => out.push(Span::styled(
+            SILENT_MARK,
+            Style::default().fg(Color::Cyan),
+        )),
         // Sin pane y ya en desarrollo: la tarjeta esta huerfana y `s` la
         // re-arranca sin volver a mover nada en Jira.
-        None if dev => {
+        StoryPane::None if dev => {
             out.push(Span::styled(ORPHAN_MARK, Style::default().fg(Color::Yellow)));
             out.push(Span::styled(
                 ORPHAN_KEY,
@@ -765,7 +787,7 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
             ));
             out.push(Span::styled(ORPHAN_TAIL, Style::default().fg(Color::Yellow)));
         }
-        None => out.push(Span::styled(
+        StoryPane::None => out.push(Span::styled(
             "· no pane yet",
             Style::default().fg(FAINT),
         )),
@@ -1282,6 +1304,15 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
 mod tests {
     use super::*;
 
+    /// Lo que la pista ocupa EN COLUMNAS de terminal, que es la unidad en la que
+    /// se mide la seccion. Contar caracteres coincide hoy porque el texto es
+    /// ASCII mas `·`, pero traducirlo con un caracter CJK (2 columnas) dejaria
+    /// el test verde mientras la pista se corta en pantalla. `Span::width` es la
+    /// misma medida que usa ratatui al dibujar.
+    fn columns(text: &str) -> usize {
+        Span::raw(text).width()
+    }
+
     /// La pista de la tarjeta huerfana tiene que caber ENTERA en la seccion mas
     /// estrecha que dibujamos. Es la prueba que faltaba: el parrafo que la ayuda
     /// dedicaba a este mismo estado se truncaba a 80x24 y a 100x30, asi que no
@@ -1292,19 +1323,36 @@ mod tests {
         // 2 columnas se las come la barra lateral de la tarjeta y su espacio.
         let budget = NARROWEST_SECTION - 2;
         assert!(
-            hint.chars().count() <= budget,
-            "la pista mide {} y solo caben {}",
-            hint.chars().count(),
+            columns(&hint) <= budget,
+            "la pista mide {} columnas y solo caben {}",
+            columns(&hint),
             budget
         );
     }
 
-    /// Sonda de control de la prueba anterior: si la medida no estuviera
-    /// mirando, un texto obviamente largo tambien pasaria.
+    /// La marca de la sesion que aun no ha pintado estado sale en el MISMO sitio
+    /// que la pista huerfana, asi que tiene el mismo presupuesto.
+    #[test]
+    fn the_starting_session_mark_fits_in_the_narrowest_section() {
+        let budget = NARROWEST_SECTION - 2;
+        assert!(
+            columns(SILENT_MARK) <= budget,
+            "la marca mide {} columnas y solo caben {}",
+            columns(SILENT_MARK),
+            budget
+        );
+    }
+
+    /// Sonda de control de las dos pruebas anteriores: si la medida no estuviera
+    /// mirando, un texto que no cabe tambien pasaria. Va con caracteres CJK a
+    /// proposito, porque distingue las dos medidas: son 19 caracteres, que SI
+    /// caben en el presupuesto, y 35 columnas, que no. Contando caracteres esta
+    /// sonda pasaria por buena una pista que en pantalla se corta.
     #[test]
     fn the_width_check_rejects_a_hint_that_does_not_fit() {
-        let too_long = "· no pane · press s to restart this story";
-        assert!(too_long.chars().count() > NARROWEST_SECTION - 2);
+        let too_long = "· 没有面板按下s重新启动这个故事任务";
+        assert!(too_long.chars().count() <= NARROWEST_SECTION - 2);
+        assert!(columns(too_long) > NARROWEST_SECTION - 2);
     }
 
     /// El ancho de la seccion mas estrecha no es un numero inventado: sale de la

@@ -83,6 +83,30 @@ pub struct Jira {
     pub assignments: Assignments,
 }
 
+/// Que sesion hay detras de una story.
+///
+/// Son TRES casos y no dos porque existir y tener marca en el titulo son
+/// preguntas distintas, y esa confusion es exactamente lo que hacia que una
+/// story con sesion viva se pintara como huerfana. Es un enum para que el
+/// dibujado tenga que cubrir el caso de en medio en vez de poder tratarlo como
+/// "no hay pane".
+pub enum StoryPane<'a> {
+    /// Existe y su titulo lleva la marca de Claude, asi que ademas sabemos que
+    /// esta haciendo (`⏳ working` / `✳ waiting for you`).
+    Marked(&'a Pane),
+    /// Existe —su id esta entre los panes vivos— pero aun no ha pintado marca.
+    /// Es lo normal durante los primeros segundos de una sesion, mientras el
+    /// dialogo de confianza tiene el titulo heredado del shell. Se sabe QUE HAY
+    /// sesion, no que esta haciendo.
+    ///
+    /// No lleva el `pane_id`: de este pane no hay nada que ensenar. Su `loc` y
+    /// su estado salen de `list_claude_panes`, que es la lista en la que aun no
+    /// esta, y el id crudo no le sirve al usuario para llegar a el.
+    Silent,
+    /// No hay pane. En un estado de desarrollo, la tarjeta esta huerfana.
+    None,
+}
+
 /// En que esta el usuario ahora mismo.
 pub enum Mode {
     Board,
@@ -157,6 +181,15 @@ pub struct App {
     pub source: Source,
     pub store: Store,
     pub panes: Vec<Pane>,
+    /// Ids de TODOS los panes vivos, tengan marca de Claude en el titulo o no.
+    ///
+    /// Va aparte de `panes` porque responde a otra pregunta. `panes` sale de
+    /// `list_claude_panes`, que filtra por la marca del titulo y por tanto dice
+    /// QUE ESTA HACIENDO una sesion; esta lista sale de `list_pane_ids` y dice
+    /// si el pane EXISTE. Confundirlas es justo el fallo que documenta el
+    /// doc-comment de `tmux::list_pane_ids`: un pane recien creado, parado en el
+    /// dialogo de confianza, conserva el titulo del shell mas de 20 segundos.
+    live_panes: Vec<String>,
     /// pane_id -> epoch en que entro en su estado actual.
     pub since: HashMap<String, u64>,
     /// pane_id -> estado en el ultimo refresco, para detectar transiciones.
@@ -216,6 +249,7 @@ impl App {
             source,
             store: Store::load(),
             panes: Vec::new(),
+            live_panes: Vec::new(),
             since: HashMap::new(),
             prev_state: HashMap::new(),
             cont_armed: HashMap::new(),
@@ -271,6 +305,10 @@ impl App {
     /// proceso, asi que al abrir el tablero todo empieza en 0.
     pub fn refresh(&mut self) {
         self.panes = tmux::list_claude_panes();
+        // Se pregunta por existencia una sola vez y se reparte: la usan la poda
+        // del registro y `pane_for_story`. Dos llamadas darian ademas dos fotos
+        // distintas de tmux en el mismo refresco.
+        let live = tmux::list_pane_ids();
         let t = now();
         let mut seen = Vec::new();
 
@@ -306,11 +344,12 @@ impl App {
             // borraria su asignacion: la story volveria a "sin pane" y un
             // segundo arranque abriria otro pane sobre el mismo worktree.
             Source::Jira(j) => {
-                if j.assignments.prune(&tmux::list_pane_ids()) {
+                if j.assignments.prune(&live) {
                     j.assignments.save();
                 }
             }
         }
+        self.live_panes = live;
         self.clamp();
     }
 
@@ -401,32 +440,54 @@ impl App {
         self.panes.iter().map(|p| p.id.clone()).collect()
     }
 
-    /// El pane de Claude que esta atendiendo una story, si lo hay.
+    /// La sesion que esta atendiendo una story.
     ///
     /// PRIMERO el registro de asignaciones, que es un dato CIERTO: lo escribio
     /// la propia aplicacion en el momento de crear el pane, con el `pane_id` que
-    /// tmux le devolvio.
+    /// tmux le devolvio. Y con el registro delante, EXISTIR se decide por id
+    /// contra los panes vivos, no por la marca del titulo: la marca responde a
+    /// "que esta haciendo" y no a "existe" (ver `tmux::list_pane_ids`), asi que
+    /// un pane recien creado —o parado en el dialogo de confianza, que MEDIDO
+    /// mantiene el titulo del shell mas de 20 segundos— existe aunque no este en
+    /// `self.panes`. Darlo por muerto hacia que la tarjeta pidiera pulsar `s`
+    /// sobre una story con sesion viva, y obedecer esa pista abre un segundo
+    /// pane sobre el mismo worktree.
     ///
     /// La heuristica por nombre queda como FALLBACK y no se borra: sigue siendo
     /// la unica pista para un pane que el usuario haya abierto por su cuenta. Es
     /// un SUPUESTO FRAGIL — un titulo que Claude reescribe o una ventana
     /// renombrada bastan para que falle, y no casa `RM-9-hotfix` con `RM-9`
-    /// porque el guion no es separador — y por eso se consulta la SEGUNDA.
+    /// porque el guion no es separador — y por eso se consulta la SEGUNDA. Ahi
+    /// SI hace falta la marca: sin registro, un pane anonimo no se puede atar a
+    /// ninguna story.
     ///
     /// La clave se busca como palabra completa: sin eso, `RM-1` casaria dentro
     /// de `RM-12` y la tarjeta equivocada se marcaria como atendida.
-    pub fn pane_for_story(&self, key: &str) -> Option<&Pane> {
+    pub fn pane_for_story(&self, key: &str) -> StoryPane<'_> {
         if let Source::Jira(j) = &self.source {
             if let Some(a) = j.assignments.for_story(key) {
-                // Una asignacion cuyo pane ya no existe no cae al fallback: el
-                // registro es la respuesta buena, y buscar por nombre despues
-                // solo podria devolver un pane que NO es el de esa story.
-                return self.panes.iter().find(|p| p.id == a.pane_id);
+                // Una asignacion no cae al fallback en ningun caso: el registro
+                // es la respuesta buena, y buscar por nombre despues solo podria
+                // devolver un pane que NO es el de esa story.
+                if let Some(p) = self.panes.iter().find(|p| p.id == a.pane_id) {
+                    return StoryPane::Marked(p);
+                }
+                if self.live_panes.contains(&a.pane_id) {
+                    return StoryPane::Silent;
+                }
+                // Ni marca ni existencia: el pane murio de verdad. Este es el
+                // caso huerfano legitimo, el que tiene que ver la pista de `s`.
+                return StoryPane::None;
             }
         }
-        self.panes
+        match self
+            .panes
             .iter()
             .find(|p| mentions_key(&p.window, key) || mentions_key(&p.title, key))
+        {
+            Some(p) => StoryPane::Marked(p),
+            None => StoryPane::None,
+        }
     }
 
     pub fn elapsed(&self, pane_id: &str) -> Option<u64> {
@@ -1054,6 +1115,10 @@ impl App {
             attachments: &s.attachments,
         };
         let existing = j.assignments.for_story(&s.story_key).cloned();
+        // El pane que acaba de nacer, para darlo por vivo sin esperar al
+        // refresco. Se resuelve dentro del `match` y se aplica fuera, porque
+        // `j` tiene prestado `self.source` mientras dura.
+        let mut opened = None;
         match orchestrator::start(&j.client, &s.repo, &story, existing.as_ref()) {
             Ok(done) => {
                 let pane_id = done.assignment.pane_id.clone();
@@ -1066,11 +1131,22 @@ impl App {
                     set_story_status(&mut j.board, &s.story_key, to);
                 }
                 self.status = start_summary(&s.story_key, &pane_id, &done);
+                opened = Some(pane_id);
                 self.clamp();
             }
             Err(e) => {
                 // El mensaje de cada variante ya dice que quedo hecho y que no.
                 self.status = format!("{}: {}", s.story_key, e);
+            }
+        }
+        // El pane existe: lo acabamos de crear y tmux nos devolvio su id. Sin
+        // esto la tarjeta se pinta huerfana durante el frame siguiente —hasta el
+        // refresco de turno— y ese frame es JUSTO el que el usuario mira tras
+        // aceptar. No hace falta preguntarle a tmux: es el mismo dato que nos
+        // dio al crearlo, y `refresh` lo confirmara enseguida.
+        if let Some(id) = opened {
+            if !self.live_panes.contains(&id) {
+                self.live_panes.push(id);
             }
         }
     }
@@ -1393,7 +1469,7 @@ mod tests {
             },
         ];
         // Sin registro, la heuristica encuentra el pane por el nombre.
-        assert_eq!(a.pane_for_story("RM-12").map(|p| p.id.as_str()), Some("%17"));
+        assert_eq!(marked_id(&a, "RM-12"), Some("%17"));
 
         if let Source::Jira(j) = &mut a.source {
             j.assignments.set(crate::store::Assignment {
@@ -1405,7 +1481,7 @@ mod tests {
             });
         }
         // Con registro manda el registro, aunque el titulo diga otra cosa.
-        assert_eq!(a.pane_for_story("RM-12").map(|p| p.id.as_str()), Some("%18"));
+        assert_eq!(marked_id(&a, "RM-12"), Some("%18"));
     }
 
     #[test]
@@ -1430,6 +1506,10 @@ mod tests {
             title: "RM-9 el reproductor".into(),
             state: State::Working,
         }];
+        // %17 vive; el %99 del registro no. Esto es lo que distingue el caso
+        // huerfano de una sesion recien arrancada, y sin la lista poblada el
+        // test pasaria por la razon equivocada.
+        a.live_panes = vec!["%17".into()];
         if let Source::Jira(j) = &mut a.source {
             j.assignments.set(crate::store::Assignment {
                 story_key: "RM-9".into(),
@@ -1439,7 +1519,120 @@ mod tests {
                 project_key: "RM".into(),
             });
         }
-        assert!(a.pane_for_story("RM-9").is_none());
+        assert!(matches!(a.pane_for_story("RM-9"), StoryPane::None));
+    }
+
+    #[test]
+    fn a_registered_pane_that_has_not_painted_its_mark_still_counts_as_alive() {
+        // EL FALLO de esta ronda. El pane recien creado conserva el titulo del
+        // shell (`dev-vm`) mientras el dialogo de confianza esta abierto, asi
+        // que `list_claude_panes` no lo devuelve. Decidir la existencia por esa
+        // lista daba la story por huerfana y la tarjeta pedia pulsar `s` sobre
+        // una sesion viva: obedecerla abre un segundo pane en el mismo worktree.
+        let mut a = App::empty(Source::Jira(Jira {
+            board: board_with("In Progress"),
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: HashMap::new(),
+            mappings: Vec::new(),
+            assignments: Assignments::default(),
+        }));
+        // Sin marca en el titulo: `list_claude_panes` lo filtro y `panes` esta
+        // vacio. Pero el pane existe, y `list_pane_ids` si lo ve.
+        a.panes = Vec::new();
+        a.live_panes = vec!["%260".into()];
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%260".into(),
+                worktree_path: "/x".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        assert!(matches!(a.pane_for_story("RM-9"), StoryPane::Silent));
+
+        // Sonda de control: el mismo estado con el pane MUERTO tiene que dar
+        // huerfano. Si no, la medida no distingue los dos casos.
+        a.live_panes = Vec::new();
+        assert!(matches!(a.pane_for_story("RM-9"), StoryPane::None));
+    }
+
+    #[test]
+    fn a_registered_pane_with_a_mark_still_reports_its_state() {
+        // La existencia se decide por id, pero el ESTADO que se ensena sigue
+        // saliendo de la marca del titulo: para eso sirve. Un pane vivo Y con
+        // marca no puede degradarse a `Silent`.
+        let mut a = App::empty(Source::Jira(Jira {
+            board: board_with("In Progress"),
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: HashMap::new(),
+            mappings: Vec::new(),
+            assignments: Assignments::default(),
+        }));
+        a.panes = vec![Pane {
+            id: "%260".into(),
+            loc: "0:1.2".into(),
+            window: "ckan".into(),
+            title: "waiting for you".into(),
+            state: State::Waiting,
+        }];
+        a.live_panes = vec!["%260".into()];
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%260".into(),
+                worktree_path: "/x".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        match a.pane_for_story("RM-9") {
+            StoryPane::Marked(p) => {
+                assert_eq!(p.id, "%260");
+                assert_eq!(p.state, State::Waiting);
+                assert_eq!(p.loc, "0:1.2");
+            }
+            _ => panic!("un pane vivo y con marca tiene que llegar como Marked"),
+        }
+    }
+
+    #[test]
+    fn without_a_registry_a_live_but_unmarked_pane_belongs_to_no_story() {
+        // El tablero de tmux y las stories sin asignacion siguen dependiendo de
+        // la marca, y tienen que hacerlo: un pane anonimo no se puede atar a
+        // ninguna story. La existencia por id solo vale con registro delante,
+        // que es quien dice de quien es ese pane.
+        let mut a = App::empty(Source::Jira(Jira {
+            board: board_with("In Progress"),
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: HashMap::new(),
+            mappings: Vec::new(),
+            assignments: Assignments::default(),
+        }));
+        a.panes = Vec::new();
+        a.live_panes = vec!["%260".into()];
+        assert!(matches!(a.pane_for_story("RM-9"), StoryPane::None));
+    }
+
+    /// El id del pane cuando la story tiene uno con marca. Los tests comparan
+    /// ids, no variantes, cuando lo que miden es CUAL de los panes contesta.
+    fn marked_id<'a>(a: &'a App, key: &str) -> Option<&'a str> {
+        match a.pane_for_story(key) {
+            StoryPane::Marked(p) => Some(p.id.as_str()),
+            _ => None,
+        }
     }
 
     #[test]
