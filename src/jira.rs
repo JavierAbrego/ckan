@@ -170,6 +170,14 @@ pub enum JiraError {
     },
     /// El proyecto no existe o no es visible con estas credenciales.
     ProjectNotFound { project: String },
+    /// El issue no existe o no es visible con estas credenciales.
+    ///
+    /// Variante aparte de `ProjectNotFound` porque el arreglo es OTRO: un
+    /// proyecto que no existe se arregla en el `[[mapping]]` del config.toml,
+    /// pero una clave de issue mal escrita no esta en ningun fichero. Mandar al
+    /// usuario a revisar el config por un `RM-99999` seria mandarlo a buscar
+    /// donde no esta.
+    IssueNotFound { key: String },
     /// Cualquier otro codigo de estado inesperado.
     Http {
         status: u16,
@@ -239,6 +247,12 @@ Use one of those, or add the state to the project workflow in Jira.",
                 "project {} does not exist or is not visible to this account. \
 Check the project key in the [[mapping]] block and that the account can browse that project.",
                 project
+            ),
+            JiraError::IssueNotFound { key } => write!(
+                f,
+                "issue {} does not exist or is not visible to this account. \
+Check the issue key, and that the account can browse the project it belongs to.",
+                key
             ),
             JiraError::Http { status, url, body } => write!(
                 f,
@@ -438,9 +452,11 @@ impl JiraClient {
             .header("Authorization", self.auth.expose())
             .header("Accept", "application/json");
 
-        // `key` como `project_key` para que un 404 (issue inexistente) se
-        // traduzca a un error con nombre en vez de a un Http generico.
-        let mut resp = self.send(req, &url, key)?;
+        // Vacio como `project_key`: aqui un 404 significa "ese ISSUE no
+        // existe", no "ese proyecto no existe". Dejar que `send` lo tradujera a
+        // `ProjectNotFound` mandaria al usuario a revisar el `[[mapping]]` del
+        // config.toml por una clave de issue que no esta en ningun fichero.
+        let mut resp = self.send(req, &url, "").map_err(|e| issue_404(e, key))?;
         let page: TransitionPage =
             resp.body_mut()
                 .read_json::<TransitionPage>()
@@ -518,11 +534,14 @@ impl JiraClient {
                 return Err(JiraError::Unauthorized { status, url });
             }
             let raw = resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(JiraError::Http {
-                status,
-                url,
-                body: explain_error_body(&raw),
-            });
+            return Err(issue_404(
+                JiraError::Http {
+                    status,
+                    url,
+                    body: explain_error_body(&raw),
+                },
+                key,
+            ));
         }
 
         // El exito es 204 No Content: no hay cuerpo que deserializar, e
@@ -775,6 +794,20 @@ impl From<RawTransition> for Transition {
             // ejecutar una transicion cuyo destino no sabemos cual es.
             to: t.to.and_then(|d| d.name).unwrap_or_default(),
         }
+    }
+}
+
+/// Reetiqueta un 404 de un endpoint de issue como `IssueNotFound`.
+///
+/// `send` no puede distinguirlo solo: ve un 404 y no sabe si la ruta llevaba
+/// una clave de proyecto o de issue. Lo sabe quien construyo la url, que es
+/// quien llama a esto.
+fn issue_404(e: JiraError, key: &str) -> JiraError {
+    match e {
+        JiraError::Http { status: 404, .. } => JiraError::IssueNotFound {
+            key: key.to_string(),
+        },
+        other => other,
     }
 }
 
@@ -1364,6 +1397,39 @@ mod tests {
         assert!(shown.contains("RM-9"), "{}", shown);
         // No debe afirmar que no se aplico.
         assert!(!shown.to_lowercase().contains("was not applied"), "{}", shown);
+    }
+
+    #[test]
+    fn a_missing_issue_is_not_reported_as_a_missing_project() {
+        // MEDIDO: `RM-99999` devuelve 404 en el endpoint de transiciones. El
+        // arreglo es revisar la clave del issue, NO el `[[mapping]]` del
+        // config.toml, donde esa clave no aparece.
+        let e = issue_404(
+            JiraError::Http {
+                status: 404,
+                url: "https://x.atlassian.net/rest/api/3/issue/RM-99999/transitions".into(),
+                body: "Issue does not exist".into(),
+            },
+            "RM-99999",
+        );
+        let shown = e.to_string();
+        assert!(matches!(e, JiraError::IssueNotFound { .. }), "{}", shown);
+        assert!(shown.contains("issue RM-99999"), "{}", shown);
+        assert!(!shown.contains("[[mapping]]"), "{}", shown);
+    }
+
+    #[test]
+    fn a_non_404_error_is_not_relabelled_as_a_missing_issue() {
+        // Solo el 404 significa "no existe". Un 500 reetiquetado mentiria.
+        let e = issue_404(
+            JiraError::Http {
+                status: 500,
+                url: "https://x.atlassian.net/x".into(),
+                body: "boom".into(),
+            },
+            "RM-9",
+        );
+        assert!(matches!(e, JiraError::Http { status: 500, .. }));
     }
 
     #[test]
