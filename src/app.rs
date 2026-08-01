@@ -1409,20 +1409,35 @@ impl App {
         let on = self.store.toggle_continuous(&id);
         if on {
             // Recien activado: armado para actuar en el proximo paron (o ya, si
-            // esta parado, en el siguiente refresco). Reactivar es la forma de
-            // decir "ya te he desbloqueado", asi que retiramos el aviso: si no,
-            // la tarjeta se quedaria marcada para siempre. Y descartamos
-            // cualquier senal vieja que quedase sin consumir, para que no
-            // apague el modo nada mas encenderlo.
-            self.store.clear_blocked(&id);
+            // esta parado, en el siguiente refresco). Descartamos cualquier
+            // senal vieja que quedase sin consumir, para que no apague el modo
+            // nada mas encenderlo.
             tmux::clear_signal(&id);
             self.cont_armed.insert(id.clone(), true);
             self.status = format!("continuous ON · {} — I'll keep it going", loc);
             // Y la tarjeta vuelve al estado de trabajo. Es lo que cierra la
             // simetria: bloquear la mueve, asi que desbloquear la mueve. Solo
             // cuando ckan mismo la habia avisado, que es cuando pudo moverla.
-            if was_blocked {
-                self.unblock_card(&id, &loc);
+            //
+            // El aviso se retira SEGUN LO QUE PASARA ALLI, no por haber pulsado
+            // la tecla. El razonamiento de siempre —"si no, la tarjeta se
+            // quedaria marcada para siempre"— sigue en pie y por eso el flag se
+            // limpia en cuanto el movimiento CONFIRMA; lo que se acota es el
+            // caso de fallo, donde la tarjeta sigue en Blocked de verdad y
+            // borrar el aviso destruiria el unico rastro que dura (la barra se
+            // sobrescribe al siguiente refresco).
+            //
+            // Sin Jira es distinto A PROPOSITO: en el tablero de tmux no hay
+            // ninguna tarjeta que mover, asi que no hay nada que pueda fallar y
+            // el flag se limpia como siempre. Si no, `ckan` a secas se quedaria
+            // con avisos que ya no se pueden quitar con nada.
+            let moved = if was_blocked {
+                self.unblock_card(&id, &loc)
+            } else {
+                true
+            };
+            if moved {
+                self.store.clear_blocked(&id);
             }
         } else {
             self.cont_armed.remove(&id);
@@ -1454,12 +1469,19 @@ impl App {
     /// esa reestructuracion costaria mas de lo que arregla. Es una contrapartida
     /// aceptada a sabiendas, no un descuido: si algun dia se le anaden pasos a
     /// esta ruta, hay que partirla como se partio `s`.
-    fn unblock_card(&mut self, pane_id: &str, loc: &str) {
+    ///
+    /// Devuelve si la tarjeta ha dejado de estar bloqueada DE VERDAD, que es lo
+    /// que decide si el aviso local se retira. `true` tambien cuando no habia
+    /// nada que mover —sin Jira o sin asignacion no existe la tarjeta, asi que
+    /// el aviso no puede seguir siendo cierto por ella— y `false` en los tres
+    /// desenlaces donde la story sigue en Blocked: sin transicion, con el
+    /// movimiento fallido, y con la story fuera del tablero.
+    fn unblock_card(&mut self, pane_id: &str, loc: &str) -> bool {
         let Source::Jira(j) = &self.source else {
-            return;
+            return true;
         };
         let Some(a) = j.assignments.for_pane(pane_id) else {
-            return;
+            return true;
         };
         let key = a.story_key.clone();
         // El estado que el tablero tiene de la tarjeta: es el guardian de que
@@ -1475,7 +1497,9 @@ impl App {
                 "continuous ON · {} · {} is not on the board — press r",
                 loc, key
             );
-            return;
+            // El aviso se CONSERVA: la tarjeta no se ha movido, y si esta en un
+            // estado de bloqueo sigue estandolo. Ver `T11b`.
+            return false;
         };
         let done = orchestrator::unblock_story(&j.client, &key, &status);
         match done {
@@ -1485,11 +1509,17 @@ impl App {
                 // la seleccion la sigue: fue UNA accion del usuario sobre ESTA
                 // story, y lo siguiente que hara sera actuar otra vez sobre ella.
                 self.land_card(&key, Some(&to), true);
+                true
             }
             // Ya la habia movido el usuario a mano: no se toca, y se dice, para
             // que no parezca que ckan hizo algo que no hizo.
             orchestrator::Unblocked::NotBlocked => {
                 self.status = format!("continuous ON · {} · {} was not blocked", loc, key);
+                // El aviso SI se retira: la tarjeta no esta en un estado de
+                // bloqueo, asi que el hecho que motivo el aviso ya no es cierto
+                // —lo arreglo el usuario a mano— y mantenerlo seria mentir al
+                // reves.
+                true
             }
             // No hay salto disponible: NO se inventa un estado. Mismo criterio y
             // misma frase corta de tamano fijo que en `block_summary`, decidida
@@ -1499,6 +1529,8 @@ impl App {
                     "continuous ON · {} · {} NOT moved (no transition) — move it yourself",
                     loc, key
                 );
+                // La tarjeta sigue bloqueada en Jira: el aviso se queda.
+                false
             }
             // Una averia de verdad. No se disfraza de la anterior, y el texto
             // del error NO se interpola: mide cientos de columnas para las 78 de
@@ -1508,6 +1540,8 @@ impl App {
                     "continuous ON · {} · {} still Blocked (move failed)",
                     loc, key
                 );
+                // Lo dice la propia frase: sigue en Blocked. El aviso se queda.
+                false
             }
         }
     }
@@ -3146,6 +3180,201 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         assert!(two.contains("2 panes blocked"), "{}", two);
         assert!(!two.contains("Jira"), "en tmux no hay Jira: {}", two);
         assert!(two.chars().count() <= 78, "{}: {}", two.chars().count(), two);
+    }
+
+    // ---- El aviso local solo se retira si la tarjeta se movio de verdad ----
+    //
+    // `toggle_continuous` habla con la red, asi que estos tests la atraviesan
+    // contra un socket local en vez de comprobar el flag a mano: lo que estaba
+    // mal era el ORDEN —`clear_blocked` corria incondicionalmente ANTES de
+    // `unblock_card`—, y una prueba que llamara al store directamente no lo
+    // tocaria. (Inyectar el cliente es T18; mientras tanto, el servidor de
+    // mentira es la costura que hay.)
+
+    /// Un servidor que contesta lo mismo a todas las peticiones que le lleguen.
+    /// `Connection: close` para que ureq no reuse una conexion ya atendida.
+    fn always_answers(response: &'static str) -> String {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("el test necesita un puerto local");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("el socket tiene direccion")
+        );
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        base
+    }
+
+    /// Una app con la story `RM-9` en `Blocked`, su pane avisado y en
+    /// continuous apagado, hablando con `base`. Pulsar `c` la reactiva, que es
+    /// el camino donde vive el defecto.
+    fn app_with_blocked_card(base: &str) -> App {
+        // `toggle_continuous` termina en `persist()`, que ESCRIBE en disco.
+        // MEDIDO: sin esto los tests dejaban su pane en el `board.json` REAL del
+        // usuario. El id es propio (`%77001`, que no existe en ningun tmux) y no
+        // el `%334` que usan los tests de al lado: compartirlo los volvia flaky
+        // entre si segun el orden en que el runner los pusiera en paralelo, y un
+        // test flaky es peor que ninguno.
+        scratch_state();
+        let mut a = App::empty(Source::Jira(Jira {
+            board: board_with("Blocked"),
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: base.to_string(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: HashMap::new(),
+            mappings: Vec::new(),
+            assignments: Assignments {
+                items: vec![crate::store::Assignment {
+                    story_key: "RM-9".into(),
+                    pane_id: "%77001".into(),
+                    worktree_path: "/tmp/wt".into(),
+                    branch: "rm-9".into(),
+                    project_key: "RM".into(),
+                }],
+            },
+        }));
+        // El store se vacia primero: `App::empty` LEE el board del usuario.
+        a.store.continuous.clear();
+        a.store.blocked.clear();
+        a.tmux_answered = true;
+        a.panes = vec![crate::tmux::Pane {
+            id: "%77001".into(),
+            loc: "0:1.0".into(),
+            window: "0".into(),
+            title: "claude".into(),
+            state: crate::tmux::State::Waiting,
+        }];
+        a.store.set_blocked("%77001");
+        // La seleccion se planta EN RM-9 con la misma funcion que usa
+        // produccion para seguir una tarjeta: por defecto el cursor cae en otra
+        // y la tecla contestaria sobre ella, que no es lo que se mide.
+        a.select_story("RM-9");
+        a
+    }
+
+    #[test]
+    fn a_failed_move_keeps_the_needs_you_flag() {
+        // MEDIDO por el manager: `MGR-UNBLOCK sin transicion de dev =>
+        // NoTransition`. Aqui el GET de transiciones contesta una lista SIN
+        // ningun estado de desarrollo, asi que no hay salto que dar y la
+        // tarjeta se queda en Blocked. El aviso local es el unico rastro que
+        // dura —la barra se sobrescribe al siguiente refresco—, y borrarlo
+        // dejaba la tarjeta bloqueada en Jira sin nada que lo recordara. Es
+        // irrecuperable: nada re-deriva `blocked` desde Jira en ningun refresco.
+        let body = r#"{"transitions":[{"id":"9","name":"Close","to":{"name":"Done"}}]}"#;
+        let base = always_answers(Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_boxed_str(),
+        ));
+        let mut a = app_with_blocked_card(&base);
+        a.toggle_continuous();
+        assert!(
+            a.store.is_blocked("%77001"),
+            "si la tarjeta no se movio, el aviso tiene que seguir ahi"
+        );
+        // Y la barra lo dice, que es la otra mitad: el usuario no se va
+        // enganado ni pierde el recordatorio.
+        assert!(
+            a.status.contains("NOT moved"),
+            "la barra tiene que decir que no se movio: {}",
+            a.status
+        );
+    }
+
+    #[test]
+    fn a_move_that_never_reaches_jira_keeps_the_needs_you_flag_too() {
+        // El otro desenlace de fallo, `Failed`: no hay nadie escuchando, asi
+        // que la peticion no llega. La tarjeta sigue en Blocked igual.
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("el test necesita un puerto local");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("el socket tiene direccion")
+        );
+        drop(listener); // el puerto queda libre: nadie escucha
+        let mut a = app_with_blocked_card(&base);
+        a.toggle_continuous();
+        assert!(
+            a.store.is_blocked("%77001"),
+            "con el movimiento fallido el aviso se conserva"
+        );
+        assert!(
+            a.status.contains("still Blocked"),
+            "la barra tiene que decir que sigue bloqueada: {}",
+            a.status
+        );
+    }
+
+    #[test]
+    fn a_card_that_really_moves_drops_the_needs_you_flag() {
+        // SONDA DE CONTROL, y la que impide el arreglo perezoso: "no limpiar
+        // nunca" pasaria los dos tests de arriba y dejaria el aviso pegado para
+        // siempre, que es justo lo que el comentario original temia. Aqui el
+        // GET ofrece `In Progress` y el POST contesta 204, asi que la tarjeta
+        // se mueve DE VERDAD y el aviso se retira.
+        let body = r#"{"transitions":[{"id":"21","name":"Start","to":{"name":"In Progress"}}]}"#;
+        let base = always_answers(Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_boxed_str(),
+        ));
+        let mut a = app_with_blocked_card(&base);
+        a.toggle_continuous();
+        assert!(
+            !a.store.is_blocked("%77001"),
+            "si la tarjeta se movio, el aviso sobra: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("moved to"),
+            "la barra tiene que contar el movimiento: {}",
+            a.status
+        );
+    }
+
+    #[test]
+    fn the_tmux_board_still_clears_the_flag_on_its_own() {
+        // Sin Jira NO hay tarjeta que mover, asi que no hay nada que pueda
+        // fallar y el flag se limpia como siempre. Si el arreglo de arriba se
+        // hubiera hecho a lo bruto —"no limpiar salvo que Jira confirme"—,
+        // `ckan` a secas se quedaria con avisos que no se pueden quitar con
+        // nada, porque ahi nunca hay confirmacion de Jira.
+        scratch_state(); // aqui tambien se llega a `persist()`
+        let mut a = App::empty(Source::Tmux);
+        a.store.continuous.clear();
+        a.store.blocked.clear();
+        a.tmux_answered = true;
+        a.panes = vec![crate::tmux::Pane {
+            id: "%77001".into(),
+            loc: "0:1.0".into(),
+            window: "0".into(),
+            title: "claude".into(),
+            state: crate::tmux::State::Waiting,
+        }];
+        a.col = Col::Waiting;
+        a.store.set_blocked("%77001");
+        a.toggle_continuous();
+        assert!(
+            !a.store.is_blocked("%77001"),
+            "en el tablero de tmux reactivar sigue retirando el aviso: {}",
+            a.status
+        );
     }
 
     #[test]

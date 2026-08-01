@@ -118,6 +118,15 @@ Check that [jira].token is still valid";
 /// JSON, asi que apuntar a las credenciales mandaria a mirar donde no esta.
 const NOT_A_COMMENT: &str = "the answer carried no comment, so nothing was written";
 
+/// Lo mismo que `NOT_JSON` pero para el POST de una transicion.
+///
+/// Se separa en vez de reusar `NOT_JSON` porque el texto tiene que ser VERAZ: lo
+/// que no ocurrio aqui es el movimiento de la tarjeta, no un comentario. La
+/// causa medida es la misma —un token que caduca ENTRE el GET y el POST, o un
+/// proxy que solo rompe las escrituras— y por eso manda al mismo sitio.
+const NOT_MOVED: &str = "the answer was not JSON, so the card was NOT moved. \
+Check that [jira].token is still valid";
+
 /// Campos que pedimos explicitamente. Sin esto Jira devuelve el issue entero
 /// (decenas de campos, incluido el ADF de la descripcion): kilobytes por story
 /// que ni deserializamos.
@@ -933,7 +942,10 @@ Check the current state of {} in Jira before retrying, or this could move it twi
             // no se les anade nada.
             JiraError::BadResponse { url, source } => {
                 write!(f, "unexpected answer from {}: {}", url, source)?;
-                if source.starts_with(NOT_JSON) || source == NOT_A_COMMENT {
+                if source.starts_with(NOT_JSON)
+                    || source.starts_with(NOT_MOVED)
+                    || source == NOT_A_COMMENT
+                {
                     write!(f, ".")
                 } else {
                     write!(f, ". The Jira API may have changed.")
@@ -1259,8 +1271,43 @@ impl JiraClient {
         }
 
         // El exito es 204 No Content: no hay cuerpo que deserializar, e
-        // intentarlo convertiria un acierto en un BadResponse.
-        Ok(chosen)
+        // intentarlo convertiria un acierto en un BadResponse. Ese comentario
+        // sigue siendo cierto y por eso el cuerpo VACIO pasa sin mirarlo.
+        //
+        // Pero se ACOTA: "sin cuerpo" no es lo mismo que "cuerpo que no es
+        // JSON", y un 2xx no prueba que la escritura ocurriera. Es la misma
+        // clase que se arreglo en `add_comment`, no otra instancia suelta:
+        // MEDIDO en fallo PARCIAL —el GET de transiciones contesta JSON valido
+        // y el POST devuelve la pagina de login con un 200— `transition_to`
+        // devolvia `Ok` y ckan afirmaba haber movido una tarjeta que seguia
+        // donde estaba. Con el token caducado COMPLETO el GET previo ya protege;
+        // esto cubre el hueco que quedaba.
+        //
+        // No se exige NINGUN campo, al reves que en `add_comment`: alli la
+        // respuesta buena trae el comentario creado y `id`/`self` distinguen
+        // ese JSON de cualquier otro, mientras que aqui la respuesta buena no
+        // trae nada. Lo unico que se puede exigir es que, si hay cuerpo, sea
+        // JSON — que es justo lo que una pagina de login no es.
+        let raw = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| JiraError::BadResponse {
+                url: url.clone(),
+                source: e.to_string(),
+            })?;
+        if raw.trim().is_empty() {
+            return Ok(chosen);
+        }
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(_) => Ok(chosen),
+            Err(e) => Err(JiraError::BadResponse {
+                url,
+                // El cuerpo NO se interpola, por lo mismo que en `add_comment`:
+                // puede ser una pagina de login entera y esto acaba en la barra
+                // de estado, que no hace wrap.
+                source: format!("{} ({})", NOT_MOVED, e),
+            }),
+        }
     }
 
     /// Escribe un comentario en la tarjeta, firmado por ckan.
@@ -3386,6 +3433,148 @@ mod tests {
         client_against(&base)
             .add_comment("RM-9", "blocked: hace falta la API key")
             .expect("a 201 with the created comment is a success");
+    }
+
+    // ---- El POST de la transicion contra un servidor de mentira -----------
+    //
+    // `transition_to` hace DOS peticiones: el GET que resuelve el `id` y el
+    // POST que mueve. El fallo que se mide aqui es el PARCIAL —el GET contesta
+    // JSON valido y el POST devuelve la pagina de login con un 200—, asi que el
+    // servidor tiene que contestar cosas DISTINTAS a cada una. Con la misma
+    // respuesta para las dos no se reproduce: el GET fallaria antes y el POST
+    // no llegaria a ejecutarse, que es justo el caso que YA estaba cubierto.
+
+    /// El cuerpo del GET de transiciones: una lista con `Blocked` disponible.
+    /// Es la forma real de la respuesta de Jira, lo justo para que
+    /// `find_transition` resuelva el `id`.
+    const TRANSITIONS_BODY: &str =
+        r#"{"transitions":[{"id":"31","name":"Block","to":{"name":"Blocked"}}]}"#;
+
+    /// Levanta un servidor que contesta `first` a la primera peticion y `second`
+    /// a la segunda, sobre la MISMA conexion o sobre dos: ureq puede reusarla.
+    fn fake_server_two(first: &'static str, second: &'static str) -> String {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("the test needs a local port");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("bound socket has an address")
+        );
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut pending = vec![second, first]; // se sacan por el final
+            while let Some(response) = pending.pop() {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+                // La conexion se cierra al soltar el socket, asi que ureq abre
+                // otra para la segunda peticion y el `accept` de arriba la coge.
+            }
+        });
+        base
+    }
+
+    /// Las dos respuestas de un `transition_to`: el GET siempre bien, el POST a
+    /// eleccion. `Connection: close` para que ureq no intente reusar la
+    /// conexion que este servidor ya no atiende.
+    fn transition_server(post_response: &'static str) -> String {
+        fake_server_two(
+            Box::leak(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    TRANSITIONS_BODY.len(),
+                    TRANSITIONS_BODY
+                )
+                .into_boxed_str(),
+            ),
+            post_response,
+        )
+    }
+
+    #[test]
+    fn a_2xx_with_a_login_page_instead_of_no_content_is_not_a_moved_card() {
+        // El fallo PARCIAL que MIDIO el manager: el GET responde JSON valido
+        // —asi que la proteccion del token caducado COMPLETO no salta— y el
+        // POST devuelve la pagina de login con un 200. Sin mirar el cuerpo,
+        // esto devolvia `Ok(Transition { to: "Blocked" })` y ckan afirmaba
+        // haber movido una tarjeta que seguia donde estaba.
+        let body = "<!DOCTYPE html><html><head><title>Log in</title></head><body>\
+<form action=\"/login\"></form></body></html>";
+        let base = transition_server(Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_boxed_str(),
+        ));
+        let err = client_against(&base)
+            .transition_to("RM-9", "Blocked")
+            .expect_err("a login page is not a moved card");
+        assert!(
+            matches!(err, JiraError::BadResponse { .. }),
+            "the typed error has to be BadResponse, was {:?}",
+            err
+        );
+        let shown = err.to_string();
+        assert!(
+            shown.contains("NOT moved"),
+            "the message must say the card did not move: {}",
+            shown
+        );
+        assert!(
+            shown.contains("[jira].token"),
+            "the message must say what to check: {}",
+            shown
+        );
+        // Veraz: lo que no ocurrio es el MOVIMIENTO, no un comentario.
+        assert!(
+            !shown.contains("comment"),
+            "a transition must not talk about comments: {}",
+            shown
+        );
+        // El cuerpo NO se vuelca: es una pagina entera y esto acaba en la barra.
+        assert!(
+            !shown.contains("<form"),
+            "the html body must not be dumped into the message: {}",
+            shown
+        );
+    }
+
+    #[test]
+    fn a_204_with_no_body_at_all_is_a_moved_card() {
+        // SONDA DE CONTROL, y la que mas importa: el 204 sin cuerpo es lo que
+        // devuelve Jira de verdad. Si la comprobacion nueva lo rechazara se
+        // romperian las TRES transiciones (`s`, bloqueo y desbloqueo) y el test
+        // de arriba seguiria en verde, porque "falla siempre" tambien lo pasa.
+        let base = transition_server("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+        let done = client_against(&base)
+            .transition_to("RM-9", "Blocked")
+            .expect("a 204 with no body is the legitimate success");
+        assert_eq!(done.to, "Blocked");
+    }
+
+    #[test]
+    fn a_2xx_with_a_json_body_is_still_a_moved_card() {
+        // Un 200 con JSON: no es lo que documenta la API, pero HABLA la API. No
+        // se le exige ningun campo —la respuesta buena no trae ninguno—, asi
+        // que pasa. Delimita el arreglo por arriba: lo que se rechaza es el
+        // cuerpo que NO es JSON, no todo cuerpo.
+        let body = "{}";
+        let base = transition_server(Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_boxed_str(),
+        ));
+        client_against(&base)
+            .transition_to("RM-9", "Blocked")
+            .expect("a JSON body is not a login page");
     }
 
     #[test]

@@ -40,6 +40,12 @@ const LANE_COLORS: [Color; N_LANES] = [
 /// Una nota mas vieja que esto ya no es de fiar: la marcamos.
 const STALE_SECS: u64 = 3600;
 
+/// Columnas que ocupa la marca `▲ more` / `▼ more`, la misma que usa el scroll
+/// de swimlanes. Supuesto fragil aislado aqui: si el texto cambia, el ancho
+/// tiene que cambiar con el, porque de el depende que la marca quepa en la
+/// seccion mas estrecha y que no se coma la tarjeta seleccionada.
+const MORE_W: u16 = 7;
+
 // Pista de la tarjeta huerfana (en desarrollo y sin pane), partida en tres
 // trozos solo para poder resaltar la tecla. Va aqui, y no incrustada en
 // `pane_mark`, porque su longitud es un supuesto fragil: tiene que caber en la
@@ -518,20 +524,46 @@ fn render_cards<F>(
     F: Fn(usize, u16) -> Vec<Line<'static>>,
 {
     let cards: Vec<Vec<Line<'static>>> = idxs.iter().map(|&i| render_card(i, area.width)).collect();
+    let avail = area.height as usize;
+    let total: usize = cards.iter().map(|c| c.len()).sum();
     let scroll = match sel {
         Some(s) => {
             let top: usize = cards.iter().take(s).map(|c| c.len()).sum();
             let bottom = top + cards.get(s).map(|c| c.len()).unwrap_or(0);
-            let avail = area.height as usize;
-            // Si se sale por abajo, se alinea su borde inferior con el area; si
-            // se sale por arriba, su borde superior. En medio no se toca, para
-            // que moverse entre tarjetas visibles no haga saltar la pantalla.
+            // La marca de "hay mas arriba" ocupa la primera fila y la de "hay
+            // mas abajo" la ultima, asi que la ventana util para la tarjeta
+            // seleccionada encoge. Se descuenta ANTES de alinear para que la
+            // marca no tape justo la tarjeta que este desplazamiento existe
+            // para ensenar: si no, alinear el borde inferior con el area y
+            // pintar encima la marca volveria a cortar la seleccion, que es el
+            // defecto que M3 arreglo.
+            //
+            // Se descuenta 1 por arriba solo si de verdad va a haber marca
+            // arriba, y ahi hay una dependencia circular —la marca depende del
+            // scroll y el scroll de la marca— que se corta con el caso peor:
+            // si la tarjeta no cabe pegada al techo, es que habra algo encima.
+            // Primero el desplazamiento minimo que mete la tarjeta entera, sin
+            // pensar todavia en las marcas: si se sale por abajo se alinea su
+            // borde inferior con el area, y si se sale por arriba el superior.
+            // En medio no se toca, para que moverse entre tarjetas visibles no
+            // haga saltar la pantalla.
             let mut sc = 0usize;
             if bottom > avail {
                 sc = bottom - avail;
             }
             if top < sc {
                 sc = top;
+            }
+            // Ahora se le hace sitio a la marca de abajo, que solo aparece si
+            // queda contenido por debajo de la ventana, y luego a la de arriba
+            // por el mismo criterio. Cada una empuja el desplazamiento una fila,
+            // y se comprueba en este orden porque bajar el contenido puede hacer
+            // que aparezca la marca de arriba, nunca al reves.
+            if sc + avail < total && bottom + 1 > sc + avail {
+                sc += 1;
+            }
+            if sc > 0 && top < sc + 1 {
+                sc = top.saturating_sub(1);
             }
             sc
         }
@@ -543,6 +575,29 @@ fn render_cards<F>(
     Paragraph::new(items)
         .scroll((scroll.min(u16::MAX as usize) as u16, 0))
         .render(area, buf);
+
+    // Lo que la columna esconde se DICE, con la misma marca que el scroll de
+    // swimlanes (`draw_lanes`): el usuario ya sabe que significa `▲ more`, y dos
+    // vocabularios para el mismo hecho serian dos cosas que aprender. Hasta la
+    // ronda 7 la columna no se desplazaba y no podia esconder nada; desde que
+    // se desplaza, callarlo es un descarte silencioso — MEDIDO: 15 tarjetas, 9
+    // visibles, 4 escondidas arriba y ningun aviso.
+    //
+    // Se pinta ENCIMA de lo ya renderizado en vez de encoger el area: encoger
+    // reduciria el sitio de las tarjetas incluso cuando no hay nada escondido,
+    // y las marcas van justo en las filas que el desplazamiento de arriba ya ha
+    // dejado libres de la seleccion.
+    if area.width >= MORE_W && area.height > 0 {
+        let x = area.x + area.width - MORE_W;
+        if scroll > 0 {
+            let s = Span::styled("▲ more", Style::default().fg(FAINT));
+            buf.set_span(x, area.y, &s, MORE_W);
+        }
+        if scroll + avail < total {
+            let s = Span::styled("▼ more", Style::default().fg(FAINT));
+            buf.set_span(x, area.y + area.height - 1, &s, MORE_W);
+        }
+    }
 }
 
 /// Marca si esta tarjeta es la seleccionada ahora mismo.
@@ -1474,7 +1529,9 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
    When there are more swimlanes than fit on screen the
    board scrolls to keep the selected card in view, so you
    can run more agents than fit in the terminal height.
-   A ▲/▼ more marker shows when content is off-screen.
+   A column with more cards than fit scrolls the same way.
+   A ▲/▼ more marker shows when content is off-screen,
+   in both cases.
 
  ORGANIZE
    1 … 9       move the card to the swimlane in that position
@@ -2005,6 +2062,131 @@ mod tests {
     }
 
     #[test]
+    fn a_column_that_hides_cards_says_so_at_both_ends() {
+        // MEDIDO por el auditor: 15 tarjetas en una lane, 9 visibles, 4
+        // escondidas arriba y NINGUN indicador. El scroll de dentro de la
+        // columna es de la ronda 7; antes la columna no scrolleaba, asi que
+        // nada podia esconderse en silencio.
+        let mut a = board_with_n_todo(15);
+        for _ in 0..12 {
+            a.move_row(1);
+        }
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains("▲ more"),
+            "con tarjetas escondidas arriba tiene que avisarlo:\n{}",
+            screen
+        );
+        assert!(
+            screen.contains("▼ more"),
+            "con tarjetas escondidas abajo tiene que avisarlo:\n{}",
+            screen
+        );
+        // Y la marca NO se come la seleccion: eso seria reintroducir M3.
+        assert!(
+            screen.contains("VT-53"),
+            "la seleccion tiene que verse entera:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn the_marker_walks_off_at_the_ends_of_the_column() {
+        // SONDA DE CONTROL de la de arriba: pintar las dos marcas SIEMPRE
+        // tambien la pasaria, y estaria mintiendo en los extremos —diciendo que
+        // hay algo escondido arriba cuando se esta viendo la primera tarjeta—,
+        // que es justo lo que la guia llama un aviso que miente.
+        let top = render_board(&board_with_n_todo(15), 80, 24);
+        assert!(
+            !top.contains("▲ more"),
+            "en la primera tarjeta no hay nada escondido arriba:\n{}",
+            top
+        );
+        assert!(top.contains("▼ more"), "{}", top);
+
+        let mut a = board_with_n_todo(15);
+        for _ in 0..14 {
+            a.move_row(1);
+        }
+        let bottom = render_board(&a, 80, 24);
+        assert!(
+            !bottom.contains("▼ more"),
+            "en la ultima tarjeta no hay nada escondido abajo:\n{}",
+            bottom
+        );
+
+        // Y con lo que cabe de sobra no sobra ninguna marca.
+        let few = render_board(&board_with_n_todo(2), 80, 24);
+        assert!(
+            !few.contains("▲ more") && !few.contains("▼ more"),
+            "sin nada escondido no se avisa de nada:\n{}",
+            few
+        );
+    }
+
+    #[test]
+    fn the_selection_survives_the_markers_while_you_walk_the_whole_column() {
+        // La marca ocupa una linea, asi que el riesgo de este arreglo es tapar
+        // la tarjeta seleccionada: la prioridad es que la seleccion se vea
+        // ENTERA. Se recorre la columna entera comprobando las dos cosas a la
+        // vez, en los DOS tableros, porque `render_cards` es comun.
+        for n in [12usize, 15, 20] {
+            let mut a = board_with_n_todo(n);
+            for step in 0..n {
+                let key = a
+                    .selected()
+                    .and_then(|(l, i)| {
+                        if let Source::Jira(j) = &a.source {
+                            j.board.stories(l, a.col).get(i).map(|s| s.key.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("siempre hay una tarjeta seleccionada");
+                let screen = render_board(&a, 80, 24);
+                assert!(
+                    screen.contains(&key),
+                    "n={} paso {}: la seleccion ({}) no esta entera en pantalla:\n{}",
+                    n,
+                    step,
+                    key,
+                    screen
+                );
+                a.move_row(1);
+            }
+        }
+    }
+
+    #[test]
+    fn the_tmux_column_announces_what_it_hides_too() {
+        // Un dato medido en un sitio no es un dato universal: `render_cards` es
+        // comun, pero las tarjetas no —una de prompt gasta 3 lineas y una de
+        // story 5—, asi que el scroll cae en sitios distintos.
+        let mut a = App::empty(Source::Tmux);
+        for i in 1..=15 {
+            a.store.prompts.push(crate::store::Prompt {
+                text: format!("Prompt numero {} para la sesion", i),
+                lane: 0,
+            });
+        }
+        a.col = Col::Todo;
+        for _ in 0..12 {
+            a.move_row(1);
+        }
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains("▲ more") && screen.contains("▼ more"),
+            "el tablero de tmux tiene que avisar igual:\n{}",
+            screen
+        );
+        assert!(
+            screen.contains("Prompt numero 12"),
+            "la seleccion tiene que verse entera:\n{}",
+            screen
+        );
+    }
+
+    #[test]
     fn a_section_nobody_selected_still_shows_its_first_cards() {
         // SONDA DE CONTROL: "scrollear siempre al final" tambien haria pasar la
         // prueba de arriba, y dejaria las columnas que el usuario no toca
@@ -2028,6 +2210,8 @@ mod tests {
             budget
         );
     }
+
+
 
 
 }
