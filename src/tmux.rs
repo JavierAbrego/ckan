@@ -500,6 +500,11 @@ mod tests {
     /// Un `StateDir` de mentira para los tests que solo COMPONEN rutas o
     /// comandos. Ninguno de ellos escribe: lo que miden es la forma de la ruta,
     /// asi que basta con una raiz fija y no hace falta crear nada en disco.
+    ///
+    /// Y ahora es cierto de verdad: `StateDir::file()` compone sin tocar el
+    /// disco, y quien crea la carpeta son los dos caminos de escritura (ver
+    /// `StateDir::ensure_dir`). Mientras esto valia solo como intencion, esta
+    /// raiz se creaba sola en el temporal en cada `cargo test`.
     fn a_state() -> StateDir {
         StateDir::at("/tmp/ckan-tmux-tests")
     }

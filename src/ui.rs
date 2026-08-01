@@ -1642,18 +1642,15 @@ mod tests {
     /// Es UNO solo y compartido, a diferencia del `scratch_state()` de `app.rs`,
     /// que da uno por test: alli hace falta porque cada test ESCRIBE y dos en
     /// paralelo se pisarian el fichero. Aqui nadie escribe nunca, asi que el
-    /// directorio esta siempre vacio y compartirlo no acopla a nadie. El nombre
-    /// va sin pid por lo mismo: cada `cargo test` reutiliza el mismo en vez de
-    /// dejar uno nuevo por ejecucion.
+    /// directorio esta siempre vacio y compartirlo no acopla a nadie.
+    ///
+    /// Ni siquiera se crea: leer un board que no existe da el board por defecto,
+    /// que es lo que estos tests quieren, y `StateDir::file()` ya no crea nada al
+    /// componer la ruta (ver `StateDir::ensure_dir`). Mientras si lo hacia, esta
+    /// funcion dejaba un `ckan-ui-tests/ckan/` en el temporal en cada pasada
+    /// justo debajo del comentario que afirmaba que aqui nadie escribe.
     fn scratch_state() -> crate::store::StateDir {
-        use std::sync::OnceLock;
-        static DIR: OnceLock<crate::store::StateDir> = OnceLock::new();
-        DIR.get_or_init(|| {
-            let dir = std::env::temp_dir().join("ckan-ui-tests");
-            let _ = std::fs::create_dir_all(&dir);
-            crate::store::StateDir::at(dir)
-        })
-        .clone()
+        crate::store::StateDir::at(std::env::temp_dir().join("ckan-ui-tests"))
     }
 
     /// Lo que la pista ocupa EN COLUMNAS de terminal, que es la unidad en la que

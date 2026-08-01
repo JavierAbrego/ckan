@@ -128,17 +128,36 @@ impl StateDir {
         StateDir(base.into())
     }
 
-    /// El directorio `<base>/ckan`, creandolo si hace falta. Lo crea aqui y no
-    /// cada llamante porque los tres ficheros comparten carpeta.
+    /// El directorio `<base>/ckan`. SOLO compone la ruta: no toca el disco.
+    ///
+    /// Antes creaba la carpeta de paso, y eso convertia en escritura todo lo que
+    /// la usara. `file()` es publica y heredaba el efecto, asi que los caminos de
+    /// SOLO LECTURA —leer una senal, leer el board al arrancar, y todos los tests
+    /// que unicamente componen rutas— dejaban un `ckan/` recien creado alli donde
+    /// apuntaran. Tres comentarios de este repo justificaban decisiones con
+    /// "aqui no se escribe nada" y los tres eran falsos por esto.
+    ///
+    /// La creacion vive ahora en `ensure_dir`, que llaman los dos unicos caminos
+    /// que escriben. Cerrar la raiz es mejor que documentar la trampa: un nombre
+    /// que compone una ruta no puede mentir sobre su efecto.
     fn dir(&self) -> PathBuf {
-        let p = self.0.join("ckan");
-        let _ = std::fs::create_dir_all(&p);
-        p
+        self.0.join("ckan")
     }
 
-    /// Ruta de un fichero de estado.
+    /// Ruta de un fichero de estado. Composicion PURA: no crea nada.
     pub fn file(&self, name: &str) -> PathBuf {
         self.dir().join(name)
+    }
+
+    /// Crea el directorio de estado si no existia. Lo llaman SOLO los caminos de
+    /// escritura (`Store::save_without_pruning` y `Assignments::save`), justo
+    /// antes de escribir: es la unica situacion en la que hace falta que exista,
+    /// y separarlo de la composicion es lo que deja `file()` sin efectos.
+    ///
+    /// Un fallo no se propaga: la escritura que viene detras ya degrada sola si
+    /// el directorio no se pudo crear, y ahi es donde se decide que hacer.
+    fn ensure_dir(&self) {
+        let _ = std::fs::create_dir_all(self.dir());
     }
 
     /// La base de la que cuelga todo, tal cual se construyo. Solo la usan los
@@ -186,6 +205,9 @@ impl Store {
     /// ignorancia se cobre las notas de sesiones que siguen ahi.
     pub fn save_without_pruning(&self, state: &StateDir) {
         if let Ok(s) = serde_json::to_string_pretty(self) {
+            // Este es un camino de ESCRITURA, asi que aqui si se crea la
+            // carpeta. `file()` ya no lo hace: ver `StateDir::ensure_dir`.
+            state.ensure_dir();
             let p = state.file(BOARD_NAME);
             // Escritura atomica: si algo peta a media escritura, no corrompemos
             // el fichero bueno.
@@ -411,6 +433,9 @@ impl Assignments {
     /// media escritura, el fichero bueno sigue entero.
     pub fn save(&self, state: &StateDir) {
         if let Ok(s) = serde_json::to_string_pretty(self) {
+            // El otro camino de escritura, por el mismo motivo que en
+            // `Store::save_without_pruning`: ver `StateDir::ensure_dir`.
+            state.ensure_dir();
             let p = state.file(ASSIGNMENTS_NAME);
             let tmp = p.with_extension("json.tmp");
             if std::fs::write(&tmp, s).is_ok() {
@@ -451,6 +476,99 @@ mod tests {
             branch: format!("feat/{}", key.to_lowercase()),
             project_key: key.split('-').next().unwrap_or("").into(),
         }
+    }
+
+    /// Una raiz desechable y propia para las pruebas que miran el disco, con su
+    /// recogida en `Drop`.
+    ///
+    /// El borrado va en `Drop` y NO en una linea al final del test por la misma
+    /// razon que en `ScratchApp` (ver `app.rs`): una linea final solo corre por
+    /// el camino verde, asi que en cuanto una asercion falla —que es justo
+    /// cuando el test se repite— el directorio se queda. MEDIDO en esta misma
+    /// ronda: al mutar produccion para comprobar que estos tests tumban, los dos
+    /// se pusieron rojos y dejaron su directorio en el temporal.
+    struct ProbeRoot(PathBuf);
+
+    impl std::ops::Deref for ProbeRoot {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ProbeRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn probe_root(name: &str) -> ProbeRoot {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "ckan-store-tests-{}-{}-{}",
+            name,
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        ProbeRoot(p)
+    }
+
+    #[test]
+    fn composing_a_path_does_not_touch_the_disk() {
+        // EL DEFECTO DE ESTA RONDA, medido: `dir()` hacia `create_dir_all` de
+        // paso, asi que COMPONER una ruta escribia. `file()` es publica y
+        // heredaba el efecto, y con el tres comentarios del repo justificaban
+        // "aqui no se crea nada en disco" con una premisa falsa — cada uno con
+        // su `ckan/` recien creado al lado.
+        //
+        // Se comprueba con el directorio base SIN EXISTIR siquiera, que es el
+        // caso que delata la creacion: si algo lo crea, aparece de la nada.
+        let base = probe_root("pure");
+        let s = StateDir::at(&*base);
+
+        let board = s.file(BOARD_NAME);
+        let assign = s.file(ASSIGNMENTS_NAME);
+        // Y leer tampoco: `Store::load` y `Assignments::load` sobre un estado
+        // que no existe son los caminos de SOLO LECTURA reales.
+        let _ = Store::load(&s);
+        let _ = Assignments::load(&s, None);
+
+        assert!(
+            !base.exists(),
+            "componer y leer no pueden crear {}",
+            base.display()
+        );
+        // Y las rutas compuestas siguen siendo las de siempre.
+        assert_eq!(board, base.join("ckan").join(BOARD_NAME));
+        assert_eq!(assign, base.join("ckan").join(ASSIGNMENTS_NAME));
+    }
+
+    #[test]
+    fn saving_creates_the_directory_it_needs() {
+        // SONDA DE CONTROL de la de arriba. Sin esta mitad, el arreglo podria
+        // ser "no crear nunca" y las dos escrituras se irian al vacio en un
+        // estado recien estrenado — que es justo el primer arranque de ckan.
+        let base = probe_root("write");
+        let s = StateDir::at(&*base);
+        assert!(!base.exists(), "se parte de un estado que no existe");
+
+        let mut st = Store::default();
+        st.lane_names[0] = "uno".into();
+        st.save_without_pruning(&s);
+        assert!(
+            Store::load(&s).lane_names[0] == "uno",
+            "el board tiene que llegar al disco aunque el directorio no existiera"
+        );
+
+        let mut a = Assignments::default();
+        a.set(assignment("RM-9", "%17"));
+        a.save(&s);
+        assert!(
+            Assignments::load(&s, None).for_story("RM-9").is_some(),
+            "el registro tiene que llegar al disco aunque el directorio no existiera"
+        );
     }
 
     #[test]
