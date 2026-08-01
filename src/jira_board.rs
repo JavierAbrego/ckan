@@ -168,6 +168,8 @@ mod tests {
             status: status.into(),
             status_category: category.into(),
             attachments: Vec::new(),
+            description: String::new(),
+            description_truncated: false,
         }
     }
 

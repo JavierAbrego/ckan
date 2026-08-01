@@ -60,6 +60,28 @@ const CLAUDE_CMD: &str = "claude";
 /// cualquier glob del proyecto.
 const ATTACHMENTS_DIR: &str = ".ckan/attachments";
 
+/// El directorio de ckan dentro del worktree, que es lo que se excluye de git.
+///
+/// Se excluye `.ckan/` ENTERO y no cada cosa por separado: dentro caen ya dos
+/// artefactos (las imagenes y la descripcion) y cualquiera que se anada despues
+/// tendria que acordarse de excluirse solo, que es justo la clase de olvido que
+/// acabaria colando `.ckan/loquesea` en un PR.
+const CKAN_DIR: &str = ".ckan";
+
+/// Donde cae la descripcion de la story DENTRO del worktree.
+///
+/// Nombre FIJO y sin la clave (`.ckan/RM-9.md` seria repetir un dato que el
+/// `cwd` ya da): la sesion arranca dentro del worktree de ESA story y no hay
+/// ninguna otra descripcion con la que confundirla.
+///
+/// NO va en `.ckan/attachments/`: ese directorio es para lo que baja de Jira
+/// COMO ADJUNTO, y mezclarlas obligaria al recuento de imagenes a distinguir
+/// entre un fichero que es una captura y uno que no.
+///
+/// `.md` y no `.txt` porque el aplanado conserva encabezados, listas y bloques
+/// de codigo: ver `jira::flatten_adf`.
+const STORY_FILE: &str = ".ckan/story.md";
+
 /// Cuantas imagenes como maximo se bajan de una story.
 ///
 /// SUPUESTO FRAGIL aislado aqui: es un tope de sentido comun, no un limite de
@@ -125,6 +147,27 @@ impl Attachments {
     }
 }
 
+/// Lo que paso con la descripcion de una story.
+///
+/// Lleva el fallo y no solo el acierto por el mismo motivo que `Attachments`
+/// lleva los descartes: si el fichero no se pudo escribir, la sesion arranca sin
+/// el texto y el usuario tiene que enterarse. Creer que Claude leyo la
+/// descripcion cuando nunca la recibio hace que se lea como despiste de la
+/// sesion lo que fue un fichero que no llego.
+#[derive(Debug, Clone, Default)]
+pub struct Description {
+    /// Ruta del fichero escrito, relativa al worktree. Es lo que se le dice a la
+    /// sesion. Vacia si no habia descripcion o si no se pudo escribir.
+    pub path: Option<String>,
+    /// Cuantas LINEAS tiene lo que se escribio. Es la unidad en la que se cuenta
+    /// de cara al usuario, porque es lo que percibe al abrir el fichero.
+    pub lines: usize,
+    /// Si el texto venia recortado por pasar del tope. Se dice.
+    pub truncated: bool,
+    /// El motivo, ya redactado, de que no haya fichero habiendo texto.
+    pub failed: Option<String>,
+}
+
 /// Lo que el arranque hizo, para poder contarlo.
 #[derive(Debug, Clone)]
 pub struct Started {
@@ -136,6 +179,9 @@ pub struct Started {
     /// Que se bajo y que no. Nunca hace fallar el arranque: ver la tabla del
     /// encabezado del modulo.
     pub attachments: Attachments,
+    /// Si la descripcion llego al worktree. Tampoco hace fallar el arranque: es
+    /// informacion de apoyo, igual que los adjuntos.
+    pub description: Description,
     /// Estado al que se movio la tarjeta, o `None` si ya estaba en uno de
     /// desarrollo y no se llamo a Jira.
     ///
@@ -254,6 +300,14 @@ pub struct StoryRef<'a> {
     /// y sin filtrar: quien decide cuales valen es este modulo, y `list_stories`
     /// ya los trajo en la misma peticion, asi que no cuestan una llamada.
     pub attachments: &'a [Attachment],
+    /// La descripcion YA APLANADA a texto plano por `jira::flatten_adf`. Aqui
+    /// no llega ADF: interpretarlo es del modulo que habla con Jira, y dos
+    /// aplanadores acabarian divergiendo.
+    ///
+    /// Vacia cuando la story no tiene descripcion, que es el caso mas comun.
+    pub description: &'a str,
+    /// Si esa descripcion venia recortada por pasar del tope de Jira.
+    pub description_truncated: bool,
 }
 
 /// Arranca una story: worktree, pane y transicion, en ese orden.
@@ -295,12 +349,18 @@ pub fn start(
     // puede abortar el arranque: lo que falle sale en el mensaje final.
     let attachments = fetch_attachments(client, &wt.path, story);
 
+    // 2b. La descripcion, por las mismas dos razones exactas que los adjuntos:
+    // NECESITA el worktree (es su destino) y la sesion tiene que encontrarla YA
+    // AHI al abrirse. Una captura con una flecha dice DONDE; el texto dice QUE.
+    // Tampoco puede abortar el arranque: lo que falle sale en el mensaje final.
+    let description = write_description(&wt.path, story);
+
     // 3. Pane. Si la story ya tenia uno vivo, se reutiliza: arrancar dos veces
     // no puede dejar dos sesiones sobre el mismo worktree pisandose. La
     // pregunta ya se resolvio en el paso 0.
     let (pane_id, reused_pane) = match live_pane {
         Some(id) => (id, true),
-        None => match open_pane(&path_str, story, &wt.branch, &attachments) {
+        None => match open_pane(&path_str, story, &wt.branch, &attachments, &description) {
             Some(id) => (id, false),
             None => return Err(undo_worktree(repo, &wt, &path_str)),
         },
@@ -337,6 +397,7 @@ pub fn start(
             reused_worktree: wt.reused,
             reused_pane,
             attachments,
+            description,
             moved_to: None,
         });
     }
@@ -347,6 +408,7 @@ pub fn start(
             reused_worktree: wt.reused,
             reused_pane,
             attachments,
+            description,
             moved_to: Some(to),
         }),
         // Lo local se queda. Ver la tabla del encabezado del modulo.
@@ -386,8 +448,9 @@ fn open_pane(
     story: &StoryRef,
     branch: &str,
     attachments: &Attachments,
+    description: &Description,
 ) -> Option<String> {
-    let msg = context_msg(story, cwd, branch, attachments);
+    let msg = context_msg(story, cwd, branch, attachments, description);
     tmux::split_pane(cwd, CLAUDE_CMD, &[&msg])
 }
 
@@ -403,17 +466,38 @@ fn open_pane(
 ///
 /// Una story sin imagenes no cambia el mensaje NI UN CARACTER: la frase de los
 /// adjuntos solo aparece cuando hay alguno. Mencionar "no attachments" gastaria
-/// contexto en decir que no hay nada que mirar.
+/// contexto en decir que no hay nada que mirar. Lo mismo vale para la
+/// descripcion, que es el caso mas comun de los dos: en Jira una story sin
+/// descripcion es el estado por defecto.
+///
+/// De la descripcion viaja la RUTA y NO el texto, por el mismo motivo que con
+/// las imagenes: el `argv` tiene un limite del sistema, y una descripcion larga
+/// lo agotaria junto al resto del contexto. Es el patron ya validado en T09d.
 pub fn context_msg(
     story: &StoryRef,
     worktree_path: &str,
     branch: &str,
     attachments: &Attachments,
+    description: &Description,
 ) -> String {
     let mut msg = format!(
         "Working on {}: {} · Worktree: {} (branch {})",
         story.key, story.summary, worktree_path, branch
     );
+    if let Some(path) = &description.path {
+        // Se dice que esta RECORTADA cuando lo esta: sin eso, la sesion leeria
+        // un texto cortado a mitad creyendo que la story decia justo eso. El
+        // fichero lo repite dentro, pero el aviso vale donde ya se esta mirando.
+        msg.push_str(&format!(
+            " · The story description is in {}{} — read it first",
+            path,
+            if description.truncated {
+                " (truncated)"
+            } else {
+                ""
+            }
+        ));
+    }
     if !attachments.saved.is_empty() {
         msg.push_str(&format!(
             " · {} attached to the story, already downloaded: {}",
@@ -552,10 +636,15 @@ fn fetch_attachments(client: &JiraClient, worktree: &Path, story: &StoryRef) -> 
         // dejaria las imagenes ya escritas como untracked y acabarian en el PR.
         // Un fallo aqui no impide la descarga — se avisa y se sigue, porque el
         // usuario prefiere las imagenes con un aviso a ninguna imagen.
-        if let Err(e) = worktree::exclude_in_worktree(worktree, ATTACHMENTS_DIR) {
+        //
+        // Se excluye `.ckan` ENTERO y no `.ckan/attachments`: dentro cae tambien
+        // la descripcion (`.ckan/story.md`), y una exclusion por artefacto
+        // obligaria a cada cosa nueva a acordarse de excluirse sola. `exclude_in_worktree`
+        // es idempotente, asi que los dos pasos pueden pedir lo mismo.
+        if let Err(e) = worktree::exclude_in_worktree(worktree, CKAN_DIR) {
             skipped.push(format!(
                 "{} is NOT excluded from git ({}): remove it before committing",
-                ATTACHMENTS_DIR, e
+                CKAN_DIR, e
             ));
         }
     }
@@ -572,6 +661,118 @@ fn fetch_attachments(client: &JiraClient, worktree: &Path, story: &StoryRef) -> 
     }
 
     Attachments { saved, skipped }
+}
+
+/// Decide SI hay descripcion que escribir y CUANTAS LINEAS tiene, sin tocar el
+/// disco.
+///
+/// Es LA MISMA funcion de la que sale el recuento de la confirmacion y de la que
+/// sale la escritura, igual que `plan_downloads` con las imagenes, y por el mismo
+/// motivo, que es el principio que mas ha costado en este proyecto: lo que el
+/// usuario acepta tiene que ser lo que ocurre. Un recuento propio en la interfaz
+/// prometeria "12 lines" y escribiria otra cosa en cuanto una de las dos
+/// cambiara, y nadie se enteraria.
+///
+/// `None` cubre los dos casos vacios, que son los mas probables, y los cubre
+/// igual a proposito: la story SIN descripcion (el estado por defecto en Jira) y
+/// la que aplana a cadena vacia (solo una tabla vacia, solo un `rule`). En los
+/// dos no hay nada que ensenar, asi que no se escribe fichero: uno vacio le haria
+/// creer a la sesion que hay contexto donde no lo hay.
+fn plan_description(text: &str) -> Option<usize> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // `lines()` cuenta lo que el usuario ve al abrir el fichero, que es la
+    // unidad de la confirmacion. El texto viene ya normalizado y sin salto
+    // final, asi que no hay una linea fantasma al final.
+    Some(text.lines().count())
+}
+
+/// Cuantas lineas tendra la descripcion en el worktree, para poder ENSENARLO
+/// antes de aceptar.
+///
+/// Sale de `plan_description`, la misma funcion que decide que se escribe. No
+/// toca la red NI el disco: solo mira el texto que la carga ya trajo aplanado.
+pub fn preview_description(text: &str) -> Option<usize> {
+    plan_description(text)
+}
+
+/// "1 line" / "12 lines". Misma atencion que `images`: es un texto que el usuario
+/// lee cada vez que arranca una story.
+pub fn lines(n: usize) -> String {
+    if n == 1 {
+        "1 line".to_string()
+    } else {
+        format!("{} lines", n)
+    }
+}
+
+/// Escribe la descripcion en el worktree y cuenta que quedo.
+///
+/// NUNCA devuelve error: un fallo al escribirla no aborta el arranque. Es
+/// informacion de apoyo, exactamente igual que los adjuntos, y tirar un worktree
+/// valido porque un fichero de texto no se pudo dejar en disco seria
+/// desproporcionado. Lo que falla acaba en `failed`, que el mensaje final ensena.
+///
+/// El recuento de lineas sale de `plan_description`, la MISMA funcion de la que
+/// sale el de la confirmacion.
+fn write_description(worktree: &Path, story: &StoryRef) -> Description {
+    let text = story.description.trim();
+    let Some(count) = plan_description(text) else {
+        // Sin descripcion no se deja rastro: ni fichero, ni directorio, ni
+        // exclusion en git, ni mencion en el prompt. Una story sin descripcion
+        // arranca EXACTAMENTE igual que antes de que este paso existiera.
+        return Description::default();
+    };
+
+    let failed = |source: String| Description {
+        path: None,
+        lines: count,
+        truncated: story.description_truncated,
+        failed: Some(source),
+    };
+
+    let dest = worktree.join(STORY_FILE);
+    // `STORY_FILE` es una constante nuestra, no un dato de fuera, asi que el
+    // `parent` siempre existe; se degrada al worktree en vez de `unwrap()`.
+    let dir = dest.parent().unwrap_or(worktree);
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        return failed(format!("could not create {}: {}", CKAN_DIR, e));
+    }
+    // Excluir ANTES de escribir, mismo orden y mismo motivo que con las
+    // imagenes: si se excluyera despues, un fallo a mitad dejaria el fichero ya
+    // escrito como untracked y acabaria en el PR. Un fallo aqui NO impide
+    // escribir — el usuario prefiere la descripcion con un aviso a no tenerla —
+    // pero se dice, porque entonces si hay algo que quitar antes de commitear.
+    let mut exclude_warning = None;
+    if let Err(e) = worktree::exclude_in_worktree(worktree, CKAN_DIR) {
+        exclude_warning = Some(format!(
+            "{} is NOT excluded from git ({}): remove it before committing",
+            CKAN_DIR, e
+        ));
+    }
+
+    // Atomica (`.tmp` + rename) como el resto de escrituras del proyecto: una
+    // escritura cortada a mitad dejaria media descripcion en el worktree, y la
+    // sesion que se abre justo despues la leeria creyendo que es la story
+    // entera. Es peor que no tenerla.
+    let tmp = dest.with_extension("md.tmp");
+    if let Err(e) = std::fs::write(&tmp, format!("{}\n", text)) {
+        let _ = std::fs::remove_file(&tmp);
+        return failed(format!("could not write {}: {}", STORY_FILE, e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return failed(format!("could not write {}: {}", STORY_FILE, e));
+    }
+
+    Description {
+        path: Some(STORY_FILE.to_string()),
+        lines: count,
+        truncated: story.description_truncated,
+        failed: exclude_warning,
+    }
 }
 
 /// Nombre de fichero SEGURO a partir del que puso quien subio el adjunto.
@@ -851,6 +1052,8 @@ mod tests {
             status: "To Do",
             project_key: "RM",
             attachments: &[],
+            description: "",
+            description_truncated: false,
         }
     }
 
@@ -871,6 +1074,7 @@ mod tests {
             "/home/me/revolucionmusic.com-rm-9",
             "feat/rm-9",
             &Attachments::default(),
+            &Description::default(),
         );
         assert_eq!(
             msg,
@@ -886,7 +1090,7 @@ mod tests {
         // La decision que este test protege: T09 abre la sesion, no lanza un
         // bucle autonomo. Un `/manager` colado aqui desarrollaria la story
         // entera sin supervision.
-        let msg = context_msg(&story(), "/tmp/x", "feat/rm-9", &Attachments::default());
+        let msg = context_msg(&story(), "/tmp/x", "feat/rm-9", &Attachments::default(), &Description::default());
         assert!(!msg.contains("/manager"), "{}", msg);
         // Ninguna LINEA empieza por un comando slash, que es como se lanzaria un
         // bucle. Buscar "/" a secas no valdria: las rutas llevan barras.
@@ -903,12 +1107,15 @@ mod tests {
             status: "To Do",
             project_key: "VT",
             attachments: &[],
+            description: "",
+            description_truncated: false,
         };
         let msg = context_msg(
             &s,
             "/home/me/vortextual.com-vt-3",
             "feat/vt-3",
             &Attachments::default(),
+            &Description::default(),
         );
         assert!(msg.contains("Añadir búsqueda 🔎 al índice"));
     }
@@ -929,8 +1136,10 @@ mod tests {
             status: "To Do",
             project_key: "RM",
             attachments: &[],
+            description: "",
+            description_truncated: false,
         };
-        let msg = context_msg(&s, "/home/me/repo-rm-13", "feat/rm-13", &Attachments::default());
+        let msg = context_msg(&s, "/home/me/repo-rm-13", "feat/rm-13", &Attachments::default(), &Description::default());
         assert!(msg.contains(r#"Fix "login" $(id) `whoami` ñ 🎸"#), "{}", msg);
         assert_eq!(msg.lines().count(), 1);
     }
@@ -948,7 +1157,7 @@ mod tests {
             ],
             skipped: Vec::new(),
         };
-        let msg = context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &a);
+        let msg = context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &a, &Description::default());
         assert!(msg.contains(".ckan/attachments/shot.png"), "{}", msg);
         assert!(msg.contains(".ckan/attachments/flecha.png"), "{}", msg);
         assert!(msg.contains("2 images"), "{}", msg);
@@ -964,7 +1173,7 @@ mod tests {
         let before = "Working on RM-9: Arreglar el reproductor de audio · \
              Worktree: /home/me/repo-rm-9 (branch feat/rm-9)";
         assert_eq!(
-            context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &Attachments::default()),
+            context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &Attachments::default(), &Description::default()),
             before
         );
         // Y tampoco cuando hubo adjuntos pero ninguno se pudo bajar: la sesion
@@ -974,7 +1183,7 @@ mod tests {
             skipped: vec!["notas.pdf (not an image: application/pdf)".into()],
         };
         assert_eq!(
-            context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &only_skipped),
+            context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &only_skipped, &Description::default()),
             before
         );
     }
@@ -1550,6 +1759,8 @@ mod tests {
             status: "To Do",
             project_key: "RM",
             attachments: &list,
+            description: "",
+            description_truncated: false,
         };
         let _ = fetch_attachments(&client, &root, &probe);
         assert!(
@@ -1585,6 +1796,8 @@ mod tests {
                 status: (*d).into(),
                 status_category: "indeterminate".into(),
                 attachments: Vec::new(),
+                description: String::new(),
+                description_truncated: false,
             };
             assert_eq!(
                 crate::jira_board::column_for(&s),
@@ -1661,5 +1874,310 @@ mod tests {
         assert!(s.contains("were kept"));
         assert!(s.contains("NOT moved"));
         assert!(s.contains("%42"));
+    }
+
+    // ---- la descripcion ----
+
+    /// La misma story, con la descripcion puesta.
+    fn story_with(description: &str) -> StoryRef<'_> {
+        StoryRef {
+            description,
+            ..story()
+        }
+    }
+
+    /// Un worktree de mentira para las pruebas que tocan disco.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("ckan-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::create_dir_all(&root).is_ok());
+        root
+    }
+
+    #[test]
+    fn the_session_is_told_where_the_description_is() {
+        // El criterio principal de T09e: sin la RUTA, la sesion sabe que hay una
+        // descripcion pero no puede leerla, que es igual de ciego que no saberlo.
+        let d = Description {
+            path: Some(STORY_FILE.into()),
+            lines: 12,
+            truncated: false,
+            failed: None,
+        };
+        let msg = context_msg(
+            &story(),
+            "/home/me/repo-rm-9",
+            "feat/rm-9",
+            &Attachments::default(),
+            &d,
+        );
+        assert!(msg.contains(".ckan/story.md"), "{}", msg);
+        // Sigue siendo UNA linea: ver el doc de `context_msg`.
+        assert_eq!(msg.lines().count(), 1);
+    }
+
+    #[test]
+    fn the_prompt_never_carries_the_description_text_itself() {
+        // El patron validado en T09d: al `argv` va la ruta, no el contenido. Una
+        // descripcion larga agotaria el limite del sistema junto al resto del
+        // contexto, y el mensaje se perderia entero.
+        let long = "linea con contenido real\n".repeat(400);
+        let d = Description {
+            path: Some(STORY_FILE.into()),
+            lines: 400,
+            truncated: false,
+            failed: None,
+        };
+        let msg = context_msg(
+            &story_with(&long),
+            "/home/me/repo-rm-9",
+            "feat/rm-9",
+            &Attachments::default(),
+            &d,
+        );
+        assert!(!msg.contains("linea con contenido real"), "el texto viajo en el argv");
+        assert!(msg.contains(".ckan/story.md"), "{}", msg);
+        assert!(msg.len() < 400, "el mensaje crecio con el texto: {}", msg.len());
+    }
+
+    #[test]
+    fn a_truncated_description_says_so_in_the_prompt() {
+        // Un aviso que miente es peor que ninguno: si la sesion no sabe que el
+        // texto esta cortado, leera el final como si fuera el final de la story.
+        let d = Description {
+            path: Some(STORY_FILE.into()),
+            lines: 900,
+            truncated: true,
+            failed: None,
+        };
+        let msg = context_msg(&story(), "/w", "feat/rm-9", &Attachments::default(), &d);
+        assert!(msg.contains("truncated"), "{}", msg);
+    }
+
+    #[test]
+    fn a_story_without_a_description_gets_exactly_the_message_it_got_before() {
+        // La regresion mas probable de T09e. El caso MAS COMUN en Jira es la
+        // story sin descripcion, y su mensaje no puede cambiar ni un caracter.
+        let before = "Working on RM-9: Arreglar el reproductor de audio · \
+             Worktree: /home/me/repo-rm-9 (branch feat/rm-9)";
+        assert_eq!(
+            context_msg(
+                &story(),
+                "/home/me/repo-rm-9",
+                "feat/rm-9",
+                &Attachments::default(),
+                &Description::default()
+            ),
+            before
+        );
+        // Y tampoco cuando habia texto pero el fichero no se pudo escribir: la
+        // sesion no puede recibir una ruta que no existe.
+        let failed = Description {
+            path: None,
+            lines: 12,
+            truncated: false,
+            failed: Some("could not write .ckan/story.md: No space left on device".into()),
+        };
+        assert_eq!(
+            context_msg(
+                &story(),
+                "/home/me/repo-rm-9",
+                "feat/rm-9",
+                &Attachments::default(),
+                &failed
+            ),
+            before
+        );
+    }
+
+    #[test]
+    fn the_description_and_the_images_travel_together_without_stepping_on_each_other() {
+        // T09d intacta: anadir la descripcion no puede haberse comido las rutas
+        // de las imagenes ni al reves.
+        let a = Attachments {
+            saved: vec![".ckan/attachments/shot.png".into()],
+            skipped: Vec::new(),
+        };
+        let d = Description {
+            path: Some(STORY_FILE.into()),
+            lines: 3,
+            truncated: false,
+            failed: None,
+        };
+        let msg = context_msg(&story(), "/w", "feat/rm-9", &a, &d);
+        assert!(msg.contains(".ckan/attachments/shot.png"), "{}", msg);
+        assert!(msg.contains(".ckan/story.md"), "{}", msg);
+        assert!(msg.contains("1 image"), "{}", msg);
+        assert_eq!(msg.lines().count(), 1);
+    }
+
+    #[test]
+    fn the_line_count_the_confirmation_shows_is_the_one_the_file_gets() {
+        // El principio que ya costo tres correcciones en T09d: preview y
+        // ejecucion salen de la MISMA funcion. Aqui se comprueba contra el
+        // fichero de verdad, no contra otra cuenta.
+        let root = scratch("desc-count");
+        let text = "# Que pasa\n\nSe para al cambiar de pista.\n\n- Firefox\n- Chrome";
+        let shown = preview_description(text).expect("hay descripcion");
+
+        let out = write_description(&root, &story_with(text));
+        assert_eq!(out.lines, shown, "la confirmacion prometio otra cosa");
+
+        // Y el fichero se verifica por CONTENIDO, no por existir.
+        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+        assert_eq!(on_disk.trim_end().lines().count(), shown);
+        assert!(on_disk.contains("# Que pasa"), "{:?}", on_disk);
+        assert!(on_disk.contains("- Firefox"), "{:?}", on_disk);
+        assert_eq!(out.path.as_deref(), Some(STORY_FILE));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_story_without_a_description_leaves_no_trace_on_disk() {
+        // Mismo criterio que con los adjuntos: sin descripcion, ni fichero, ni
+        // directorio, ni exclusion. Un `.ckan` vacio en todo worktree seria un
+        // rastro que nadie pidio.
+        let root = scratch("desc-notrace");
+        let out = write_description(&root, &story());
+
+        assert!(out.path.is_none(), "{:?}", out);
+        assert!(out.failed.is_none(), "{:?}", out);
+        assert_eq!(out.lines, 0);
+        assert!(!root.join(CKAN_DIR).exists(), "se creo {}", CKAN_DIR);
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "quedo rastro en el worktree: {:?}", left);
+
+        // SONDA DE CONTROL: la medida tiene que distinguir. Con descripcion, el
+        // MISMO camino SI deja rastro, asi que lo de arriba no es una asercion
+        // vacia sobre un codigo que nunca escribe nada.
+        let probe = write_description(&root, &story_with("hay texto aqui"));
+        assert_eq!(probe.path.as_deref(), Some(STORY_FILE));
+        assert!(
+            root.join(STORY_FILE).exists(),
+            "la sonda no disparo: con descripcion tendria que haberse escrito {}",
+            STORY_FILE
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_description_that_flattens_to_nothing_writes_no_file() {
+        // Solo una tabla vacia, solo un `rule`: `flatten_adf` devuelve cadena
+        // vacia y aqui no se escribe nada. Un fichero vacio haria creer a la
+        // sesion que hay contexto donde no lo hay.
+        let root = scratch("desc-empty");
+        for empty in ["", "   ", "\n\n\n", "  \n \t \n "] {
+            let out = write_description(&root, &story_with(empty));
+            assert!(out.path.is_none(), "{:?} escribio fichero", empty);
+            assert!(!root.join(STORY_FILE).exists(), "{:?}", empty);
+            assert!(preview_description(empty).is_none(), "{:?}", empty);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_description_with_accents_cjk_emoji_and_shell_syntax_lands_verbatim() {
+        // Prueba con datos que no son ASCII, y con lo que un shell interpretaria:
+        // nada se ejecuta porque nada se interpola, el texto va a un FICHERO.
+        let root = scratch("desc-utf8");
+        let text = "Añadir búsqueda 日本語 🎸\n\nEjecuta $(id) y `whoami` con \"comillas\"";
+        let out = write_description(&root, &story_with(text));
+        assert_eq!(out.path.as_deref(), Some(STORY_FILE));
+
+        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+        assert!(on_disk.contains("Añadir búsqueda 日本語 🎸"), "{:?}", on_disk);
+        // Literal: ni ejecutado, ni escapado, ni sustituido.
+        assert!(on_disk.contains("$(id)"), "{:?}", on_disk);
+        assert!(on_disk.contains("`whoami`"), "{:?}", on_disk);
+        assert!(on_disk.contains("\"comillas\""), "{:?}", on_disk);
+        assert!(!on_disk.contains("uid="), "se ejecuto $(id): {:?}", on_disk);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_file_never_carries_a_stray_temporary_next_to_it() {
+        // La escritura es atomica (`.tmp` + rename): el temporal no puede
+        // quedarse, o la sesion se encontraria con dos ficheros y el `git status`
+        // del worktree con basura.
+        let root = scratch("desc-atomic");
+        let _ = write_description(&root, &story_with("una descripcion cualquiera"));
+        let left: Vec<String> = std::fs::read_dir(root.join(CKAN_DIR))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["story.md".to_string()], "{:?}", left);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writing_the_description_twice_replaces_it_instead_of_appending() {
+        // Arrancar la misma story dos veces (que es un caso normal: `s` sobre una
+        // story ya empezada) no puede dejar la descripcion duplicada dentro.
+        let root = scratch("desc-twice");
+        let _ = write_description(&root, &story_with("primera version"));
+        let _ = write_description(&root, &story_with("segunda version"));
+        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+        assert_eq!(on_disk, "segunda version\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_write_failure_is_reported_and_never_claims_a_path() {
+        // Politica de fallo: no aborta el arranque, pero SE DICE. Y sobre todo,
+        // no se anuncia una ruta que no existe: la sesion no la podria abrir.
+        //
+        // Se fuerza el fallo poniendo un FICHERO donde tiene que ir el
+        // directorio `.ckan`, que es un fallo real de `create_dir_all`.
+        let root = scratch("desc-failure");
+        assert!(std::fs::write(root.join(CKAN_DIR), "no soy un directorio").is_ok());
+
+        let out = write_description(&root, &story_with("hay texto que no se podra escribir"));
+        assert!(out.path.is_none(), "anuncio una ruta que no existe: {:?}", out);
+        let why = out.failed.expect("un fallo se dice");
+        assert!(why.contains(CKAN_DIR), "{}", why);
+        // Y el recuento sobrevive para poder decir cuanto se perdio.
+        assert_eq!(out.lines, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_line_count_reads_in_english_without_a_stray_plural() {
+        assert_eq!(lines(0), "0 lines");
+        assert_eq!(lines(1), "1 line");
+        assert_eq!(lines(12), "12 lines");
+    }
+
+    #[test]
+    fn the_description_file_is_not_mixed_in_with_the_attachments() {
+        // Decision cerrada: `.ckan/attachments/` es para lo que baja de Jira COMO
+        // ADJUNTO. Meter ahi la descripcion obligaria al recuento de imagenes a
+        // distinguir que fichero es una captura y cual no.
+        assert!(!STORY_FILE.starts_with(ATTACHMENTS_DIR), "{}", STORY_FILE);
+        // Nombre FIJO, sin la clave: el `cwd` de la sesion ya dice de que story
+        // es, y repetirlo en el nombre seria un dato duplicado que envejece.
+        assert_eq!(STORY_FILE, ".ckan/story.md");
+        // `.md` y no `.txt`: el aplanado conserva encabezados y listas.
+        assert!(STORY_FILE.ends_with(".md"), "{}", STORY_FILE);
+    }
+
+    #[test]
+    fn the_exclusion_covers_the_whole_ckan_directory_and_not_just_the_images() {
+        // Si la exclusion siguiera siendo `.ckan/attachments`, `.ckan/story.md`
+        // apareceria como untracked y acabaria en el PR de T12. Es la regresion
+        // que este test existe para impedir.
+        assert_eq!(CKAN_DIR, ".ckan");
+        assert!(STORY_FILE.starts_with(&format!("{}/", CKAN_DIR)), "{}", STORY_FILE);
+        assert!(ATTACHMENTS_DIR.starts_with(&format!("{}/", CKAN_DIR)), "{}", ATTACHMENTS_DIR);
     }
 }

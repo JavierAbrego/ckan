@@ -93,7 +93,32 @@ const ISSUE_PATH: &str = "/issue";
 /// cuantas imagenes trae la story sin tocar la red al pulsar `s`: el dato ya
 /// esta cargado. La contrapartida aceptada es que el recuento puede quedarse
 /// viejo si alguien adjunta algo despues del ultimo refresco; para eso esta `r`.
-const SEARCH_FIELDS: &str = "summary,status,attachment";
+/// `description` entra por la misma puerta y con el mismo argumento: viaja en la
+/// peticion que ya se hacia. La contrapartida es que vuelve a traer el ADF que
+/// el comentario de arriba se felicitaba por no traer, y es un coste aceptado a
+/// sabiendas: sin el texto, la sesion ve las capturas de la story y no lo que
+/// las explica. `MAX_DESCRIPTION_BYTES` acota lo que de ahi acaba en disco.
+const SEARCH_FIELDS: &str = "summary,status,attachment,description";
+
+/// Tope de lo que se escribe de una descripcion, en BYTES.
+///
+/// SUPUESTO FRAGIL aislado aqui: es un tope de sentido comun, no un limite de
+/// Jira. 32 KB de texto son unas 500 lineas, asi que cualquier descripcion real
+/// cabe entera; lo que frena es la patologica, un volcado de logs pegado en el
+/// campo. No se copia el tope de las imagenes (10 MB) porque una imagen es
+/// binaria y esto es texto que alguien tiene que leer.
+///
+/// Al superarse SE DICE, igual que con los adjuntos descartados: ver
+/// `flatten_adf`.
+pub const MAX_DESCRIPTION_BYTES: usize = 32 * 1024;
+
+/// Lo que se anade al final de una descripcion recortada.
+///
+/// Va DENTRO del texto y no solo en el mensaje de estado porque el fichero se
+/// lee sin el mensaje delante: quien abra `.ckan/story.md` a mitad de una sesion
+/// tiene que ver ahi mismo que aquello no acaba, y no creer que la story decia
+/// justo eso.
+const TRUNCATED_MARK: &str = "\n\n[truncated: the description is longer than 32 KB]";
 
 /// Cuantos issues por pagina. El maximo que acepta Jira es 100; pedimos eso
 /// para gastar el minimo de peticiones en proyectos con muchas stories.
@@ -141,6 +166,26 @@ pub struct Story {
     ///
     /// Tampoco cuesta una peticion extra: ver `SEARCH_FIELDS`.
     pub attachments: Vec<Attachment>,
+    /// La descripcion YA APLANADA a texto plano, o vacia si la story no tiene.
+    ///
+    /// Se aplana AQUI y no en el llamante porque lo que llega de Jira es ADF (un
+    /// arbol JSON anidado) y ese formato no debe salir de este modulo: si el
+    /// `Value` viajara, cualquiera acabaria recorriendolo por su cuenta y habria
+    /// dos aplanadores que divergen. Lo que sale es lo que un humano leeria.
+    ///
+    /// Vacia cubre los DOS casos que no se distinguen ni hacen falta distinguir:
+    /// la story sin descripcion (lo normal en Jira, el campo ni viene) y la que
+    /// aplana a nada (una tabla vacia, un `rule` suelto). En los dos no hay
+    /// texto que ensenar, y quien la usa no escribe fichero.
+    ///
+    /// Tampoco cuesta una peticion extra: ver `SEARCH_FIELDS`.
+    pub description: String,
+    /// Si la descripcion se recorto por pasar de `MAX_DESCRIPTION_BYTES`.
+    ///
+    /// Va aparte y no se deduce de la longitud del texto: la marca de recorte
+    /// ocupa, asi que comparar el tamano final contra el tope daria falsos
+    /// negativos. Un recorte se dice, como cualquier descarte.
+    pub description_truncated: bool,
 }
 
 /// Un fichero adjunto a una story, con lo justo para decidir si se baja y donde.
@@ -173,6 +218,275 @@ impl Attachment {
     pub fn is_image(&self) -> bool {
         self.mime_type.to_ascii_lowercase().starts_with("image/")
     }
+}
+
+/// Aplana un documento ADF a texto plano legible.
+///
+/// FUNCION PURA: no toca red ni disco. Es la unica parte de este modulo que se
+/// puede ejercitar entera sin un Jira delante, y por eso los tests la cubren a
+/// fondo.
+///
+/// Opera sobre `serde_json::Value` generico y NO sobre structs por tipo de nodo.
+/// ADF crece: Atlassian anade tipos (paneles, expands, tablas, tarjetas) sin
+/// avisar, y unos structs cerrados envejecerian con cada uno.
+///
+/// # La regla que hace que esto funcione
+///
+/// ANTE UN NODO DESCONOCIDO SE RECORREN SUS HIJOS IGUALMENTE. Es el nucleo del
+/// diseno, no una tolerancia: una `table` que no sabemos formatear SIGUE
+/// LLEVANDO NODOS `text` DENTRO, y las tablas son un formato corriente en las
+/// descripciones de Jira. Ignorar lo desconocido perderia media descripcion sin
+/// que nada lo delatara.
+///
+/// # Los nodos sin texto pero con significado se MARCAN
+///
+/// Una imagen incrustada, una mencion o un enlace no llevan `text`, pero ahi
+/// habia algo. Dejar un hueco silencioso le haria creer a la sesion que en ese
+/// punto la descripcion no decia nada, que es peor que una marca fea:
+/// `media` -> `[image]`, `mention` -> su `attrs.text`, `emoji` -> su
+/// `attrs.shortName`, `inlineCard` -> su `attrs.url`.
+///
+/// Sin `unwrap()`: todo el recorrido va por `.get()`/`.as_str()` y degrada a
+/// vacio. Un ADF con la forma cambiada da menos texto, nunca un panico.
+///
+/// Devuelve el texto ya normalizado y si hubo que recortarlo.
+pub fn flatten_adf(doc: &serde_json::Value) -> (String, bool) {
+    let mut out = String::new();
+    walk_adf(doc, &mut out);
+    let mut text = normalize_text(&out);
+    // Un separador al final no separa nada, igual que uno al principio (que
+    // `walk_adf` ya descarta). Se quita aqui y no alli porque solo al terminar
+    // se sabe que no venia nada detras. Se repite porque un ADF puede traer
+    // varios seguidos, que es lo que deja el editor al borrar entre dos reglas.
+    while let Some(rest) = text.strip_suffix("---") {
+        if !rest.trim().is_empty() && !rest.ends_with('\n') {
+            // "algo---" no es un separador, es texto que acaba en guiones.
+            break;
+        }
+        text = rest.trim_end().to_string();
+    }
+
+    if text.len() <= MAX_DESCRIPTION_BYTES {
+        return (text, false);
+    }
+    // Recorte en frontera de CARACTER aunque el tope sea en bytes, igual que
+    // `truncate_to_bytes` en los nombres de fichero: partir un multibyte daria
+    // un fichero que no es UTF-8 valido y que la sesion no podria ni abrir.
+    let cut = cut_at_char_boundary(&text, MAX_DESCRIPTION_BYTES);
+    (format!("{}{}", cut.trim_end(), TRUNCATED_MARK), true)
+}
+
+/// El recorrido en si. Anade a `out` lo que cada nodo aporta.
+///
+/// Separado de `flatten_adf` para que la normalizacion y el tope se apliquen UNA
+/// vez sobre el resultado y no en cada nivel de la recursion.
+fn walk_adf(node: &serde_json::Value, out: &mut String) {
+    // Un array es una lista de nodos hermanos: `content` llega asi.
+    if let Some(items) = node.as_array() {
+        for item in items {
+            walk_adf(item, out);
+        }
+        return;
+    }
+    let Some(obj) = node.as_object() else {
+        // Ni objeto ni array: una hoja suelta que no es un nodo ADF. No aporta.
+        return;
+    };
+    let kind = obj.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let attr = |name: &str| {
+        obj.get("attrs")
+            .and_then(|a| a.get(name))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    };
+
+    match kind {
+        // --- hojas de texto ---
+        "text" => {
+            out.push_str(obj.get("text").and_then(|t| t.as_str()).unwrap_or(""));
+            return;
+        }
+        "hardBreak" => {
+            out.push('\n');
+            return;
+        }
+        // --- hojas sin texto pero con significado ---
+        // Se marcan para que no queden como un hueco. `media` no lleva el nombre
+        // del fichero de forma fiable (`attrs.id` es un uuid), asi que la marca
+        // generica es lo unico honesto que se puede decir: ahi habia una imagen.
+        "media" => {
+            out.push_str("[image]");
+            return;
+        }
+        "mention" => {
+            // `attrs.text` ya viene con la arroba ("@Javier"). Sin el, la
+            // mencion es un id opaco que no le dice nada a nadie.
+            out.push_str(attr("text"));
+            return;
+        }
+        "emoji" => {
+            // El `shortName` (":tada:") y no el `text`: el segundo puede venir
+            // vacio, y un nombre corto se lee igual de bien que el glifo.
+            out.push_str(attr("shortName"));
+            return;
+        }
+        "inlineCard" => {
+            // La url es TODO lo que la tarjeta lleva: el titulo lo resuelve el
+            // navegador contra el servicio, no viaja en el ADF.
+            out.push_str(attr("url"));
+            return;
+        }
+        "rule" => {
+            // Una separacion horizontal no es texto, pero SI es estructura: sin
+            // ella dos secciones distintas quedarian pegadas.
+            //
+            // Solo cuenta cuando SEPARA algo, y por eso no se emite con la
+            // salida aun vacia. MEDIDO contra el Jira real: una descripcion de
+            // solo estructura (un `rule` y una tabla vacia, que es lo que deja
+            // el editor al borrar el contenido y no el formato) aplanaba a
+            // "---" y escribia un `.ckan/story.md` de una linea. La sesion abria
+            // un fichero que no dice NADA creyendo que ahi estaba el contexto,
+            // que es justo lo que el caso vacio existe para evitar. Un separador
+            // final se cae solo en `normalize_text`.
+            if !out.trim().is_empty() {
+                push_block(out, "---");
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // --- nodos con hijos ---
+    //
+    // El prefijo se calcula ANTES de recorrer, y el bloque se cierra DESPUES.
+    // Lo que NO se hace es cortar aqui por tipo desconocido: ver el doc.
+    let prefix = match kind {
+        "heading" => {
+            // El nivel viene en `attrs.level` como numero. Se acota a 1..=6
+            // porque mas almohadillas dejan de ser un encabezado en Markdown.
+            let level = obj
+                .get("attrs")
+                .and_then(|a| a.get("level"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .clamp(1, 6) as usize;
+            format!("{} ", "#".repeat(level))
+        }
+        "listItem" => "- ".to_string(),
+        "blockquote" => "> ".to_string(),
+        _ => String::new(),
+    };
+
+    // El codigo se envuelve en vallas para que se vea que lo es: en un `.md` un
+    // bloque sin marcar se confunde con prosa mal escrita.
+    if kind == "codeBlock" {
+        let mut inner = String::new();
+        walk_adf(obj.get("content").unwrap_or(&serde_json::Value::Null), &mut inner);
+        // El lenguaje, si Jira lo trae, para que el resaltado del `.md` valga.
+        push_block(out, &format!("```{}\n{}\n```", attr("language"), inner.trim_end()));
+        return;
+    }
+
+    let mut inner = String::new();
+    walk_adf(obj.get("content").unwrap_or(&serde_json::Value::Null), &mut inner);
+    let inner = inner.trim_matches('\n');
+    if inner.is_empty() {
+        // Un nodo que no aporto texto no aporta tampoco su prefijo: un "- "
+        // suelto o una almohadilla vacia serian ruido que aparenta contenido.
+        return;
+    }
+
+    match kind {
+        // Los que son un BLOQUE: van separados del anterior y del siguiente.
+        "paragraph" | "heading" | "blockquote" | "panel" => {
+            push_block(out, &format!("{}{}", prefix, inner));
+        }
+        // Un item de lista ocupa su LINEA, no un bloque: separarlos con una
+        // linea en blanco convertiria toda lista en una lista suelta.
+        "listItem" => {
+            push_line(out, &format!("{}{}", prefix, inner));
+        }
+        // Las listas son un bloque que contiene lineas; los items ya se
+        // separaron solos.
+        "bulletList" | "orderedList" => {
+            push_block(out, inner);
+        }
+        // TODO LO DEMAS, conocido o no (`doc`, `table`, `mediaSingle`,
+        // `expand`, y lo que Atlassian invente manana): se aporta lo que sus
+        // hijos dieron, sin formato propio. Es la regla del doc: perder el
+        // formato de una tabla es un mal menor; perder su texto no.
+        _ => out.push_str(&inner),
+    }
+}
+
+/// Anade `s` como bloque: separado del contenido previo por una linea en blanco.
+fn push_block(out: &mut String, s: &str) {
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
+    }
+    out.push_str(s);
+    out.push_str("\n\n");
+}
+
+/// Anade `s` en su propia linea, sin linea en blanco de por medio.
+fn push_line(out: &mut String, s: &str) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(s);
+    out.push('\n');
+}
+
+/// Deja la salida presentable: sin espacios al final de linea, sin mas de dos
+/// saltos seguidos y sin sobrantes en los extremos.
+///
+/// No es cosmetica: un ADF real genera parrafos vacios con muchisima facilidad
+/// (basta pulsar Enter dos veces en el editor de Jira), y sin esto una
+/// descripcion de cuatro frases sale con diez lineas en blanco por medio y no
+/// cabe en una pantalla.
+fn normalize_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut blanks = 0usize;
+    for line in s.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            blanks += 1;
+            // Como mucho UNA linea en blanco seguida, que es lo que separa dos
+            // parrafos; a partir de ahi solo es hueco.
+            if blanks > 1 || out.is_empty() {
+                continue;
+            }
+            out.push('\n');
+            continue;
+        }
+        blanks = 0;
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.trim().to_string()
+}
+
+/// El prefijo mas largo de `s` que cabe en `max` bytes sin partir un caracter.
+///
+/// `floor_char_boundary` haria esto en una linea, pero sigue siendo inestable en
+/// el compilador estable, asi que se busca la frontera con `char_indices`.
+///
+/// Es la misma necesidad que en `orchestrator::truncate_to_bytes` y no la misma
+/// funcion a proposito: alli el tope lo impone el sistema de ficheros sobre un
+/// nombre, aqui lo imponemos nosotros sobre un texto, y unir las dos ataria dos
+/// modulos por un detalle que solo comparten de casualidad. Ademas cruzaria la
+/// frontera al reves: `jira.rs` no depende del orquestador.
+fn cut_at_char_boundary(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let end = s
+        .char_indices()
+        .map(|(i, _)| i)
+        .take_while(|i| *i <= max)
+        .last()
+        .unwrap_or(0);
+    &s[..end]
 }
 
 /// Una transicion tal y como la ofrece Jira DESDE EL ESTADO ACTUAL de la story.
@@ -878,6 +1192,16 @@ struct Fields {
     /// tablero fallaria al deserializar y se perderia el proyecto entero.
     #[serde(default)]
     attachment: Vec<RawAttachment>,
+    /// ADF sin interpretar: un arbol JSON cuyos tipos de nodo Atlassian amplia
+    /// con el tiempo. Se guarda como `Value` generico y NO como structs por tipo
+    /// de nodo a proposito: unos structs cerrados envejecerian con cada tipo
+    /// nuevo, y ademas fallarian al deserializar justo lo que hay que recorrer.
+    ///
+    /// `Option` porque Jira OMITE el campo en una story sin descripcion, que es
+    /// el estado por defecto de toda tarjeta recien creada. Ademas puede venir
+    /// literalmente `null`, que `Option` tambien recoge.
+    #[serde(default)]
+    description: Option<serde_json::Value>,
 }
 
 /// Forma real de un elemento de `fields.attachment`, MEDIDA contra el Jira real.
@@ -1050,6 +1374,13 @@ fn encode_path_segment(s: &str) -> String {
 impl From<Issue> for Story {
     fn from(i: Issue) -> Story {
         let status = i.fields.status;
+        // Sin campo no hay nada que aplanar, y el resultado es el mismo que el
+        // de una descripcion que aplana a vacio: no hay texto. Los dos casos se
+        // tratan igual aguas abajo, asi que no hacen falta dos representaciones.
+        let (description, description_truncated) = match &i.fields.description {
+            Some(v) => flatten_adf(v),
+            None => (String::new(), false),
+        };
         Story {
             key: i.key,
             // Un issue sin summary es raro pero posible (permisos de campo).
@@ -1072,6 +1403,8 @@ impl From<Issue> for Story {
                 .into_iter()
                 .map(Attachment::from)
                 .collect(),
+            description,
+            description_truncated,
         }
     }
 }
@@ -1252,6 +1585,10 @@ mod tests {
                 // esta respuesta fallaria al deserializar y se perderia el
                 // proyecto entero: es la regresion mas probable de T09d.
                 attachments: Vec::new(),
+                // Un `doc` con `content` vacio aplana a nada: no hay texto que
+                // ensenar, igual que si el campo no viniera.
+                description: String::new(),
+                description_truncated: false,
             }]
         );
     }
@@ -1752,6 +2089,466 @@ mod tests {
         assert_eq!(encode_path_segment("a?b=c"), "a%3Fb%3Dc");
         // Multibyte, byte a byte: la clave puede venir de la configuracion.
         assert_eq!(encode_path_segment("ñ"), "%C3%B1");
+    }
+
+    // ---- el aplanador de ADF ----
+    //
+    // Todos sin red: `flatten_adf` es una funcion pura y es la parte de este
+    // modulo que mas se puede equivocar en silencio.
+
+    /// Aplana un ADF escrito como literal JSON. Los tests hablan de descripciones
+    /// y no de `serde_json::Value`.
+    fn flat(raw: &str) -> String {
+        let v: serde_json::Value = serde_json::from_str(raw).expect("must deserialise");
+        flatten_adf(&v).0
+    }
+
+    #[test]
+    fn a_nested_adf_document_flattens_to_the_text_a_human_would_read() {
+        // Forma REAL de una descripcion de varios parrafos, tal y como la manda
+        // el editor de Jira: texto anidado dos niveles bajo `doc`.
+        let out = flat(
+            r#"{"type":"doc","version":1,"content":[
+                {"type":"paragraph","content":[{"type":"text","text":"El reproductor se para al cambiar de pista."}]},
+                {"type":"paragraph","content":[{"type":"text","text":"Pasa solo en Firefox."}]}
+            ]}"#,
+        );
+        assert_eq!(
+            out,
+            "El reproductor se para al cambiar de pista.\n\nPasa solo en Firefox."
+        );
+    }
+
+    #[test]
+    fn the_marks_of_a_paragraph_do_not_break_the_text() {
+        // Negrita, cursiva y enlaces llegan como `marks` sobre nodos `text`
+        // hermanos: el parrafo viene TROCEADO, y unir mal los trozos daria
+        // "textoen negritamas texto".
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[
+                {"type":"text","text":"Falla al "},
+                {"type":"text","text":"guardar","marks":[{"type":"strong"}]},
+                {"type":"text","text":" el disco."}
+            ]}]}"#,
+        );
+        assert_eq!(out, "Falla al guardar el disco.");
+    }
+
+    #[test]
+    fn headings_and_lists_survive_as_markdown() {
+        // Es por esto que el fichero es `.md` y no `.txt`.
+        let out = flat(
+            r#"{"type":"doc","content":[
+                {"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"Pasos"}]},
+                {"type":"bulletList","content":[
+                    {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"Abrir el disco"}]}]},
+                    {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"Pulsar play"}]}]}
+                ]}
+            ]}"#,
+        );
+        assert_eq!(out, "## Pasos\n\n- Abrir el disco\n- Pulsar play");
+        // Los items van en LINEAS seguidas: una linea en blanco entre ellos
+        // convertiria toda lista en una sucesion de listas de un elemento.
+        assert!(!out.contains("Abrir el disco\n\n- Pulsar"), "{}", out);
+    }
+
+    #[test]
+    fn an_ordered_list_flattens_too() {
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"orderedList","content":[
+                {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"uno"}]}]},
+                {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"dos"}]}]}
+            ]}]}"#,
+        );
+        assert_eq!(out, "- uno\n- dos");
+    }
+
+    #[test]
+    fn a_code_block_is_fenced_so_it_reads_as_code() {
+        let out = flat(
+            r#"{"type":"doc","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"La traza:"}]},
+                {"type":"codeBlock","attrs":{"language":"rust"},"content":[
+                    {"type":"text","text":"panic!(\"boom\");"}
+                ]}
+            ]}"#,
+        );
+        assert_eq!(out, "La traza:\n\n```rust\npanic!(\"boom\");\n```");
+    }
+
+    #[test]
+    fn a_code_block_without_a_language_still_reads_as_code() {
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"codeBlock","content":[
+                {"type":"text","text":"cargo test"}
+            ]}]}"#,
+        );
+        assert_eq!(out, "```\ncargo test\n```");
+    }
+
+    #[test]
+    fn an_unknown_node_still_gives_up_the_text_inside_it() {
+        // EL caso que decidio el diseno. Una `table` es un formato corriente en
+        // las descripciones de Jira y no sabemos formatearla, pero LLEVA nodos
+        // `text` dentro. Ignorarla perderia media descripcion sin que nada lo
+        // delatara, que es el peor fallo posible aqui.
+        let out = flat(
+            r#"{"type":"doc","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"Antes."}]},
+                {"type":"table","attrs":{"isNumberColumnEnabled":false},"content":[
+                    {"type":"tableRow","content":[
+                        {"type":"tableHeader","content":[{"type":"paragraph","content":[{"type":"text","text":"Navegador"}]}]},
+                        {"type":"tableHeader","content":[{"type":"paragraph","content":[{"type":"text","text":"Resultado"}]}]}
+                    ]},
+                    {"type":"tableRow","content":[
+                        {"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"Firefox"}]}]},
+                        {"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"se para"}]}]}
+                    ]}
+                ]},
+                {"type":"paragraph","content":[{"type":"text","text":"Despues."}]}
+            ]}"#,
+        );
+        // No se promete el formato de la tabla; se promete que NADA de su texto
+        // se pierde, que es lo que la sesion necesita.
+        for word in ["Antes.", "Navegador", "Resultado", "Firefox", "se para", "Despues."] {
+            assert!(out.contains(word), "se perdio {:?}: {:?}", word, out);
+        }
+    }
+
+    #[test]
+    fn a_node_type_that_did_not_exist_yet_is_recursed_into_as_well() {
+        // La otra mitad de la misma regla: ADF crece, y un tipo que Atlassian
+        // invente manana tiene que rendir su texto igual, sin tocar este codigo.
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"somethingBrandNew2030","attrs":{"x":1},"content":[
+                {"type":"paragraph","content":[{"type":"text","text":"texto dentro de lo desconocido"}]}
+            ]}]}"#,
+        );
+        assert_eq!(out, "texto dentro de lo desconocido");
+    }
+
+    #[test]
+    fn nodes_with_meaning_but_no_text_are_marked_instead_of_silently_dropped() {
+        // Un hueco silencioso le haria creer a la sesion que ahi no habia nada.
+        let out = flat(
+            r#"{"type":"doc","content":[
+                {"type":"mediaSingle","attrs":{"layout":"center"},"content":[
+                    {"type":"media","attrs":{"id":"abc-123","type":"file","collection":"x"}}
+                ]},
+                {"type":"paragraph","content":[
+                    {"type":"mention","attrs":{"id":"5f0a","text":"@Javier"}},
+                    {"type":"text","text":" mira esto "},
+                    {"type":"emoji","attrs":{"shortName":":tada:","text":"🎉"}},
+                    {"type":"text","text":" "},
+                    {"type":"inlineCard","attrs":{"url":"https://example.com/x"}}
+                ]}
+            ]}"#,
+        );
+        assert!(out.contains("[image]"), "{}", out);
+        assert!(out.contains("@Javier"), "{}", out);
+        assert!(out.contains(":tada:"), "{}", out);
+        assert!(out.contains("https://example.com/x"), "{}", out);
+    }
+
+    #[test]
+    fn a_hard_break_becomes_a_line_break_and_a_rule_a_separator() {
+        let out = flat(
+            r#"{"type":"doc","content":[
+                {"type":"paragraph","content":[
+                    {"type":"text","text":"linea uno"},
+                    {"type":"hardBreak"},
+                    {"type":"text","text":"linea dos"}
+                ]},
+                {"type":"rule"},
+                {"type":"paragraph","content":[{"type":"text","text":"otra seccion"}]}
+            ]}"#,
+        );
+        assert_eq!(out, "linea uno\nlinea dos\n\n---\n\notra seccion");
+    }
+
+    #[test]
+    fn a_blockquote_and_a_panel_keep_their_text() {
+        let out = flat(
+            r#"{"type":"doc","content":[
+                {"type":"blockquote","content":[{"type":"paragraph","content":[{"type":"text","text":"lo dijo soporte"}]}]},
+                {"type":"panel","attrs":{"panelType":"warning"},"content":[
+                    {"type":"paragraph","content":[{"type":"text","text":"ojo con la cache"}]}
+                ]}
+            ]}"#,
+        );
+        assert_eq!(out, "> lo dijo soporte\n\nojo con la cache");
+    }
+
+    #[test]
+    fn a_description_with_only_structure_and_no_text_flattens_to_nothing() {
+        // REGRESION MEDIDA contra el Jira real: esto es lo que deja el editor
+        // cuando se borra el contenido pero no el formato, y aplanaba a "---".
+        // El orquestador veia UNA LINEA, escribia `.ckan/story.md`, y la
+        // confirmacion anunciaba "1 line": la sesion abria un fichero que no
+        // dice NADA creyendo que ahi estaba el contexto de la story.
+        assert_eq!(
+            flat(
+                r#"{"type":"doc","version":1,"content":[
+                    {"type":"rule"},
+                    {"type":"table","attrs":{},"content":[{"type":"tableRow","content":[
+                        {"type":"tableCell","content":[{"type":"paragraph","content":[]}]}]}]},
+                    {"type":"paragraph","content":[]}
+                ]}"#
+            ),
+            ""
+        );
+        // Un `rule` suelto tampoco es contenido: un separador que no separa nada.
+        assert_eq!(flat(r#"{"type":"doc","content":[{"type":"rule"}]}"#), "");
+        assert_eq!(
+            flat(r#"{"type":"doc","content":[{"type":"rule"},{"type":"rule"}]}"#),
+            ""
+        );
+        // Y una tabla vacia sola, que es el otro caso del criterio.
+        assert_eq!(
+            flat(r#"{"type":"doc","content":[{"type":"table","content":[]}]}"#),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_rule_that_really_separates_two_sections_survives() {
+        // La SONDA DE CONTROL del test de arriba: si el arreglo hubiera sido
+        // borrar el `rule` a secas, este test seguiria en verde solo si de
+        // verdad se conserva cuando separa algo. Sin el, "no emitir nunca la
+        // regla" pasaria por bueno y se perderia estructura real.
+        let out = flat(
+            r#"{"type":"doc","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"seccion uno"}]},
+                {"type":"rule"},
+                {"type":"paragraph","content":[{"type":"text","text":"seccion dos"}]}
+            ]}"#,
+        );
+        assert_eq!(out, "seccion uno\n\n---\n\nseccion dos");
+    }
+
+    #[test]
+    fn a_trailing_rule_is_dropped_but_text_ending_in_dashes_is_not() {
+        // Una regla al final no separa nada.
+        assert_eq!(
+            flat(
+                r#"{"type":"doc","content":[
+                    {"type":"paragraph","content":[{"type":"text","text":"lo unico que dice"}]},
+                    {"type":"rule"}
+                ]}"#
+            ),
+            "lo unico que dice"
+        );
+        // Pero un texto que ACABA en guiones es texto del usuario y se respeta:
+        // recortarlo seria perder lo que escribio.
+        assert_eq!(
+            flat(r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"firma ---"}]}]}"#),
+            "firma ---"
+        );
+    }
+
+    #[test]
+    fn an_absent_description_flattens_to_nothing() {
+        // El estado por defecto de toda story recien creada: Jira ni manda el
+        // campo. No hay texto, y quien lo use no escribira fichero.
+        let raw = r#"{"issues":[{"key":"RM-5","fields":{"summary":"Sin descripcion"}}]}"#;
+        let page: SearchPage = serde_json::from_str(raw).expect("must deserialise");
+        let s = Story::from(page.issues.into_iter().next().expect("one issue"));
+        assert_eq!(s.description, "");
+        assert!(!s.description_truncated);
+    }
+
+    #[test]
+    fn a_null_description_flattens_to_nothing_too() {
+        // Jira tambien puede mandar el campo a `null` al vaciarlo.
+        let raw = r#"{"issues":[{"key":"RM-6","fields":{"description":null}}]}"#;
+        let page: SearchPage = serde_json::from_str(raw).expect("must deserialise");
+        let s = Story::from(page.issues.into_iter().next().expect("one issue"));
+        assert_eq!(s.description, "");
+    }
+
+    #[test]
+    fn a_doc_without_content_flattens_to_nothing() {
+        // Un `doc` sin la clave `content`: no se puede indexar a ciegas.
+        assert_eq!(flat(r#"{"type":"doc","version":1}"#), "");
+        // Y con `content` vacio.
+        assert_eq!(flat(r#"{"type":"doc","version":1,"content":[]}"#), "");
+        // Y un documento que solo tiene estructura sin texto: sigue sin haber
+        // nada que ensenarle a la sesion.
+        assert_eq!(
+            flat(r#"{"type":"doc","content":[{"type":"paragraph","content":[]},{"type":"paragraph"}]}"#),
+            ""
+        );
+    }
+
+    #[test]
+    fn an_adf_with_the_wrong_shape_degrades_instead_of_panicking() {
+        // Sin `unwrap()`: lo que no encaja da menos texto, nunca un panico.
+        assert_eq!(flat(r#"{"type":"paragraph","content":"no es un array"}"#), "");
+        assert_eq!(flat(r#"{"type":"text","text":42}"#), "");
+        assert_eq!(flat("null"), "");
+        assert_eq!(flat("[]"), "");
+        assert_eq!(flat("\"una cadena suelta\""), "");
+        // Un nodo sin `type` se trata como desconocido: sus hijos se recorren.
+        assert_eq!(
+            flat(r#"{"content":[{"type":"text","text":"aun asi se lee"}]}"#),
+            "aun asi se lee"
+        );
+    }
+
+    #[test]
+    fn empty_paragraphs_do_not_pile_up_blank_lines() {
+        // Un ADF real los genera con solo pulsar Enter varias veces en el editor.
+        // Sin normalizar, una descripcion de dos frases sale con diez lineas en
+        // blanco por medio y no cabe en una pantalla.
+        let out = flat(
+            r#"{"type":"doc","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"uno"}]},
+                {"type":"paragraph","content":[]},
+                {"type":"paragraph","content":[]},
+                {"type":"paragraph","content":[]},
+                {"type":"paragraph","content":[{"type":"text","text":"dos"}]}
+            ]}"#,
+        );
+        assert_eq!(out, "uno\n\ndos");
+        assert!(!out.contains("\n\n\n"), "{:?}", out);
+    }
+
+    #[test]
+    fn the_output_has_no_trailing_whitespace_anywhere() {
+        let out = flat(
+            r#"{"type":"doc","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"con espacios al final    "}]},
+                {"type":"paragraph","content":[{"type":"text","text":"  y al principio"}]}
+            ]}"#,
+        );
+        for l in out.lines() {
+            assert_eq!(l, l.trim_end(), "linea con espacios al final: {:?}", l);
+        }
+        assert_eq!(out, out.trim());
+    }
+
+    #[test]
+    fn a_description_with_accents_cjk_and_emoji_survives_intact() {
+        // Prueba con datos que no son ASCII: es lo normal en este proyecto.
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[
+                {"type":"text","text":"Añadir búsqueda 日本語 🎸 al índice"}
+            ]}]}"#,
+        );
+        assert_eq!(out, "Añadir búsqueda 日本語 🎸 al índice");
+    }
+
+    #[test]
+    fn shell_looking_text_travels_as_plain_text() {
+        // El texto va a un FICHERO y su ruta al `argv`; nada se interpola en un
+        // shell. Este test guarda que el aplanador no escapa ni recorta nada por
+        // su cuenta: lo que el usuario escribio es lo que la sesion lee.
+        let out = flat(
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[
+                {"type":"text","text":"Ejecuta $(id) y `whoami` con \"comillas\" y 'simples'"}
+            ]}]}"#,
+        );
+        assert_eq!(
+            out,
+            "Ejecuta $(id) y `whoami` con \"comillas\" y 'simples'"
+        );
+    }
+
+    #[test]
+    fn a_description_over_the_cap_is_cut_and_says_so() {
+        // Una descripcion patologica: un volcado pegado en el campo.
+        let long = "x".repeat(MAX_DESCRIPTION_BYTES * 2);
+        let doc = serde_json::json!({
+            "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": long}]}]
+        });
+        let (text, truncated) = flatten_adf(&doc);
+        assert!(truncated, "un recorte se dice");
+        assert!(text.len() <= MAX_DESCRIPTION_BYTES + TRUNCATED_MARK.len(), "{}", text.len());
+        // Y lo dice DENTRO del fichero: quien lo abra sin el mensaje de estado
+        // delante tiene que ver ahi mismo que aquello no acaba.
+        assert!(text.contains("truncated"), "{}", &text[text.len() - 80..]);
+    }
+
+    #[test]
+    fn a_cut_description_is_still_valid_utf8() {
+        // El tope es en BYTES y el recorte en frontera de CARACTER: partir un
+        // multibyte daria un fichero que la sesion no podria ni abrir. Con 3
+        // bytes por caracter, el corte cae dentro de uno con casi total certeza.
+        let long = "日".repeat(MAX_DESCRIPTION_BYTES);
+        let doc = serde_json::json!({
+            "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": long}]}]
+        });
+        let (text, truncated) = flatten_adf(&doc);
+        assert!(truncated);
+        // Que sea un `String` ya garantiza UTF-8 valido; lo que se comprueba es
+        // que no se colo un caracter de reemplazo ni se perdio la marca.
+        assert!(!text.contains('\u{FFFD}'), "se partio un multibyte");
+        assert!(text.contains("truncated"), "{}", text.len());
+        assert!(text.starts_with('日'));
+        // Y los bytes reales del texto util no pasan del tope.
+        let body = text.trim_end_matches(TRUNCATED_MARK);
+        assert!(body.len() <= MAX_DESCRIPTION_BYTES, "{}", body.len());
+    }
+
+    #[test]
+    fn a_description_just_under_the_cap_is_not_touched() {
+        // La sonda de control del test anterior: sin ella, un aplanador que
+        // recortara SIEMPRE tambien lo pasaria.
+        let text = "a".repeat(MAX_DESCRIPTION_BYTES - 10);
+        let doc = serde_json::json!({
+            "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]
+        });
+        let (out, truncated) = flatten_adf(&doc);
+        assert!(!truncated);
+        assert_eq!(out.len(), MAX_DESCRIPTION_BYTES - 10);
+        assert!(!out.contains("truncated"));
+    }
+
+    #[test]
+    fn the_description_field_is_requested_in_the_same_call_as_the_rest() {
+        // La decision que hace que la descripcion no cueste ninguna peticion
+        // nueva: viaja en el `fields` que `list_stories` ya pedia. Si alguien lo
+        // quitara de aqui, TODA story llegaria sin descripcion en silencio.
+        assert!(
+            SEARCH_FIELDS.split(',').any(|f| f == "description"),
+            "{}",
+            SEARCH_FIELDS
+        );
+        // Y sin romper lo de T09d, que viaja en la misma peticion.
+        assert!(SEARCH_FIELDS.split(',').any(|f| f == "attachment"), "{}", SEARCH_FIELDS);
+    }
+
+    #[test]
+    fn a_real_story_carries_its_flattened_description_end_to_end() {
+        // El camino completo desde la respuesta de Jira hasta `Story`, que es lo
+        // que el orquestador consume. Con adjuntos delante, para que la mezcla
+        // de los dos campos de T09d y T09e quede cubierta.
+        let raw = r#"{
+            "isLast": true,
+            "issues": [{
+                "key": "RM-9",
+                "fields": {
+                    "summary": "Arreglar el reproductor",
+                    "status": {"name": "To Do", "statusCategory": {"key": "new"}},
+                    "attachment": [{"filename":"shot.png","mimeType":"image/png","size":70,
+                                    "content":"https://x/attachment/content/10000"}],
+                    "description": {"type":"doc","version":1,"content":[
+                        {"type":"heading","attrs":{"level":1},"content":[{"type":"text","text":"Qué pasa"}]},
+                        {"type":"paragraph","content":[{"type":"text","text":"Se para al cambiar de pista."}]}
+                    ]}
+                }
+            }]
+        }"#;
+        let page: SearchPage = serde_json::from_str(raw).expect("must deserialise");
+        let s = Story::from(page.issues.into_iter().next().expect("one issue"));
+        assert_eq!(s.description, "# Qué pasa\n\nSe para al cambiar de pista.");
+        assert!(!s.description_truncated);
+        // T09d intacta: la descripcion no se come los adjuntos.
+        assert_eq!(s.attachments.len(), 1);
+        assert!(s.attachments[0].is_image());
     }
 
     #[test]

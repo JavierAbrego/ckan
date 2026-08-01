@@ -1125,7 +1125,10 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
     let inner = block.inner(a);
     f.render_widget(block, a);
 
-    let label = |t: &str| Span::styled(format!("{:<10}", t), Style::default().fg(FAINT));
+    // 13 y no 10: "description" son 11 caracteres, y con 10 el valor se pegaria
+    // a la etiqueta sin separacion, rompiendo la columna que forman las demas.
+    // 13 deja dos espacios incluso tras la etiqueta mas larga.
+    let label = |t: &str| Span::styled(format!("{:<13}", t), Style::default().fg(FAINT));
     let value = |t: String| Span::styled(t, Style::default().fg(TEXT));
 
     // El estado ya de desarrollo se dice aqui y no despues: es la diferencia
@@ -1162,6 +1165,31 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
         Line::from(branch_line),
         Line::from(vec![label("card"), value(card)]),
     ];
+
+    // La descripcion se cuenta en LINEAS y no en bytes ni en caracteres: es lo
+    // que el usuario percibe al abrir el fichero, y es la misma unidad con la
+    // que ya se cuentan las imagenes ("2 images"). El recuento sale de la MISMA
+    // funcion que decide lo que se escribe, no de un `lines()` propio: prometer
+    // 12 y escribir otra cosa seria aceptar una cosa y que ocurriera otra.
+    //
+    // Esta linea SI aparece siempre, con `none` cuando no hay descripcion, al
+    // reves que la de imagenes. La diferencia no es un descuido: una story sin
+    // descripcion es el caso MAS COMUN en Jira (es el estado por defecto), y es
+    // justo cuando el usuario querra saber que la sesion va a arrancar sin
+    // contexto escrito, mientras aun puede cancelar y rellenarla.
+    let desc = match crate::orchestrator::preview_description(&s.description) {
+        Some(n) => {
+            let mut t = crate::orchestrator::lines(n);
+            if s.description_truncated {
+                // Un recorte se dice ANTES de aceptar: lo que la sesion va a
+                // leer no es la descripcion entera.
+                t.push_str(" (truncated)");
+            }
+            t
+        }
+        None => "none".to_string(),
+    };
+    lines.push(Line::from(vec![label("description"), value(desc)]));
 
     // El recuento de imagenes sale de lo que la carga YA trajo: pulsar `s` no
     // hace ninguna peticion, y meter red en este camino convertiria en una
@@ -1389,5 +1417,141 @@ mod tests {
         });
         let narrowest = sec.iter().map(|r| r.width).min().unwrap_or(0);
         assert_eq!(narrowest as usize, NARROWEST_SECTION);
+    }
+
+    // ---- la confirmacion del arranque, DIBUJADA de verdad ----
+    //
+    // Un texto que no se renderiza no existe: estas pruebas pintan el cuadro
+    // sobre un backend de prueba a 80x24 (el tamano minimo) y LEEN la pantalla,
+    // en vez de comprobar la cadena que se le pasa al widget.
+
+    /// El cuadro de confirmacion, ya pintado a `w`x`h`, como texto plano.
+    fn render_start_confirm(s: &Start, w: u16, h: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut term = ratatui::Terminal::new(backend).expect("terminal de prueba");
+        term.draw(|f| draw_start_confirm(f, f.area(), s))
+            .expect("debe dibujar");
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Una confirmacion cualquiera, con la descripcion que se le pase.
+    fn confirm_with(description: &str, truncated: bool) -> Start {
+        Start {
+            story_key: "RM-9".into(),
+            summary: "Arreglar el reproductor".into(),
+            status: "To Do".into(),
+            project_key: "RM".into(),
+            repo: std::path::PathBuf::from("/home/me/revolucionmusic.com"),
+            worktree_path: std::path::PathBuf::from("/home/me/revolucionmusic.com-rm-9"),
+            branch: "feat/rm-9".into(),
+            nominal_branch: "feat/rm-9".into(),
+            target: "In Dev / In Development / In Progress".into(),
+            attachments: Vec::new(),
+            description: description.into(),
+            description_truncated: truncated,
+        }
+    }
+
+    #[test]
+    fn the_confirmation_announces_the_line_count_at_80x24() {
+        // El criterio de aceptacion: la confirmacion dice cuantas LINEAS trae la
+        // descripcion ANTES de aceptar, y se ve en la pantalla del usuario mas
+        // estrecha que soportamos.
+        let s = confirm_with("uno\ndos\ntres\ncuatro", false);
+        let screen = render_start_confirm(&s, 80, 24);
+        assert!(screen.contains("description"), "{}", screen);
+        assert!(screen.contains("4 lines"), "{}", screen);
+    }
+
+    #[test]
+    fn the_confirmation_says_none_when_there_is_no_description() {
+        // El caso MAS COMUN en Jira, y justo cuando el usuario querra saber que
+        // la sesion arranca sin contexto escrito, mientras aun puede cancelar.
+        let screen = render_start_confirm(&confirm_with("", false), 80, 24);
+        assert!(screen.contains("description"), "{}", screen);
+        assert!(screen.contains("none"), "{}", screen);
+        // Y NO puede anunciar lineas que no hay.
+        assert!(!screen.contains("lines"), "{}", screen);
+    }
+
+    #[test]
+    fn the_confirmation_says_when_the_description_is_cut() {
+        // Un aviso que miente es peor que ninguno: lo que la sesion va a leer no
+        // es la descripcion entera, y eso se acepta sabiendolo.
+        let long = "linea\n".repeat(900);
+        let screen = render_start_confirm(&confirm_with(&long, true), 80, 24);
+        assert!(screen.contains("truncated"), "{}", screen);
+        assert!(screen.contains("900 lines"), "{}", screen);
+    }
+
+    #[test]
+    fn the_line_count_shown_is_the_one_the_orchestrator_would_write() {
+        // Preview y ejecucion salen de la MISMA funcion. Si la interfaz contara
+        // por su cuenta, prometeria un numero y el fichero tendria otro.
+        let text = "# Que pasa\n\nSe para al cambiar de pista.\n\n- Firefox\n- Chrome";
+        let expected = crate::orchestrator::preview_description(text).expect("hay texto");
+        let screen = render_start_confirm(&confirm_with(text, false), 80, 24);
+        assert!(
+            screen.contains(&crate::orchestrator::lines(expected)),
+            "la pantalla no ensena {} lineas:\n{}",
+            expected,
+            screen
+        );
+    }
+
+    #[test]
+    fn the_confirmation_never_dumps_the_description_text() {
+        // Decision cerrada: NO se vuelca un extracto. El cuadro ya lleva
+        // worktree, rama, transicion e imagenes, y a 80x24 el texto se corta —
+        // un texto que no se renderiza no existe.
+        let text = "PRIMERALINEARECONOCIBLE\nsegunda\ntercera";
+        let screen = render_start_confirm(&confirm_with(text, false), 80, 24);
+        assert!(!screen.contains("PRIMERALINEARECONOCIBLE"), "{}", screen);
+        assert!(screen.contains("3 lines"), "{}", screen);
+    }
+
+    #[test]
+    fn the_labels_stay_in_one_column_when_the_longest_one_is_shown() {
+        // "description" son 11 caracteres: con la columna de 10 que habia antes,
+        // el valor se pegaria a la etiqueta y romperia la alineacion de todas.
+        let screen = render_start_confirm(&confirm_with("una linea", false), 80, 24);
+        let line = screen
+            .lines()
+            .find(|l| l.contains("description"))
+            .unwrap_or_else(|| panic!("no se pinto la linea:\n{}", screen));
+        assert!(
+            line.contains("description  "),
+            "la etiqueta se come la separacion: {:?}",
+            line
+        );
+    }
+
+    #[test]
+    fn the_confirmation_still_shows_the_worktree_the_branch_and_the_card() {
+        // T09d y lo anterior INTACTO: la linea nueva no puede haber empujado
+        // fuera del cuadro lo que ya se ensenaba, que es lo irreversible.
+        let mut s = confirm_with("una linea", false);
+        s.attachments = vec![crate::jira::Attachment {
+            filename: "shot.png".into(),
+            mime_type: "image/png".into(),
+            size: 100,
+            content_url: "https://x/attachment/content/1".into(),
+        }];
+        let screen = render_start_confirm(&s, 80, 24);
+        assert!(screen.contains("worktree"), "{}", screen);
+        assert!(screen.contains("branch"), "{}", screen);
+        assert!(screen.contains("card"), "{}", screen);
+        assert!(screen.contains("images"), "{}", screen);
+        assert!(screen.contains("1 image"), "{}", screen);
+        assert!(screen.contains("description"), "{}", screen);
+        assert!(screen.contains("[y] start"), "{}", screen);
     }
 }

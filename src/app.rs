@@ -174,6 +174,16 @@ pub struct Start {
     /// `list_stories`. La contrapartida aceptada es que puede estar viejo si
     /// alguien adjunto algo tras el ultimo refresco; `r` lo actualiza.
     pub attachments: Vec<crate::jira::Attachment>,
+    /// La descripcion de la story, YA APLANADA a texto plano por `jira.rs`.
+    ///
+    /// Se copia aqui por el mismo motivo que los adjuntos: lo que el usuario
+    /// acepta tiene que ser EXACTAMENTE lo que se escribe, y una recarga entre
+    /// la pregunta y la respuesta la cambiaria bajo los pies. De aqui sale
+    /// tambien el recuento de lineas de la confirmacion, SIN ninguna peticion
+    /// nueva al pulsar `s`: vino en el mismo `fields` que el resto.
+    pub description: String,
+    /// Si esa descripcion venia recortada por pasar del tope.
+    pub description_truncated: bool,
 }
 
 pub struct App {
@@ -1142,6 +1152,8 @@ impl App {
             repo,
             target: orchestrator::dev_state_label(),
             attachments: story.attachments.clone(),
+            description: story.description.clone(),
+            description_truncated: story.description_truncated,
         });
     }
 
@@ -1172,6 +1184,8 @@ impl App {
             status: &s.status,
             project_key: &s.project_key,
             attachments: &s.attachments,
+            description: &s.description,
+            description_truncated: s.description_truncated,
         };
         let existing = j.assignments.for_story(&s.story_key).cloned();
         // El pane que acaba de nacer, para darlo por vivo sin esperar al
@@ -1266,6 +1280,20 @@ fn start_summary(key: &str, pane_id: &str, done: &orchestrator::Started) -> Stri
         None => "already in progress, not moved".to_string(),
     };
     let mut msg = format!("{} started · {} · ", key, wt);
+    // Una story SIN descripcion no anade nada, igual que una sin adjuntos: el
+    // mensaje queda identico al de antes de que este paso existiera. Y cuando SI
+    // la hay se cuenta en LINEAS, la misma unidad que enseno la confirmacion.
+    if done.description.path.is_some() {
+        msg.push_str(&format!(
+            "description {}{} · ",
+            orchestrator::lines(done.description.lines),
+            if done.description.truncated {
+                " (truncated)"
+            } else {
+                ""
+            }
+        ));
+    }
     // Una story SIN adjuntos no anade nada: el mensaje tiene que quedar
     // identico al de antes de que este paso existiera.
     if !done.attachments.is_empty() {
@@ -1275,6 +1303,12 @@ fn start_summary(key: &str, pane_id: &str, done: &orchestrator::Started) -> Stri
         ));
     }
     msg.push_str(&format!("{} {} · {}", pane, pane_id, card));
+    // Un fallo al escribir la descripcion NO aborta el arranque, asi que este es
+    // el UNICO sitio donde el usuario se entera. Callarlo le haria creer que la
+    // sesion leyo un texto que nunca recibio.
+    if let Some(why) = &done.description.failed {
+        msg.push_str(&format!(" · description not available to the session: {}", why));
+    }
     if !done.attachments.skipped.is_empty() {
         // El motivo de cada descarte, no un recuento: "2 skipped" no le dice al
         // usuario si fue por tamano, por tipo o por un fallo de red, que son
@@ -1340,6 +1374,8 @@ mod tests {
                         status: status.into(),
                         status_category: "new".into(),
                         attachments: Vec::new(),
+                        description: String::new(),
+                        description_truncated: false,
                     },
                     Story {
                         key: "RM-12".into(),
@@ -1347,6 +1383,8 @@ mod tests {
                         status: "To Do".into(),
                         status_category: "new".into(),
                         attachments: Vec::new(),
+                        description: String::new(),
+                        description_truncated: false,
                     },
                 ],
             )],
@@ -1382,6 +1420,8 @@ mod tests {
             nominal_branch: "feat/rm-9".into(),
             target: "In Progress".into(),
             attachments: Vec::new(),
+            description: String::new(),
+            description_truncated: false,
         });
         assert!(a.status.contains("RM-9"));
         assert!(a.status.contains("starting"));
@@ -1420,8 +1460,82 @@ mod tests {
             reused_worktree: false,
             reused_pane: false,
             attachments,
+            // Sin descripcion por defecto: es el caso mas comun en Jira, y asi
+            // los tests de T09d siguen midiendo exactamente lo que median.
+            description: orchestrator::Description::default(),
             moved_to: Some("In Progress".into()),
         }
+    }
+
+    /// El mismo arranque, pero con descripcion. Aparte para que los tests de
+    /// T09d no tengan que nombrar un campo que no les importa.
+    fn started_with(description: orchestrator::Description) -> orchestrator::Started {
+        orchestrator::Started {
+            description,
+            ..started(orchestrator::Attachments::default())
+        }
+    }
+
+    #[test]
+    fn the_start_message_says_how_many_lines_the_description_had() {
+        // En LINEAS, la misma unidad que enseno la confirmacion antes de
+        // aceptar: si el resumen contara en otra, el usuario no podria comprobar
+        // que recibio lo que acepto.
+        let done = started_with(orchestrator::Description {
+            path: Some(".ckan/story.md".into()),
+            lines: 12,
+            truncated: false,
+            failed: None,
+        });
+        let msg = start_summary("RM-9", "%42", &done);
+        assert!(msg.contains("description 12 lines"), "{}", msg);
+    }
+
+    #[test]
+    fn a_truncated_description_says_so_in_the_summary_too() {
+        // Un aviso que miente es peor que ninguno: la sesion NO leyo la
+        // descripcion entera y el usuario tiene que saberlo.
+        let done = started_with(orchestrator::Description {
+            path: Some(".ckan/story.md".into()),
+            lines: 900,
+            truncated: true,
+            failed: None,
+        });
+        let msg = start_summary("RM-9", "%42", &done);
+        assert!(msg.contains("description 900 lines (truncated)"), "{}", msg);
+    }
+
+    #[test]
+    fn a_description_that_could_not_be_written_is_reported() {
+        // Un fallo al escribirla NO aborta el arranque, asi que este mensaje es
+        // el unico sitio donde el usuario se entera de que la sesion arranco sin
+        // el texto. Callarlo le haria leer como despiste de Claude lo que fue un
+        // fichero que no llego.
+        let done = started_with(orchestrator::Description {
+            path: None,
+            lines: 12,
+            truncated: false,
+            failed: Some("could not write .ckan/story.md: No space left on device".into()),
+        });
+        let msg = start_summary("RM-9", "%42", &done);
+        assert!(msg.contains("description not available"), "{}", msg);
+        assert!(msg.contains("No space left on device"), "{}", msg);
+        // Y NO puede anunciar lineas que la sesion no tiene: seria justo el
+        // aviso que miente.
+        assert!(!msg.contains("description 12 lines"), "{}", msg);
+    }
+
+    #[test]
+    fn a_start_without_a_description_says_exactly_what_it_said_before() {
+        // La regresion mas probable de T09e, y la sonda de control de los tres
+        // tests de arriba: una story sin descripcion (el caso MAS COMUN en Jira)
+        // no puede ganar ni una palabra en el resumen.
+        let msg = start_summary("RM-9", "%42", &started(orchestrator::Attachments::default()));
+        assert!(!msg.contains("description"), "{}", msg);
+        assert_eq!(
+            msg,
+            "RM-9 started · worktree created · pane opened %42 · moved to In Progress"
+        );
     }
 
     #[test]

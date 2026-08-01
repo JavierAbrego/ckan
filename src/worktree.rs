@@ -724,61 +724,69 @@ mod tests {
 
     #[test]
     fn an_excluded_directory_never_shows_up_as_untracked() {
-        // El criterio que impide que las imagenes acaben en el PR de la story.
-        // Se comprueba con `git status` DE VERDAD y no leyendo el fichero: lo
-        // que importa no es que la linea este escrita, es que git la respete.
+        // El criterio que impide que lo que ckan deja en el worktree acabe en el
+        // PR de la story. Se comprueba con `git status` DE VERDAD y no leyendo el
+        // fichero: lo que importa no es que la linea este escrita, es que git la
+        // respete.
+        //
+        // Se excluye `.ckan` ENTERO y no cada artefacto por separado: dentro caen
+        // ya las imagenes (T09d) y la descripcion (T09e), y una exclusion por
+        // artefacto obligaria a cada cosa nueva a acordarse de excluirse sola.
         let repo = scratch_repo("wt-exclude");
         let Ok(wt) = ensure_for_key(&repo, "RM-9") else {
             return;
         };
 
-        // SONDA DE CONTROL: sin la exclusion, el directorio TIENE que aparecer.
-        // Si `git status --porcelain` no lo viera ni siquiera aqui, el test de
+        // SONDA DE CONTROL: sin la exclusion, los dos TIENEN que aparecer. Si
+        // `git status --porcelain` no los viera ni siquiera aqui, la medida de
         // abajo no probaria nada.
         let dir = wt.path.join(".ckan/attachments");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("shot.png"), b"\x89PNG");
-        let dirty = Command::new("git")
-            .arg("-C")
-            .arg(&wt.path)
-            .args(["status", "--porcelain"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
+        let _ = std::fs::write(wt.path.join(".ckan/story.md"), "# Que pasa\n");
+        let status = |p: &Path| {
+            Command::new("git")
+                .arg("-C")
+                .arg(p)
+                .args(["status", "--porcelain"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        };
+        let dirty = status(&wt.path);
         assert!(
             dirty.contains(".ckan"),
             "la sonda no detecta el directorio sin excluir: {:?}",
             dirty
         );
 
-        // Y ahora la medida de verdad.
-        assert!(exclude_in_worktree(&wt.path, ".ckan/attachments").is_ok());
-        let clean = Command::new("git")
-            .arg("-C")
-            .arg(&wt.path)
-            .args(["status", "--porcelain"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
+        // Y ahora la medida de verdad: UNA sola exclusion cubre los DOS.
+        assert!(exclude_in_worktree(&wt.path, ".ckan").is_ok());
+        let clean = status(&wt.path);
         assert!(
             !clean.contains(".ckan"),
-            "las imagenes acabarian en el PR: {:?}",
+            "lo que ckan deja acabaria en el PR: {:?}",
             clean
         );
+        // Explicitamente los dos artefactos, para que quitar cualquiera de los
+        // dos del alcance de la exclusion rompa este test.
+        assert!(!clean.contains("story.md"), "{:?}", clean);
+        assert!(!clean.contains("shot.png"), "{:?}", clean);
 
         // El .gitignore del usuario NO se toca: es un fichero versionado, y
         // anadirle una linea seria un cambio que nadie pidio.
         assert!(!wt.path.join(".gitignore").exists());
 
-        // Idempotente: arrancar la misma story dos veces no repite la linea.
-        assert!(exclude_in_worktree(&wt.path, ".ckan/attachments").is_ok());
+        // Idempotente: arrancar la misma story dos veces no repite la linea, y
+        // los dos pasos del arranque (imagenes y descripcion) piden lo mismo.
+        assert!(exclude_in_worktree(&wt.path, ".ckan").is_ok());
         let excl = std::fs::read_to_string(
             repo.join(".git/worktrees/wt-exclude-rm-9/info/exclude"),
         )
         .or_else(|_| std::fs::read_to_string(repo.join(".git/info/exclude")))
         .unwrap_or_default();
         assert_eq!(
-            excl.lines().filter(|l| l.trim() == ".ckan/attachments").count(),
+            excl.lines().filter(|l| l.trim() == ".ckan").count(),
             1,
             "{:?}",
             excl
