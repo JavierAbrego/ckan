@@ -180,13 +180,16 @@ fn load_jira() -> Result<Jira, String> {
     // reconoce por la marca del titulo. Un pane recien abierto (o uno parado en
     // un prompt de Claude) no tiene marca todavia y la lista filtrada lo daria
     // por muerto, borrando una asignacion perfectamente valida.
+    //
+    // El `Option` viaja entero hasta `load`, sin aplanarlo aqui: si tmux no
+    // contesta, arrancar el tablero NO puede empezar por borrar el registro.
     let live = tmux::list_pane_ids();
     Ok(Jira {
         board,
         client,
         repos,
         mappings: cfg.mappings,
-        assignments: store::Assignments::load(&live),
+        assignments: store::Assignments::load(live.as_deref()),
     })
 }
 

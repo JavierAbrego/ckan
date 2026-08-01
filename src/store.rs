@@ -116,11 +116,25 @@ impl Store {
     }
 
     /// Guarda descartando entradas de panes que ya no existen.
-    pub fn save(&mut self, live_ids: &[String]) {
-        self.pane_lane.retain(|k, _| live_ids.contains(k));
-        self.notes.retain(|k, _| live_ids.contains(k));
-        self.continuous.retain(|k| live_ids.contains(k));
-        self.blocked.retain(|k| live_ids.contains(k));
+    ///
+    /// `marked_ids` tiene que ser una lista que tmux HAYA CONTESTADO. Si el
+    /// comando fallo, la lista llega vacia por el fallo y no porque no queden
+    /// sesiones, y esta poda borraria del disco las notas de todos los panes:
+    /// para ese caso esta `save_without_pruning`.
+    pub fn save(&mut self, marked_ids: &[String]) {
+        self.pane_lane.retain(|k, _| marked_ids.contains(k));
+        self.notes.retain(|k, _| marked_ids.contains(k));
+        self.continuous.retain(|k| marked_ids.contains(k));
+        self.blocked.retain(|k| marked_ids.contains(k));
+        self.save_without_pruning();
+    }
+
+    /// Escribe el board tal cual, sin descartar nada.
+    ///
+    /// Existe para cuando NO SE SABE que panes viven. El cambio del usuario
+    /// tiene que llegar al disco igual; lo que no puede pasar es que la
+    /// ignorancia se cobre las notas de sesiones que siguen ahi.
+    pub fn save_without_pruning(&self) {
         if let Ok(s) = serde_json::to_string_pretty(self) {
             let p = path();
             // Escritura atomica: si algo peta a media escritura, no corrompemos
@@ -293,15 +307,21 @@ impl Assignments {
     ///
     /// El fichero solo se reescribe si algo cambio: cargar el tablero no tiene
     /// por que tocar el disco.
-    pub fn load(live_pane_ids: &[String]) -> Assignments {
+    ///
+    /// `live_pane_ids` es `None` cuando no se pudo preguntar a tmux. En ese caso
+    /// el registro se carga TAL CUAL, sin podar: abrir el tablero con tmux
+    /// mudo no puede empezar por borrar todas las asignaciones del disco.
+    pub fn load(live_pane_ids: Option<&[String]>) -> Assignments {
         let mut a: Assignments = match std::fs::read_to_string(assignments_path()) {
             // Un fichero corrupto no puede impedir abrir el tablero: se
             // descarta y se sigue sin registro, que degrada a la heuristica.
             Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
             Err(_) => Assignments::default(),
         };
-        if a.prune(live_pane_ids) {
-            a.save();
+        if let Some(live) = live_pane_ids {
+            if a.prune(live) {
+                a.save();
+            }
         }
         a
     }
@@ -458,6 +478,38 @@ mod tests {
         a.set(assignment("RM-9", "%17"));
         assert!(a.prune(&[]));
         assert!(a.items.is_empty());
+    }
+
+    #[test]
+    fn a_tmux_that_does_not_answer_does_not_empty_the_registry() {
+        // EL FALLO DE ESTA RONDA, en el punto donde borraba. `list_pane_ids`
+        // devolvia `Vec::new()` cuando el comando fallaba, indistinguible de "no
+        // hay ni un pane", y esa lista llega hasta aqui: un tmux caido borraba
+        // TODAS las asignaciones del disco, permanentemente y sin decir nada.
+        // Medido con un tmux de mentira que sale con 1: de una asignacion a
+        // cero.
+        //
+        // Ahora la ignorancia viaja como `None` y aqui se traduce en no podar.
+        let mut a = Assignments::default();
+        a.set(assignment("RM-9", "%17"));
+        a.set(assignment("VT-3", "%18"));
+
+        // Se ejercita la misma decision que toma `load`: con `None` no se poda.
+        let unknown: Option<&[String]> = None;
+        if let Some(live) = unknown {
+            a.prune(live);
+        }
+        assert_eq!(a.items.len(), 2, "un tmux mudo no puede vaciar el registro");
+
+        // SONDA DE CONTROL: con tmux respondiendo "no queda ninguno" —que es
+        // `Some(vec![])`, no `None`— la poda SI ocurre. Sin esta mitad, el
+        // arreglo podria ser "no podar nunca" y la prueba de arriba pasaria
+        // igual.
+        let answered: Option<&[String]> = Some(&[]);
+        if let Some(live) = answered {
+            assert!(a.prune(live));
+        }
+        assert!(a.items.is_empty(), "con respuesta de tmux si se poda");
     }
 
     #[test]

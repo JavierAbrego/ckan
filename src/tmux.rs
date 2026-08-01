@@ -158,6 +158,14 @@ fn tmux(args: &[&str]) -> Option<String> {
 }
 
 /// Lee todos los panes que estan corriendo Claude y los clasifica.
+///
+/// Aqui SI colapsamos el fallo del comando en una lista vacia, al reves que
+/// `list_pane_ids`, y la diferencia es deliberada: esta lista solo decide QUE SE
+/// PINTA — las marcas de estado y los contadores de tiempo del tablero. Un tmux
+/// que no responde deja el tablero sin sesiones durante un refresco y el
+/// siguiente lo repuebla; no borra nada de disco. La otra lista decide PODAR el
+/// registro, que es permanente, y por eso tiene que distinguir "no hay" de "no
+/// lo se".
 pub fn list_claude_panes() -> Vec<Pane> {
     let fmt = "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{window_name}\t#{pane_current_command}\t#{pane_title}";
     let raw = match tmux(&["list-panes", "-a", "-F", fmt]) {
@@ -303,22 +311,42 @@ pub fn split_pane(cwd: &str, cmd: &str, args: &[&str]) -> Option<String> {
 ///
 /// Dicho de otro modo: la marca del titulo responde a "que esta haciendo", no a
 /// "existe". Para lo segundo se pregunta por existencia.
-pub fn list_pane_ids() -> Vec<String> {
-    match tmux(&["list-panes", "-a", "-F", "#{pane_id}"]) {
-        Some(out) => out
-            .lines()
+///
+/// EL RETORNO ES `Option` A PROPOSITO, y no es cosmetico. Antes devolvia
+/// `Vec::new()` cuando el comando fallaba, indistinguible de "no hay ni un pane
+/// vivo". Quien recibe esa lista PODA el registro de asignaciones, asi que un
+/// tmux que no responde borraba del disco todas las asignaciones de golpe, sin
+/// avisar y sin vuelta atras: se perdia el vinculo story<->pane<->worktree, la
+/// story aparecia huerfana y pulsar `s` abria un segundo pane sobre el mismo
+/// worktree. MEDIDO con un `tmux` de mentira que sale con 1: el registro pasaba
+/// de una asignacion a cero.
+///
+/// Un fallo del comando NO es un valor de negocio. `None` es "no lo se" y
+/// `Some(vec![])` es "no hay ninguno"; quien decida destruir algo tiene que
+/// tratarlos distinto. NO conviertas el `None` en un vector vacio en el punto de
+/// uso: eso reintroduce exactamente este fallo.
+pub fn list_pane_ids() -> Option<Vec<String>> {
+    let out = tmux(&["list-panes", "-a", "-F", "#{pane_id}"])?;
+    Some(
+        out.lines()
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty())
             .collect(),
-        None => Vec::new(),
-    }
+    )
 }
 
-/// Si un pane existe ahora mismo. Se pregunta por su id, no por la lista de
-/// panes de Claude: un pane recien abierto puede no tener aun el titulo por el
-/// que `list_claude_panes` lo reconoceria.
-pub fn pane_exists(pane_id: &str) -> bool {
-    list_pane_ids().iter().any(|id| id == pane_id)
+/// Si un pane existe ahora mismo, o `None` si no se pudo preguntar.
+///
+/// Se pregunta por su id, no por la lista de panes de Claude: un pane recien
+/// abierto puede no tener aun el titulo por el que `list_claude_panes` lo
+/// reconoceria.
+///
+/// Devuelve `Option` por el mismo motivo que `list_pane_ids`: colapsar un fallo
+/// del comando en `false` es afirmar que el pane murio. Su consumidor decide con
+/// eso si REUTILIZA la sesion de una story o abre otra, y un `false` inventado
+/// pone dos sesiones de Claude sobre el mismo worktree pisandose los ficheros.
+pub fn pane_exists(pane_id: &str) -> Option<bool> {
+    Some(list_pane_ids()?.iter().any(|id| id == pane_id))
 }
 
 /// Copia al portapapeles. En esta VM no hay X11, asi que la via real es OSC52

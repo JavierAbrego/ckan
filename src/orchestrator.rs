@@ -153,6 +153,13 @@ pub struct Started {
 /// mirar a mano.
 #[derive(Debug)]
 pub enum StartError {
+    /// No se pudo preguntar a tmux si el pane que ya tenia la story sigue vivo.
+    /// No se creo nada: se para antes de tocar disco y Jira.
+    ///
+    /// Se aborta en vez de adivinar porque las dos suposiciones hacen dano: dar
+    /// el pane por muerto abre una segunda sesion sobre el mismo worktree, y
+    /// darlo por vivo anuncia "pane reused" sobre una sesion que quiza no esta.
+    PaneUnknown,
     /// Fallo el worktree. No se creo nada, no hay nada que deshacer.
     Worktree(WorktreeError),
     /// Fallo abrir el pane. El worktree se ha eliminado y Jira no se ha tocado.
@@ -188,6 +195,10 @@ pub enum StartError {
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            StartError::PaneUnknown => write!(
+                f,
+                "tmux did not answer, so there is no way to tell whether this story's pane is still open. Nothing was created and Jira was not touched. Check that tmux is running and press s again."
+            ),
             StartError::Worktree(e) => write!(f, "nothing was created: {}", e),
             StartError::PaneRolledBack {
                 worktree_path,
@@ -255,6 +266,26 @@ pub fn start(
     story: &StoryRef,
     existing: Option<&Assignment>,
 ) -> Result<Started, StartError> {
+    // 0. Si la story ya tenia un pane, ¿sigue vivo? Se pregunta ANTES de crear
+    // nada porque la respuesta puede ser "no lo se", y esa no vale para decidir.
+    //
+    // `pane_exists` devolvia `false` cuando el comando fallaba, que es afirmar
+    // que el pane murio: con eso se abre una SEGUNDA sesion de Claude sobre el
+    // mismo worktree, dos procesos escribiendo los mismos ficheros. Tampoco
+    // sirve asumir `true`: se le diria al usuario "pane reused" senalando un
+    // pane que a lo mejor ya no esta, y un aviso que miente es peor que ninguno.
+    //
+    // Asi que no se adivina: se aborta sin haber tocado disco ni Jira, y el
+    // usuario vuelve a pulsar `s` cuando tmux responda. Preguntar aqui arriba es
+    // lo que hace que abortar no cueste nada.
+    let live_pane = match existing {
+        Some(a) => match tmux::pane_exists(&a.pane_id) {
+            Some(alive) => alive.then(|| a.pane_id.clone()),
+            None => return Err(StartError::PaneUnknown),
+        },
+        None => None,
+    };
+
     // 1. Worktree. Lo primero porque es lo mas facil de deshacer.
     let wt = worktree::ensure_for_key(repo, story.key).map_err(StartError::Worktree)?;
     let path_str = wt.path.to_string_lossy().into_owned();
@@ -265,9 +296,10 @@ pub fn start(
     let attachments = fetch_attachments(client, &wt.path, story);
 
     // 3. Pane. Si la story ya tenia uno vivo, se reutiliza: arrancar dos veces
-    // no puede dejar dos sesiones sobre el mismo worktree pisandose.
-    let (pane_id, reused_pane) = match existing.filter(|a| tmux::pane_exists(&a.pane_id)) {
-        Some(a) => (a.pane_id.clone(), true),
+    // no puede dejar dos sesiones sobre el mismo worktree pisandose. La
+    // pregunta ya se resolvio en el paso 0.
+    let (pane_id, reused_pane) = match live_pane {
+        Some(id) => (id, true),
         None => match open_pane(&path_str, story, &wt.branch, &attachments) {
             Some(id) => (id, false),
             None => return Err(undo_worktree(repo, &wt, &path_str)),
@@ -1561,6 +1593,22 @@ mod tests {
                 d
             );
         }
+    }
+
+    #[test]
+    fn a_tmux_that_does_not_answer_aborts_the_start_saying_nothing_was_created() {
+        // El arranque preguntaba `pane_exists` y un fallo del comando contestaba
+        // `false`: se daba por muerto un pane que quiza vive y se abria una
+        // SEGUNDA sesion de Claude sobre el mismo worktree. Ahora la ignorancia
+        // aborta, y el mensaje tiene que decir las dos cosas que el usuario
+        // necesita: que no quedo nada a medias, y que hacer.
+        let s = StartError::PaneUnknown.to_string();
+        assert!(s.contains("tmux did not answer"));
+        assert!(s.contains("Nothing was created"));
+        assert!(s.contains("Jira was not touched"));
+        // Y que hacer: la guia pide que el error diga la salida, no solo el
+        // problema.
+        assert!(s.contains("press s again"));
     }
 
     #[test]

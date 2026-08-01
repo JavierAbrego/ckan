@@ -190,6 +190,15 @@ pub struct App {
     /// doc-comment de `tmux::list_pane_ids`: un pane recien creado, parado en el
     /// dialogo de confianza, conserva el titulo del shell mas de 20 segundos.
     live_panes: Vec<String>,
+    /// Si tmux contesto en el ultimo refresco.
+    ///
+    /// Se guarda porque `persist` PODA el board (notas, lanes, continuous,
+    /// blocked) contra los panes de `self.panes`, y esa lista se queda vacia
+    /// cuando el comando falla. Sin esta bandera, guardar cualquier cambio
+    /// mientras tmux no responde borraria del disco las notas de todos los
+    /// panes. Mismo criterio que la poda del registro: si no se sabe que vive,
+    /// no se tira nada.
+    tmux_answered: bool,
     /// pane_id -> epoch en que entro en su estado actual.
     pub since: HashMap<String, u64>,
     /// pane_id -> estado en el ultimo refresco, para detectar transiciones.
@@ -250,6 +259,9 @@ impl App {
             store: Store::load(),
             panes: Vec::new(),
             live_panes: Vec::new(),
+            // Hasta que un refresco diga lo contrario no hemos hablado con
+            // tmux, asi que no hay derecho a podar nada.
+            tmux_answered: false,
             since: HashMap::new(),
             prev_state: HashMap::new(),
             cont_armed: HashMap::new(),
@@ -304,11 +316,26 @@ impl App {
     /// cuando un pane tiene ese titulo. Los contamos desde que arranca el
     /// proceso, asi que al abrir el tablero todo empieza en 0.
     pub fn refresh(&mut self) {
-        self.panes = tmux::list_claude_panes();
         // Se pregunta por existencia una sola vez y se reparte: la usan la poda
         // del registro y `pane_for_story`. Dos llamadas darian ademas dos fotos
         // distintas de tmux en el mismo refresco.
+        //
+        // `None` es "tmux no contesto", NO "no hay panes" (ver
+        // `tmux::list_pane_ids`). Se pasa sin convertir a `apply_refresh`, que
+        // es quien decide que hacer con la ignorancia.
+        let panes = tmux::list_claude_panes();
         let live = tmux::list_pane_ids();
+        self.apply_refresh(panes, live);
+    }
+
+    /// La parte de `refresh` que no habla con tmux: recibe ya las dos respuestas
+    /// y decide con ellas.
+    ///
+    /// Va aparte para poder EJERCITARLA con un tmux que no contesta. Con la
+    /// llamada dentro, la unica forma de probar la poda seria construir el
+    /// estado a mano, que prueba el dibujado y no el camino que lo produce.
+    fn apply_refresh(&mut self, panes: Vec<Pane>, live: Option<Vec<String>>) {
+        self.panes = panes;
         let t = now();
         let mut seen = Vec::new();
 
@@ -343,13 +370,28 @@ impl App {
             // la marca, asi que el primer refresco tras arrancar una story
             // borraria su asignacion: la story volveria a "sin pane" y un
             // segundo arranque abriria otro pane sobre el mismo worktree.
+            //
+            // Y si tmux no contesto (`None`) NO SE PODA NADA. Ese vector vacio
+            // que devolvia antes al fallar borraba el registro entero del disco,
+            // permanentemente y sin decir nada. No saber que panes viven no es
+            // saber que no vive ninguno: se deja el registro tal cual y el
+            // siguiente refresco, con tmux respondiendo, lo poda de verdad.
             Source::Jira(j) => {
-                if j.assignments.prune(&live) {
-                    j.assignments.save();
+                if let Some(live) = &live {
+                    if j.assignments.prune(live) {
+                        j.assignments.save();
+                    }
                 }
             }
         }
-        self.live_panes = live;
+        // Misma regla para la lista en memoria: sin respuesta de tmux se
+        // conserva la anterior. Vaciarla pintaria como huerfanas todas las
+        // stories con sesion viva y la pista de la tarjeta invitaria a pulsar
+        // `s`, que abre el segundo pane que este arreglo evita.
+        self.tmux_answered = live.is_some();
+        if let Some(live) = live {
+            self.live_panes = live;
+        }
         self.clamp();
     }
 
@@ -436,7 +478,16 @@ impl App {
         }
     }
 
-    pub fn live_ids(&self) -> Vec<String> {
+    /// Ids de los panes CON MARCA de Claude en el titulo, que es de donde sale
+    /// `self.panes`.
+    ///
+    /// No es lo mismo que `live_panes`, y el nombre lo dice ahora: aquella lista
+    /// responde a "existe" (sale de `tmux::list_pane_ids`) y esta a "se le ve la
+    /// marca". Se llamaba `live_ids()`, un nombre a un caracter de distancia de
+    /// la otra, justo para las dos preguntas que costo separar. Aqui la marca es
+    /// lo que se quiere: el board de tmux se construye sobre ella, y sus notas y
+    /// lanes se archivan por el pane que las ensena.
+    pub fn marked_ids(&self) -> Vec<String> {
         self.panes.iter().map(|p| p.id.clone()).collect()
     }
 
@@ -759,7 +810,15 @@ impl App {
         if self.is_read_only() {
             return;
         }
-        let ids = self.live_ids();
+        // Sin respuesta de tmux, `self.panes` esta vacio porque el comando
+        // fallo, no porque no haya sesiones: podar con eso borraria las notas de
+        // todos los panes. Se guarda igual — el cambio que el usuario acaba de
+        // hacer tiene que llegar al disco — pero sin tirar nada.
+        if !self.tmux_answered {
+            self.store.save_without_pruning();
+            return;
+        }
+        let ids = self.marked_ids();
         self.store.save(&ids);
     }
 
@@ -1640,5 +1699,165 @@ mod tests {
         // El titulo lo escribe Claude y puede llevar acentos: cortar por
         // caracteres no alfanumericos tiene que tolerar multibyte.
         assert!(mentions_key("añadir RM-9 al índice", "RM-9"));
+    }
+
+    /// Estado en disco desechable para los tests que llegan a `save()`.
+    ///
+    /// La poda del registro escribe, y escribir en el `~/.local/state` real
+    /// destrozaria las asignaciones del usuario que ejecuta `cargo test`.
+    fn scratch_state() {
+        let dir = std::env::temp_dir().join(format!("ckan-app-tests-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("XDG_STATE_HOME", &dir);
+    }
+
+    /// Un tablero de Jira con una asignacion ya registrada, listo para
+    /// refrescar. Los tests de abajo miden que le pasa a esa asignacion.
+    fn jira_app_with_assignment(pane_id: &str) -> App {
+        let mut a = App::empty(Source::Jira(Jira {
+            board: board_with("In Progress"),
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: HashMap::new(),
+            mappings: Vec::new(),
+            assignments: Assignments::default(),
+        }));
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: pane_id.into(),
+                worktree_path: "/x".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        a
+    }
+
+    /// Cuantas asignaciones quedan en el registro.
+    fn assignment_count(a: &App) -> usize {
+        match &a.source {
+            Source::Jira(j) => j.assignments.items.len(),
+            Source::Tmux => 0,
+        }
+    }
+
+    #[test]
+    fn a_tmux_that_does_not_answer_neither_prunes_the_registry_nor_forgets_the_live_panes() {
+        // EL FALLO DE ESTA RONDA, por el camino que lo produce y no montando el
+        // estado a mano. `list_pane_ids` devolvia `Vec::new()` al fallar el
+        // comando, `refresh` se lo pasaba a `prune` y el registro entero se iba
+        // del disco: la story quedaba huerfana, la tarjeta invitaba a pulsar `s`
+        // y `s` abria un segundo pane sobre el mismo worktree. Y era
+        // PERMANENTE: el vinculo story<->pane<->worktree no se recupera.
+        //
+        // `None` es "tmux no contesto". Con eso no se poda ni se olvida nada.
+        scratch_state();
+        let mut a = jira_app_with_assignment("%9999");
+        a.live_panes = vec!["%9999".into()];
+
+        a.apply_refresh(Vec::new(), None);
+
+        assert_eq!(
+            assignment_count(&a),
+            1,
+            "un tmux mudo no puede borrar la asignacion"
+        );
+        assert_eq!(
+            a.live_panes,
+            vec!["%9999".to_string()],
+            "sin respuesta se conserva la lista anterior de panes vivos"
+        );
+        // Y la consecuencia visible: la tarjeta NO se pinta huerfana.
+        assert!(matches!(a.pane_for_story("RM-9"), StoryPane::Silent));
+    }
+
+    #[test]
+    fn a_tmux_that_answers_no_panes_does_prune_the_registry() {
+        // SONDA DE CONTROL del test anterior. Sin esta mitad, el arreglo podria
+        // ser "no podar nunca" —un pane muerto de verdad se quedaria vivo para
+        // siempre y la pista huerfana no volveria a salir— y el test de arriba
+        // pasaria igual de contento.
+        //
+        // `Some(vec![])` es tmux diciendo "no queda ningun pane", que es un dato
+        // y no una ignorancia: ahi si se poda.
+        scratch_state();
+        let mut a = jira_app_with_assignment("%9999");
+        a.live_panes = vec!["%9999".into()];
+
+        a.apply_refresh(Vec::new(), Some(Vec::new()));
+
+        assert_eq!(
+            assignment_count(&a),
+            0,
+            "con respuesta de tmux la poda tiene que ocurrir"
+        );
+        assert!(a.live_panes.is_empty());
+        assert!(matches!(a.pane_for_story("RM-9"), StoryPane::None));
+    }
+
+    #[test]
+    fn refresh_replaces_the_live_panes_instead_of_merging_them() {
+        // Hoy es correcto, pero nada lo fijaba. Si alguien cambiara la
+        // asignacion por un `extend`, un pane muerto quedaria vivo PARA SIEMPRE
+        // en la lista: la story nunca volveria a pintarse huerfana y la pista de
+        // `s` no saldria nunca, que es justo lo contrario de lo que arreglo la
+        // ronda anterior.
+        scratch_state();
+        let mut a = jira_app_with_assignment("%100");
+        a.live_panes = vec!["%100".into(), "%101".into()];
+
+        // tmux contesta que solo queda %101: el %100 murio.
+        a.apply_refresh(Vec::new(), Some(vec!["%101".into()]));
+
+        assert_eq!(
+            a.live_panes,
+            vec!["%101".to_string()],
+            "la lista se REEMPLAZA por la de tmux, no se fusiona con la vieja"
+        );
+        assert!(
+            !a.live_panes.contains(&"%100".to_string()),
+            "un pane muerto no puede sobrevivir en la lista"
+        );
+        assert!(matches!(a.pane_for_story("RM-9"), StoryPane::None));
+    }
+
+    #[test]
+    fn the_board_is_not_pruned_while_tmux_stays_silent() {
+        // Mismo criterio en el otro sitio que poda: `persist` descarta las notas
+        // de los panes que no estan en `self.panes`, y esa lista se queda vacia
+        // cuando el comando falla. Sin la bandera, guardar cualquier cambio con
+        // tmux caido borraria las notas de TODAS las sesiones.
+        scratch_state();
+        let mut a = App::empty(Source::Tmux);
+        a.store.notes.insert(
+            "%9999".into(),
+            crate::store::Note {
+                doing: "no me borres".into(),
+                next: String::new(),
+                touched: 0,
+            },
+        );
+
+        a.apply_refresh(Vec::new(), None);
+        a.persist();
+        assert!(
+            a.store.notes.contains_key("%9999"),
+            "con tmux mudo la nota no puede desaparecer"
+        );
+
+        // SONDA DE CONTROL: con tmux contestando "ningun pane con marca", la
+        // nota huerfana SI se descarta al guardar. Sin esta mitad el arreglo
+        // podria ser "no podar nunca" y el board acumularia notas de panes que
+        // se cerraron hace semanas.
+        a.apply_refresh(Vec::new(), Some(Vec::new()));
+        a.persist();
+        assert!(
+            !a.store.notes.contains_key("%9999"),
+            "con respuesta de tmux la nota huerfana si se descarta"
+        );
     }
 }
