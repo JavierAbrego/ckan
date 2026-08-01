@@ -40,11 +40,27 @@ const LANE_COLORS: [Color; N_LANES] = [
 /// Una nota mas vieja que esto ya no es de fiar: la marcamos.
 const STALE_SECS: u64 = 3600;
 
-/// Columnas que ocupa la marca `▲ more` / `▼ more`, la misma que usa el scroll
-/// de swimlanes. Supuesto fragil aislado aqui: si el texto cambia, el ancho
-/// tiene que cambiar con el, porque de el depende que la marca quepa en la
-/// seccion mas estrecha y que no se coma la tarjeta seleccionada.
-const MORE_W: u16 = 7;
+/// Marca de que hay contenido fuera de pantalla. La usan los DOS scrolls —el de
+/// swimlanes (`draw_lanes`) y el interno de columna (`render_cards`)— desde
+/// aqui, y no cada uno con su literal, porque comparten vocabulario a proposito:
+/// el usuario aprende una sola marca. Si se duplicaran, cambiar una dejaria la
+/// otra distinta sin que nada lo impidiera.
+const MORE_UP: &str = "▲ more";
+const MORE_DOWN: &str = "▼ more";
+
+/// Columnas que ocupa la marca, para los dos scrolls. Supuesto fragil aislado
+/// aqui: si el texto cambia, el ancho tiene que cambiar con el, porque de el
+/// depende que la marca quepa en la seccion mas estrecha y que no se coma la
+/// tarjeta seleccionada. Un test lo comprueba contra `MORE_UP`/`MORE_DOWN` para
+/// que no se quede obsoleto.
+///
+/// Son 6 y no 7 aunque `▲` parezca ancho: es de anchura ambigua en Unicode y
+/// ratatui lo mide como UNA columna, que es la medida que manda porque es la
+/// que usa al dibujar. Con 7 la marca se quedaba pegada al borde por dentro,
+/// con una columna muerta detras (MEDIDO a 80x24: `▼ more │` en vez de
+/// `▼ more│`). No truncaba nada —la reserva era un superconjunto del texto—,
+/// pero el ancho no era el que decia ser.
+const MORE_W: u16 = 6;
 
 // Pista de la tarjeta huerfana (en desarrollo y sin pane), partida en tres
 // trozos solo para poder resaltar la tecla. Va aqui, y no incrustada en
@@ -325,18 +341,21 @@ fn draw_lanes(f: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    // Indicadores de que hay mas contenido fuera de pantalla.
+    // Indicadores de que hay mas contenido fuera de pantalla. El ancho sale de
+    // `MORE_W` y no de un 7 a pelo para que esta marca y la del scroll de
+    // columna se muevan juntas: comparten texto, y si una se ajusta sola las
+    // dos quedan desalineadas.
     if scroll > 0 {
-        let s = Span::styled("▲ more", Style::default().fg(FAINT));
-        dst.set_span(area.x + area.width.saturating_sub(7), area.y, &s, 7);
+        let s = Span::styled(MORE_UP, Style::default().fg(FAINT));
+        dst.set_span(area.x + area.width.saturating_sub(MORE_W), area.y, &s, MORE_W);
     }
     if scroll < max_scroll {
-        let s = Span::styled("▼ more", Style::default().fg(FAINT));
+        let s = Span::styled(MORE_DOWN, Style::default().fg(FAINT));
         dst.set_span(
-            area.x + area.width.saturating_sub(7),
+            area.x + area.width.saturating_sub(MORE_W),
             area.y + avail.saturating_sub(1),
             &s,
-            7,
+            MORE_W,
         );
     }
 }
@@ -605,11 +624,11 @@ fn render_cards<F>(
     if can_mark {
         let x = area.x + area.width - MORE_W;
         if up {
-            let s = Span::styled("▲ more", Style::default().fg(FAINT));
+            let s = Span::styled(MORE_UP, Style::default().fg(FAINT));
             buf.set_span(x, area.y, &s, MORE_W);
         }
         if down {
-            let s = Span::styled("▼ more", Style::default().fg(FAINT));
+            let s = Span::styled(MORE_DOWN, Style::default().fg(FAINT));
             buf.set_span(x, area.y + area.height - 1, &s, MORE_W);
         }
     }
@@ -1693,6 +1712,18 @@ mod tests {
         });
         let narrowest = sec.iter().map(|r| r.width).min().unwrap_or(0);
         assert_eq!(narrowest as usize, NARROWEST_SECTION);
+    }
+
+    /// `MORE_W` dice ser lo que ocupa la marca, y de el dependen los DOS scrolls
+    /// para colocarla pegada al borde derecho. Se mide con `Span::width`, que es
+    /// lo que ratatui usa al dibujar, y no a ojo: `▲` es de anchura ambigua, asi
+    /// que parece de dos columnas y ratatui lo pinta en una. De ahi salia el 7
+    /// anterior. Si alguien cambia el texto y se olvida del ancho, la marca deja
+    /// hueco o se sale, y esto lo caza.
+    #[test]
+    fn the_marker_width_matches_the_marker_text() {
+        assert_eq!(columns(MORE_UP), MORE_W as usize);
+        assert_eq!(columns(MORE_DOWN), MORE_W as usize);
     }
 
     // ---- la confirmacion del arranque, DIBUJADA de verdad ----
