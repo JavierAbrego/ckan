@@ -781,6 +781,14 @@ const JIRA_HELP: &str = "\
      2. a tmux pane with a Claude session inside it
      3. the card moves to the in-progress state
 
+   A card in progress with 'no pane yet' is normal, not a
+   bug: it moves in step 3 because the pane opened, so if
+   the session inside it does not survive (you declined
+   Claude's trust prompt, or closed the pane) the card
+   stays in progress with nothing running. Press s on it
+   to open a new session: it is already in progress, so
+   the card is not moved again.
+
    The order is not arbitrary: a worktree can be removed and
    a pane killed, but a Jira transition leaves a permanent
    entry in the card history, so it goes last. If a step
