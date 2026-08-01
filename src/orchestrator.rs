@@ -414,7 +414,7 @@ mod tests {
     fn every_dev_state_lands_in_the_in_progress_column() {
         // La coincidencia con `jira_board` no es casual y no puede romperse: si
         // moviesemos la story a un estado que el tablero pinta en otra columna,
-        // la tarjeta parecería no haberse movido.
+        // la tarjeta pareceria no haberse movido.
         use crate::app::Col;
         use crate::jira::Story;
         for d in DEV_STATES {
