@@ -221,7 +221,18 @@ fn draw_lanes(f: &mut Frame, area: Rect, app: &App) {
             // Lineas por tarjeta y 2 de borde. Suelo de 5 para que una lane
             // vacia se vea igualmente, que es el caso de un proyecto de Jira sin
             // stories.
-            ((rows as u16 * card_height(app)) + 2).clamp(5, 26)
+            //
+            // El techo es el ALTO DE LA PANTALLA y no un 26 fijo. Una lane mas
+            // alta que el area nunca se puede ver entera, y como el scroll de
+            // fuera desplaza lanes COMPLETAS, sus ultimas filas quedaban
+            // inalcanzables: es lo que dejaba la seleccion fuera de pantalla con
+            // 7 tarjetas a 80x24. Con el techo puesto aqui, lo que no cabe lo
+            // resuelve el scroll DE DENTRO (`render_cards`), que si sigue al
+            // cursor. Se conserva el 26 como tope superior para que en un
+            // terminal muy alto una lane no se estire sin limite y las demas
+            // queden fuera.
+            let ceiling = area.height.max(5).min(26);
+            ((rows as u16 * card_height(app)) + 2).clamp(5, ceiling)
         })
         .collect();
 
@@ -440,12 +451,17 @@ fn draw_section(buf: &mut Buffer, area: Rect, app: &App, lane: usize, col: Col, 
         }
     };
 
+    // Cual de las tarjetas de esta seccion es la seleccionada, si alguna. Es lo
+    // que decide el scroll de la sub-columna: sin esto, la seleccion se iba
+    // fuera de pantalla y la siguiente tecla actuaba sobre una tarjeta que el
+    // usuario NO estaba viendo (con `s`, eso es arrancar la story equivocada).
+    let sel_at = |list: &[usize]| -> Option<usize> {
+        list.iter()
+            .position(|&i| is_sel(app, lane, i, col))
+    };
+
     if section_cols(area.width) < 2 || idxs.len() < 2 {
-        let items: Vec<Line> = idxs
-            .iter()
-            .flat_map(|&i| render_card(i, area.width))
-            .collect();
-        Paragraph::new(items).render(area, buf);
+        render_cards(buf, area, &idxs, sel_at(&idxs), |i, w| render_card(i, w));
         return;
     }
 
@@ -466,10 +482,67 @@ fn draw_section(buf: &mut Buffer, area: Rect, app: &App, lane: usize, col: Col, 
     let split = idxs.len().div_ceil(2);
     let (l, r) = idxs.split_at(split);
 
-    let left_items: Vec<Line> = l.iter().flat_map(|&i| render_card(i, left.width)).collect();
-    let right_items: Vec<Line> = r.iter().flat_map(|&i| render_card(i, right.width)).collect();
-    Paragraph::new(left_items).render(left, buf);
-    Paragraph::new(right_items).render(right, buf);
+    // Cada sub-columna scrollea por su cuenta: son dos pilas independientes y la
+    // seleccion solo esta en una de las dos. Desplazar las dos a la vez moveria
+    // tarjetas que el usuario no ha tocado.
+    render_cards(buf, left, l, sel_at(l), |i, w| render_card(i, w));
+    render_cards(buf, right, r, sel_at(r), |i, w| render_card(i, w));
+}
+
+/// Pinta una pila de tarjetas dentro de `area`, desplazandola lo justo para que
+/// la seleccionada quepa ENTERA en pantalla.
+///
+/// El scroll de las swimlanes (`draw_lanes`) ya hacia esto ENTRE lanes; esto lo
+/// hace DENTRO de una. Faltaba, y el fallo estaba REPRODUCIDO: con 7 tarjetas en
+/// TODO a 80x24, tras `Down`x5 no habia ninguna tarjeta marcada en pantalla pero
+/// `c` contestaba sobre una de ellas. La regla de la guia es que si una accion
+/// mueve algo el foco la sigue, y su corolario es que el foco tiene que estar
+/// VISIBLE: una seleccion fuera de pantalla hace que la siguiente tecla actue
+/// sobre algo que el usuario no ve.
+///
+/// El desplazamiento se mide en LINEAS YA RENDERIZADAS y no en tarjetas por una
+/// altura fija: el summary de una story se parte en una o en dos lineas segun el
+/// ancho, asi que multiplicar por `card_height` dejaria la tarjeta seleccionada
+/// medio cortada justo en el terminal estrecho, que es donde esto hace falta.
+///
+/// Sin seleccion no se desplaza nada: las otras dos secciones de la lane, y las
+/// lanes que no tienen el cursor, se quedan mostrando sus primeras tarjetas, que
+/// es lo que el usuario espera de una columna que no esta tocando.
+fn render_cards<F>(
+    buf: &mut Buffer,
+    area: Rect,
+    idxs: &[usize],
+    sel: Option<usize>,
+    render_card: F,
+) where
+    F: Fn(usize, u16) -> Vec<Line<'static>>,
+{
+    let cards: Vec<Vec<Line<'static>>> = idxs.iter().map(|&i| render_card(i, area.width)).collect();
+    let scroll = match sel {
+        Some(s) => {
+            let top: usize = cards.iter().take(s).map(|c| c.len()).sum();
+            let bottom = top + cards.get(s).map(|c| c.len()).unwrap_or(0);
+            let avail = area.height as usize;
+            // Si se sale por abajo, se alinea su borde inferior con el area; si
+            // se sale por arriba, su borde superior. En medio no se toca, para
+            // que moverse entre tarjetas visibles no haga saltar la pantalla.
+            let mut sc = 0usize;
+            if bottom > avail {
+                sc = bottom - avail;
+            }
+            if top < sc {
+                sc = top;
+            }
+            sc
+        }
+        None => 0,
+    };
+    let items: Vec<Line<'static>> = cards.into_iter().flatten().collect();
+    // `u16` porque es lo que pide `Paragraph::scroll`. Una pila que no cabe en
+    // 65535 lineas no existe: la limita el numero de stories de un proyecto.
+    Paragraph::new(items)
+        .scroll((scroll.min(u16::MAX as usize) as u16, 0))
+        .render(area, buf);
 }
 
 /// Marca si esta tarjeta es la seleccionada ahora mismo.
@@ -758,11 +831,27 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    match app.pane_for_story(key) {
-        StoryPane::Marked(p) if app.store.is_blocked(&p.id) => out.push(Span::styled(
+    // El aviso de bloqueo se decide ANTES del `match` sobre el pane, y no dentro
+    // de la rama `Marked`, porque no depende de que el pane haya pintado marca:
+    // depende de si SU ID esta anotado como bloqueado. Es exactamente la misma
+    // resolucion que hace `continuous_here` aqui arriba, y por el mismo motivo.
+    //
+    // El defecto que arregla, REPRODUCIDO: una sesion parada en el dialogo de
+    // confianza de Claude conserva el titulo del shell, asi que su pane sale
+    // `Silent`; se bloqueaba bien en Jira y la tarjeta seguia diciendo
+    // "· session open". Y ese es justo el caso que mas importa, porque es el que
+    // se bloquea ANTES de pintar su marca. La barra se sobrescribe en el
+    // siguiente refresco: el badge es el unico rastro que dura.
+    if blocked_here(app, key) {
+        out.push(Span::styled(
             "⚑ needs you",
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        )),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        return out;
+    }
+    match app.pane_for_story(key) {
         StoryPane::Marked(p) if p.state == State::Working => {
             out.push(Span::styled(
                 "⏳ working",
@@ -832,6 +921,37 @@ fn continuous_here(app: &App, key: &str) -> bool {
                 .is_some_and(|a| app.store.is_continuous(&a.pane_id)),
             Source::Tmux => false,
         },
+    }
+}
+
+/// Si la sesion que atiende a una story dijo que necesita algo de ti.
+///
+/// Copia deliberada de la forma de `continuous_here`, y no otra distinta: las
+/// dos preguntas son la misma —"que dice el registro del pane de esta story"— y
+/// las dos cosas se guardan por `pane_id`. Tenerlas escritas igual es lo que
+/// hace evidente que un pane `Silent` cuenta en las DOS; era esa asimetria, con
+/// `continuous_here` resolviendo `Silent` y el badge no, la que dejaba una
+/// tarjeta bloqueada anunciandose como "· session open".
+///
+/// La EXISTENCIA se decide por id contra el registro, nunca por la marca del
+/// titulo: la marca dice que hace la sesion, no si esta. Es la cuarta vez en
+/// este goal que confundir las dos cosas cuesta un fallo.
+/// `None` NO entra, y esta es la unica diferencia con `continuous_here`: ahi el
+/// pane muerto da igual porque el modo se apagara solo, pero aqui la tarjeta
+/// tiene algo mejor que decir. Un pane que ya no existe no puede necesitar nada
+/// de nadie; lo que hace falta es la pista de `s` para re-arrancarlo, y taparla
+/// con `⚑ needs you` mandaria al usuario a un pane que no esta.
+fn blocked_here(app: &App, key: &str) -> bool {
+    match app.pane_for_story(key) {
+        StoryPane::Marked(p) => app.store.is_blocked(&p.id),
+        StoryPane::Silent => match &app.source {
+            Source::Jira(j) => j
+                .assignments
+                .for_story(key)
+                .is_some_and(|a| app.store.is_blocked(&a.pane_id)),
+            Source::Tmux => false,
+        },
+        StoryPane::None => false,
     }
 }
 
@@ -918,8 +1038,10 @@ const JIRA_HELP: &str = "\
    marked ⟳ on the card. While it is on, every time that
    session stops and waits, ckan types 'continua' + Enter
    for it, so the story moves on unattended. c again turns
-   it off; it asks nothing first, because it creates
-   nothing and touches nothing in Jira.
+   it off; it asks nothing first, because turning it OFF
+   creates nothing and touches nothing in Jira. Turning it
+   back ON over a blocked card does move that card: see
+   below.
 
    It is never on by default. Starting a story opens the
    session and stops there: ckan does not type into your
@@ -944,8 +1066,13 @@ const JIRA_HELP: &str = "\
    status bar says which of the two happened, so a card
    that did not move is never a silent surprise.
 
-   Press c again once you have unblocked it: turning the
-   mode back on clears the flag and hands back the wheel.
+   Press c again once you have unblocked it. That clears the
+   flag, hands back the wheel, and moves the card BACK to
+   In Progress, so the board nobody reads through ckan does
+   not keep a story sitting in Blocked that no longer is.
+   If you already moved it yourself, ckan leaves it alone;
+   if your workflow offers no way back, it says so instead
+   of inventing a state.
 
  COLUMNS
    The headers are generic on purpose. A column groups
@@ -1631,4 +1758,276 @@ mod tests {
         assert!(screen.contains("description"), "{}", screen);
         assert!(screen.contains("[y] start"), "{}", screen);
     }
+
+    // ---- El badge de bloqueo, PINTADO ------------------------------------
+    //
+    // Hasta la ronda 7 no habia NINGUNA prueba del badge, y por eso el defecto
+    // sobrevivio: la tarjeta de una sesion bloqueada que aun no habia pintado
+    // marca en el titulo decia "· session open".
+    //
+    // Estas pruebas dibujan el TABLERO ENTERO a 80x24 con `draw` y leen la
+    // pantalla, en vez de llamar a `pane_mark` y mirar los `Span`. Es a
+    // proposito: llamar al ayudante protegeria su cuerpo pero no el enganche, y
+    // borrar la llamada desde la tarjeta dejaria la prueba en verde.
+
+    /// El tablero entero, dibujado a `w`x`h` y leido como texto.
+    fn render_board(app: &App, w: u16, h: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut term = ratatui::Terminal::new(backend).expect("terminal de prueba");
+        term.draw(|f| draw(f, app)).expect("debe dibujar");
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Un tablero de Jira con RM-9 en `In Progress`, atendida por `pane_id`
+    /// segun el REGISTRO. `marked` dice si ese pane ademas aparece con marca en
+    /// el titulo (`Marked`) o solo como vivo (`Silent`).
+    fn board_with_assigned_pane(pane_id: &str, marked: bool) -> App {
+        use crate::app::Jira;
+        use crate::jira::Story;
+        use crate::jira_board::{JiraBoard, ProjectLane};
+        let board = JiraBoard {
+            lanes: vec![ProjectLane::new(
+                "RM".into(),
+                "revolucionmusic".into(),
+                vec![Story {
+                    key: "RM-9".into(),
+                    summary: "Arreglar el reproductor".into(),
+                    status: "In Progress".into(),
+                    status_category: "indeterminate".into(),
+                    attachments: Vec::new(),
+                    description: String::new(),
+                    description_truncated: false,
+                }],
+            )],
+        };
+        let mut a = App::empty(Source::Jira(Jira {
+            board,
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: std::collections::HashMap::new(),
+            mappings: Vec::new(),
+            assignments: crate::store::Assignments::default(),
+        }));
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: pane_id.into(),
+                worktree_path: "/x".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        // Vivo SIEMPRE: es lo que distingue `Silent` de un pane muerto.
+        a.live_panes = vec![pane_id.into()];
+        a.panes = if marked {
+            vec![crate::tmux::Pane {
+                id: pane_id.into(),
+                loc: "0:2.1".into(),
+                window: "RM-9".into(),
+                title: "RM-9 ✳".into(),
+                state: State::Waiting,
+            }]
+        } else {
+            Vec::new()
+        };
+        a
+    }
+
+    #[test]
+    fn a_blocked_session_with_no_mark_in_its_title_still_flags_the_card() {
+        // EL DEFECTO DE LA RONDA 7, REPRODUCIDO: pane vivo y registrado pero sin
+        // marca en el titulo —una sesion parada en el dialogo de confianza de
+        // Claude, que MEDIDO conserva el titulo del shell— y anotado como
+        // bloqueado. La tarjeta decia "· session open" y el usuario no se
+        // enteraba de que esa story le esperaba.
+        let mut a = board_with_assigned_pane("%260", false);
+        a.store.set_blocked("%260");
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains("needs you"),
+            "una story bloqueada tiene que pedir atencion aunque su pane no pinte marca:\n{}",
+            screen
+        );
+        // Y no puede decir las dos cosas: "session open" para una tarjeta que
+        // esta esperando al usuario es el aviso viejo, y dejarlo seria contar
+        // dos verdades incompatibles en la misma tarjeta.
+        assert!(
+            !screen.contains(SILENT_MARK),
+            "la tarjeta bloqueada no puede seguir anunciandose como sesion abierta:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn a_blocked_session_that_does_paint_its_mark_flags_the_card_too() {
+        // SONDA DE CONTROL: el caso que YA funcionaba tiene que seguir igual.
+        // Sin esto, un `blocked_here` que devolviera siempre `true` pasaria la
+        // prueba de arriba, y uno que devolviera siempre `false` no se
+        // distinguiria de haber roto este.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_blocked("%260");
+        let screen = render_board(&a, 80, 24);
+        assert!(screen.contains("needs you"), "{}", screen);
+    }
+
+    #[test]
+    fn a_session_that_is_not_blocked_never_asks_for_attention() {
+        // La otra mitad de la sonda: sin el flag no hay badge, con marca y sin
+        // ella. Es lo que impide que "pintarlo siempre" pase por arreglo.
+        let marked = render_board(&board_with_assigned_pane("%260", true), 80, 24);
+        assert!(!marked.contains("needs you"), "{}", marked);
+        let silent = render_board(&board_with_assigned_pane("%260", false), 80, 24);
+        assert!(!silent.contains("needs you"), "{}", silent);
+        // Y sin bloqueo, el pane silencioso sigue diciendo lo que decia.
+        assert!(silent.contains(SILENT_MARK), "{}", silent);
+    }
+
+    #[test]
+    fn a_flagged_card_whose_pane_died_asks_to_start_it_again() {
+        // El pane muerto NO lleva badge: no puede necesitar nada de nadie, y lo
+        // que la tarjeta tiene que decir es como re-arrancarlo. Es la unica
+        // diferencia deliberada con `continuous_here`; ver `blocked_here`.
+        let mut a = board_with_assigned_pane("%260", false);
+        a.store.set_blocked("%260");
+        a.live_panes = Vec::new(); // el pane murio de verdad
+        let screen = render_board(&a, 80, 24);
+        assert!(!screen.contains("needs you"), "{}", screen);
+        assert!(screen.contains(ORPHAN_KEY), "{}", screen);
+    }
+
+    // ---- La seleccion no se sale de la pantalla dentro de un swimlane ------
+
+    /// Un tablero de Jira con `n` stories en TODO en una sola lane.
+    fn board_with_n_todo(n: usize) -> App {
+        use crate::app::Jira;
+        use crate::jira::Story;
+        use crate::jira_board::{JiraBoard, ProjectLane};
+        let stories: Vec<Story> = (1..=n)
+            .map(|i| Story {
+                key: format!("VT-{}", 40 + i),
+                summary: format!("Historia numero {} del proyecto", i),
+                status: "To Do".into(),
+                status_category: "new".into(),
+                attachments: Vec::new(),
+                description: String::new(),
+                description_truncated: false,
+            })
+            .collect();
+        App::empty(Source::Jira(Jira {
+            board: JiraBoard {
+                lanes: vec![ProjectLane::new("VT".into(), "vortextual".into(), stories)],
+            },
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: std::collections::HashMap::new(),
+            mappings: Vec::new(),
+            assignments: crate::store::Assignments::default(),
+        }))
+    }
+
+    #[test]
+    fn the_selection_stays_on_screen_while_you_walk_down_a_full_swimlane() {
+        // EL FALLO DE LA RONDA 7, REPRODUCIDO PASO A PASO: 7 tarjetas en TODO a
+        // 80x24. Tras `Down`x5 no habia NINGUNA tarjeta marcada en pantalla,
+        // pero pulsar `c` contestaba sobre una de ellas — el cursor estaba en
+        // una tarjeta invisible. Con `s` eso es arrancar la story equivocada.
+        //
+        // El swimlane si scrolleaba (`▲ more`), pero DENTRO de la lane las
+        // tarjetas no.
+        let mut a = board_with_n_todo(7);
+        for step in 0..7 {
+            let key = a
+                .selected()
+                .and_then(|(l, i)| {
+                    if let Source::Jira(j) = &a.source {
+                        j.board.stories(l, a.col).get(i).map(|s| s.key.clone())
+                    } else {
+                        None
+                    }
+                })
+                .expect("siempre hay una tarjeta seleccionada");
+            let screen = render_board(&a, 80, 24);
+            assert!(
+                screen.contains(&key),
+                "paso {}: la tarjeta seleccionada ({}) no esta en pantalla:\n{}",
+                step,
+                key,
+                screen
+            );
+            a.move_row(1);
+        }
+    }
+
+    #[test]
+    fn the_selected_card_is_visible_in_the_tmux_board_too() {
+        // El MISMO fallo en el otro tablero: un dato medido en un sitio no es un
+        // dato universal, y las dos vistas comparten `draw_section` pero no las
+        // tarjetas — una de pane gasta 6 lineas y una de story 5.
+        let mut a = App::empty(Source::Tmux);
+        for i in 1..=8 {
+            a.store.prompts.push(crate::store::Prompt {
+                text: format!("Prompt numero {} para la sesion", i),
+                lane: 0,
+            });
+        }
+        a.col = Col::Todo;
+        for step in 0..8 {
+            let text = a
+                .selected()
+                .and_then(|(_, i)| a.store.prompts.get(i).map(|p| p.text.clone()))
+                .expect("siempre hay un prompt seleccionado");
+            let screen = render_board(&a, 80, 24);
+            // La primera palabra distintiva basta: el texto se parte al pintar.
+            let needle = text.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+            assert!(
+                screen.contains(&needle),
+                "paso {}: el prompt seleccionado ({}) no esta en pantalla:\n{}",
+                step,
+                needle,
+                screen
+            );
+            a.move_row(1);
+        }
+    }
+
+    #[test]
+    fn a_section_nobody_selected_still_shows_its_first_cards() {
+        // SONDA DE CONTROL: "scrollear siempre al final" tambien haria pasar la
+        // prueba de arriba, y dejaria las columnas que el usuario no toca
+        // mostrando sus ultimas tarjetas en vez de las primeras. Aqui la
+        // seleccion esta en TODO, asi que TODO empieza por su primera tarjeta.
+        let a = board_with_n_todo(7);
+        let screen = render_board(&a, 80, 24);
+        assert!(screen.contains("VT-41"), "{}", screen);
+    }
+
+    #[test]
+    fn the_blocked_badge_fits_in_the_narrowest_section() {
+        // Mismo presupuesto que la pista huerfana y la marca de `Silent`: sale
+        // en el mismo sitio de la tarjeta. `Silent` no lleva `loc` por eso
+        // mismo, y el badge tampoco lo lleva.
+        let budget = NARROWEST_SECTION - 2;
+        assert!(
+            columns("⚑ needs you") <= budget,
+            "el badge mide {} columnas y solo caben {}",
+            columns("⚑ needs you"),
+            budget
+        );
+    }
+
+
 }
