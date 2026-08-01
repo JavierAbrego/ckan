@@ -851,7 +851,7 @@ fn find_transition(available: &[Transition], target: &str) -> Option<Transition>
 /// la transicion no encuentra.
 ///
 /// `to_lowercase` y no `to_ascii_lowercase`: los estados pueden estar en
-/// castellano (`En Revisión`) y el ASCII dejaria la tilde sin plegar.
+/// castellano, con tildes, y la version ASCII las dejaria sin plegar.
 pub fn normalize_status(status: &str) -> String {
     status
         .split_whitespace()
