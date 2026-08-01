@@ -1,0 +1,418 @@
+//! Todo lo que sabe hablar con git.
+//!
+//! FRONTERA: ningun otro modulo invoca `git`, igual que `tmux.rs` es el unico
+//! que invoca tmux y `jira.rs` el unico que hace HTTP.
+//!
+//! Replica el patron del script `wt` del usuario, pero llamando a git
+//! directamente y no al script: el binario no puede depender de que ese fichero
+//! este instalado ni de la version que tenga. Lo que se copia es la CONVENCION
+//! (worktree hermano del repo, rama `feat/<slug>`, partir de la rama principal
+//! remota si existe), que es lo que hace que los worktrees que crea ckan
+//! convivan con los que el usuario crea a mano.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Prefijo de la rama. Mismo valor por defecto que `wt` (`WT_BRANCH_PREFIX`),
+/// para que las ramas que crea ckan sean indistinguibles de las que ya hay.
+const BRANCH_PREFIX: &str = "feat";
+
+/// SUPUESTO FRAGIL, aislado aqui: si `origin/HEAD` no esta configurado (pasa en
+/// repos clonados con git antiguo o creados a mano, y esta MEDIDO en
+/// vortextual.com, que no lo tiene), hay que adivinar la rama principal. Se
+/// prueban estos nombres en orden, como hace `wt`. Cablear `main` a secas
+/// romperia cualquier repo que siga usando `master`.
+const MAIN_BRANCH_FALLBACKS: &[&str] = &["main", "master"];
+
+/// Un worktree ya listo para trabajar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub branch: String,
+    /// Si ya existia antes de esta llamada. El llamante lo necesita para dos
+    /// cosas distintas: contarselo al usuario, y saber que NO debe borrarlo si
+    /// un paso posterior falla — deshacer lo que no hemos hecho destruiria
+    /// trabajo previo.
+    pub reused: bool,
+}
+
+#[derive(Debug)]
+pub enum WorktreeError {
+    /// No se pudo lanzar `git` (no esta instalado, o no esta en el PATH).
+    GitMissing { source: String },
+    /// La ruta del repo configurada en el `[[mapping]]` no es un repo de git.
+    NotARepo { repo: PathBuf },
+    /// La clave de la story no produce un slug utilizable.
+    EmptySlug { key: String },
+    /// Hay algo en la ruta destino que no es un worktree de este repo. No se
+    /// toca: podria ser trabajo del usuario.
+    PathOccupied { path: PathBuf },
+    /// `git` respondio con error a un comando concreto.
+    Git {
+        /// El subcomando, para que el mensaje diga en que paso se rompio.
+        what: String,
+        status: Option<i32>,
+        stderr: String,
+    },
+}
+
+impl fmt::Display for WorktreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorktreeError::GitMissing { source } => write!(
+                f,
+                "cannot run git: {}. Install git and make sure it is on your PATH.",
+                source
+            ),
+            WorktreeError::NotARepo { repo } => write!(
+                f,
+                "{} is not a git repository. Fix the repo path in the [[mapping]] block of your ckan config.",
+                repo.display()
+            ),
+            WorktreeError::EmptySlug { key } => write!(
+                f,
+                "issue key \"{}\" does not produce a usable branch name. Only letters, digits, dots, dashes and underscores are kept.",
+                key
+            ),
+            WorktreeError::PathOccupied { path } => write!(
+                f,
+                "{} already exists and is not a worktree of this repository. Move it out of the way, or remove it if you no longer need it.",
+                path.display()
+            ),
+            WorktreeError::Git {
+                what,
+                status,
+                stderr,
+            } => {
+                write!(f, "git {} failed", what)?;
+                if let Some(c) = status {
+                    write!(f, " (exit {})", c)?;
+                }
+                if stderr.trim().is_empty() {
+                    Ok(())
+                } else {
+                    write!(f, ": {}", stderr.trim())
+                }
+            }
+        }
+    }
+}
+
+/// Nombre valido para rama y directorio a partir de la CLAVE de la story.
+///
+/// Se hace desde la key (`RM-9`) y no desde el summary a proposito: el summary
+/// lleva acentos, emoji y longitud arbitraria, mientras que la key es corta,
+/// unica y estable. Misma transformacion que el `slugify` de `wt`: minusculas,
+/// lo que no sea `[a-z0-9._-]` pasa a guion, guiones repetidos se colapsan y no
+/// quedan guiones en los extremos.
+///
+/// `to_lowercase` y no `to_ascii_lowercase`: la clave puede no ser ASCII si el
+/// proyecto se llamo con acentos, y ahi la version ASCII dejaria la mayuscula.
+pub fn slug_for_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for c in key.to_lowercase().chars() {
+        // Iteramos sobre chars y no sobre bytes: un caracter multibyte tiene
+        // que convertirse en UN guion, no en uno por byte.
+        if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// La rama que le corresponde a una story.
+pub fn branch_for_slug(slug: &str) -> String {
+    format!("{}/{}", BRANCH_PREFIX, slug)
+}
+
+/// Ruta del worktree hermano del repo: `<padre>/<repo>-<slug>`.
+pub fn path_for_slug(main_worktree: &Path, slug: &str) -> PathBuf {
+    let name = main_worktree
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        // Un repo en la raiz no tiene nombre de directorio. No puede pasar en la
+        // practica, pero degradar a un nombre generico es mejor que entrar en
+        // panico dentro del arranque de una tarea.
+        .unwrap_or_else(|| "repo".to_string());
+    let parent = main_worktree.parent().unwrap_or(main_worktree);
+    parent.join(format!("{}-{}", name, slug))
+}
+
+/// Crea el worktree de una story, o devuelve el que ya hubiera.
+///
+/// Reutilizar es deliberado y no un atajo: es el caso de RETOMAR una story que
+/// ya se empezo, y borrar y rehacer perderia el trabajo sin commitear. Es lo
+/// mismo que hace `wt`.
+pub fn ensure_for_key(repo: &Path, key: &str) -> Result<Worktree, WorktreeError> {
+    let slug = slug_for_key(key);
+    if slug.is_empty() {
+        return Err(WorktreeError::EmptySlug {
+            key: key.to_string(),
+        });
+    }
+    let branch = branch_for_slug(&slug);
+
+    // La raiz del worktree PRINCIPAL, no la del actual: si el repo configurado
+    // apuntara a un worktree, el nuevo se crearia anidado dentro en vez de al
+    // lado. Misma correccion que hace `get_main_worktree` en `wt`.
+    let main = main_worktree(repo)?;
+    let path = path_for_slug(&main, &slug);
+
+    if worktree_exists(repo, &path)? {
+        return Ok(Worktree {
+            path,
+            branch,
+            reused: true,
+        });
+    }
+    // Existe en disco pero git no lo conoce: no es nuestro y no se toca.
+    if path.exists() {
+        return Err(WorktreeError::PathOccupied { path });
+    }
+
+    let path_str = path.to_string_lossy().into_owned();
+    if branch_exists(repo, &branch)? {
+        // La rama ya existe (trabajo previo cuyo worktree se cerro): se
+        // reutiliza tal cual. Crearla de nuevo fallaria, y partir de la
+        // principal descartaria los commits que ya tuviera.
+        run(repo, &["worktree", "add", &path_str, &branch])?;
+    } else {
+        let start = start_point(repo);
+        run(repo, &["worktree", "add", &path_str, "-b", &branch, &start])?;
+    }
+
+    Ok(Worktree {
+        path,
+        branch,
+        reused: false,
+    })
+}
+
+/// Elimina un worktree creado por nosotros. Es el deshacer del arranque cuando
+/// un paso posterior falla.
+///
+/// `--force` porque el worktree que acabamos de crear esta recien salido de la
+/// rama base: no hay nada que perder, y sin el git se niega a borrar si algun
+/// proceso ya dejo un fichero dentro.
+pub fn remove(repo: &Path, path: &Path) -> Result<(), WorktreeError> {
+    let p = path.to_string_lossy().into_owned();
+    run(repo, &["worktree", "remove", "--force", &p])?;
+    Ok(())
+}
+
+/// Raiz del worktree principal del repo.
+fn main_worktree(repo: &Path) -> Result<PathBuf, WorktreeError> {
+    let out = run(repo, &["worktree", "list", "--porcelain"])?;
+    for line in out.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            // El primero que lista git es siempre el principal.
+            return Ok(PathBuf::from(p));
+        }
+    }
+    // Sin lineas no hay repo del que hablar; `run` ya habria fallado si git no
+    // pudiera ejecutarse, asi que aqui el motivo es que la ruta no es un repo.
+    Err(WorktreeError::NotARepo {
+        repo: repo.to_path_buf(),
+    })
+}
+
+/// Si git ya conoce un worktree en esa ruta exacta.
+fn worktree_exists(repo: &Path, path: &Path) -> Result<bool, WorktreeError> {
+    let out = run(repo, &["worktree", "list", "--porcelain"])?;
+    let want = path.to_string_lossy();
+    Ok(out
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .any(|p| p == want))
+}
+
+/// Si existe una rama local con ese nombre.
+fn branch_exists(repo: &Path, branch: &str) -> Result<bool, WorktreeError> {
+    let refname = format!("refs/heads/{}", branch);
+    // `show-ref --verify` devuelve codigo != 0 cuando no existe, que aqui es una
+    // RESPUESTA y no un fallo: por eso se mira el estado a mano en vez de usar
+    // `run`, que lo trataria como error.
+    Ok(status_ok(
+        repo,
+        &["show-ref", "--verify", "--quiet", &refname],
+    )?)
+}
+
+/// Desde donde se parte al crear la rama.
+///
+/// Se prefiere `origin/<principal>` a la local: una rama local desactualizada
+/// arrastraria trabajo viejo al worktree nuevo. Si no hay remota, la local.
+fn start_point(repo: &Path) -> String {
+    let base = main_branch(repo);
+    let remote = format!("refs/remotes/origin/{}", base);
+    if status_ok(repo, &["show-ref", "--verify", "--quiet", &remote]).unwrap_or(false) {
+        // El fetch es de mejor esfuerzo: sin red seguimos partiendo de la copia
+        // local de la remota, que es mejor que no arrancar la tarea.
+        let _ = status_ok(repo, &["fetch", "origin", &base]);
+        return format!("origin/{}", base);
+    }
+    base
+}
+
+/// Nombre de la rama principal del repo.
+///
+/// La fuente buena es `origin/HEAD`, que dice cual es la principal SEGUN EL
+/// REMOTO. Cuando no esta configurada (MEDIDO: vortextual.com no la tiene) se
+/// cae a los nombres habituales.
+fn main_branch(repo: &Path) -> String {
+    if let Ok(out) = run(repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]) {
+        if let Some(name) = out.trim().strip_prefix("refs/remotes/origin/") {
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    for candidate in MAIN_BRANCH_FALLBACKS {
+        let refname = format!("refs/heads/{}", candidate);
+        if status_ok(repo, &["show-ref", "--verify", "--quiet", &refname]).unwrap_or(false) {
+            return (*candidate).to_string();
+        }
+    }
+    // Ninguna de las dos existe: devolvemos la primera para que el error de git
+    // nombre la rama que se buscaba, en vez de fallar aqui con menos contexto.
+    MAIN_BRANCH_FALLBACKS
+        .first()
+        .copied()
+        .unwrap_or("main")
+        .to_string()
+}
+
+/// Ejecuta git dentro del repo y devuelve su stdout.
+fn run(repo: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|e| WorktreeError::GitMissing {
+            source: e.to_string(),
+        })?;
+    if !out.status.success() {
+        return Err(WorktreeError::Git {
+            what: args.join(" "),
+            status: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Ejecuta git y devuelve solo si termino bien. Para los comandos donde un
+/// codigo distinto de cero es una respuesta ("esa rama no existe") y no un
+/// fallo.
+fn status_ok(repo: &Path, args: &[&str]) -> Result<bool, WorktreeError> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|e| WorktreeError::GitMissing {
+            source: e.to_string(),
+        })?;
+    Ok(out.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_becomes_a_lowercase_slug() {
+        assert_eq!(slug_for_key("RM-9"), "rm-9");
+        assert_eq!(slug_for_key("VT-123"), "vt-123");
+    }
+
+    #[test]
+    fn the_slug_comes_from_the_key_and_never_from_the_summary() {
+        // Lo que justifica la decision: un summary real no produce un nombre de
+        // rama utilizable, y la key si.
+        assert_eq!(slug_for_key("RM-9"), "rm-9");
+        assert_eq!(branch_for_slug(&slug_for_key("RM-9")), "feat/rm-9");
+    }
+
+    #[test]
+    fn anything_that_is_not_a_safe_character_becomes_one_dash() {
+        assert_eq!(slug_for_key("RM 9"), "rm-9");
+        assert_eq!(slug_for_key("RM/9"), "rm-9");
+        assert_eq!(slug_for_key("RM   9"), "rm-9");
+        // Un multibyte tiene que dar UN guion, no uno por byte.
+        assert_eq!(slug_for_key("RMñ9"), "rm-9");
+        assert_eq!(slug_for_key("RM😀9"), "rm-9");
+    }
+
+    #[test]
+    fn a_slug_never_starts_or_ends_with_a_dash() {
+        // `feat/-rm-9-` seria un nombre de rama feo y, con segun que caracteres,
+        // ni siquiera valido.
+        assert_eq!(slug_for_key("-RM-9-"), "rm-9");
+        assert_eq!(slug_for_key("  RM-9  "), "rm-9");
+        assert_eq!(slug_for_key("/RM-9/"), "rm-9");
+    }
+
+    #[test]
+    fn dots_and_underscores_survive_because_git_accepts_them() {
+        assert_eq!(slug_for_key("RM_9.1"), "rm_9.1");
+    }
+
+    #[test]
+    fn a_key_with_nothing_usable_produces_an_empty_slug() {
+        // Se detecta arriba y da `EmptySlug`, en vez de intentar crear una rama
+        // llamada `feat/`.
+        assert_eq!(slug_for_key(""), "");
+        assert_eq!(slug_for_key("///"), "");
+        assert_eq!(slug_for_key("😀"), "");
+    }
+
+    #[test]
+    fn the_worktree_is_a_sibling_of_the_repo() {
+        let p = path_for_slug(Path::new("/home/me/revolucionmusic.com"), "rm-9");
+        assert_eq!(p, PathBuf::from("/home/me/revolucionmusic.com-rm-9"));
+    }
+
+    #[test]
+    fn a_trailing_slash_in_the_repo_path_does_not_nest_the_worktree() {
+        // `Path` ignora la barra final, asi que el hermano sigue siendo hermano.
+        let p = path_for_slug(Path::new("/home/me/vortextual.com/"), "vt-3");
+        assert_eq!(p, PathBuf::from("/home/me/vortextual.com-vt-3"));
+    }
+
+    #[test]
+    fn the_branch_carries_the_same_prefix_as_the_wt_script() {
+        assert_eq!(branch_for_slug("rm-9"), "feat/rm-9");
+    }
+
+    #[test]
+    fn the_error_says_what_broke_and_what_to_do() {
+        let e = WorktreeError::NotARepo {
+            repo: PathBuf::from("/nope"),
+        };
+        let s = e.to_string();
+        assert!(s.contains("/nope"));
+        assert!(s.contains("[[mapping]]"));
+
+        let e = WorktreeError::PathOccupied {
+            path: PathBuf::from("/home/me/repo-rm-9"),
+        };
+        let s = e.to_string();
+        assert!(s.contains("/home/me/repo-rm-9"));
+        assert!(s.contains("already exists"));
+
+        let e = WorktreeError::Git {
+            what: "worktree add".into(),
+            status: Some(128),
+            stderr: "fatal: boom\n".into(),
+        };
+        let s = e.to_string();
+        assert!(s.contains("worktree add"));
+        assert!(s.contains("128"));
+        assert!(s.contains("boom"));
+    }
+}

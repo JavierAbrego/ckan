@@ -1,9 +1,12 @@
 //! Estado en memoria del tablero y la logica de navegacion.
 
+use crate::jira::JiraClient;
 use crate::jira_board::JiraBoard;
-use crate::store::{now, Note, Prompt, Store};
+use crate::orchestrator::{self, StoryRef};
+use crate::store::{now, Assignments, Note, Prompt, Store};
 use crate::tmux::{self, Pane, State};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Col {
@@ -51,9 +54,33 @@ impl Col {
 pub enum Source {
     /// El tablero de siempre: prompts en TODO y panes de Claude por estado.
     Tmux,
-    /// Solo lectura: una swimlane por proyecto de Jira. No crea worktrees, no
-    /// abre panes y no mueve tarjetas; muestra lo que hay en Jira.
-    Jira(JiraBoard),
+    /// Una swimlane por proyecto de Jira. Navegar y recargar no escriben nada;
+    /// la unica accion que toca algo es el arranque de una story (`s`), que es
+    /// explicita y pide confirmacion.
+    Jira(Jira),
+}
+
+/// Todo lo que la vista de Jira necesita para funcionar.
+///
+/// El cliente y los repos van AQUI y no sueltos en `App` porque solo tienen
+/// sentido con esta fuente: en el tablero de tmux no hay ni proyectos ni
+/// credenciales, y tenerlos como `Option` en `App` obligaria a comprobarlos en
+/// cada uso en vez de que el `match` sobre `Source` lo garantice.
+pub struct Jira {
+    pub board: JiraBoard,
+    /// Cliente ya autenticado. Lo construye `main.rs`, que es quien lee la
+    /// configuracion; `app.rs` no lee disco ni monta credenciales.
+    pub client: JiraClient,
+    /// Clave REAL de proyecto (`RM`) -> repo del `[[mapping]]`. La clave real es
+    /// la que llevan las swimlanes; la del fichero puede ser un nombre
+    /// (`revolucionmusic`), asi que indexar por ella no encontraria nada.
+    /// Sin esto no se sabe donde crear el worktree de una story.
+    pub repos: HashMap<String, PathBuf>,
+    /// Los `[[mapping]]` tal cual se leyeron. Los guarda para poder recargar sin
+    /// volver a leer el disco: la configuracion se lee UNA vez, al arrancar.
+    pub mappings: Vec<crate::config::Mapping>,
+    /// Que pane atiende a que story. Ver `store::Assignments`.
+    pub assignments: Assignments,
 }
 
 /// En que esta el usuario ahora mismo.
@@ -86,7 +113,26 @@ pub enum Mode {
         targets: Vec<(String, String)>, // (pane_id, etiqueta)
         sel: usize,
     },
+    /// Confirmacion antes de arrancar una story. Lleva los datos ya resueltos y
+    /// no la posicion de la tarjeta: lo que el usuario acepta tiene que ser
+    /// EXACTAMENTE lo que se va a ejecutar, y un refresco entre la pregunta y la
+    /// respuesta puede mover la seleccion a otra story.
+    StartConfirm(Start),
     Help,
+}
+
+/// El arranque que espera confirmacion.
+pub struct Start {
+    pub story_key: String,
+    pub summary: String,
+    /// Estado actual de la tarjeta. Decide si hay que llamar a Jira o no.
+    pub status: String,
+    pub project_key: String,
+    pub repo: PathBuf,
+    pub worktree_path: PathBuf,
+    pub branch: String,
+    /// Estado destino, para poder ensenarlo antes de aceptar.
+    pub target: String,
 }
 
 pub struct App {
@@ -130,9 +176,9 @@ impl App {
     }
 
     /// El tablero de Jira. La carga de stories NO se hace aqui: viene ya hecha
-    /// desde `main.rs`, porque `app.rs` no habla con la red ni con `jira.rs`.
-    pub fn new_jira(board: JiraBoard) -> App {
-        let mut a = App::empty(Source::Jira(board));
+    /// desde `main.rs`, que es quien lee la configuracion y habla con la red.
+    pub fn new_jira(jira: Jira) -> App {
+        let mut a = App::empty(Source::Jira(jira));
         // Refrescamos igual: en modo Jira la marca de estado del pane que va
         // dentro de cada tarjeta sale de tmux, asi que la lista de panes hace
         // falta tambien aqui.
@@ -165,15 +211,29 @@ impl App {
         self.status = "loading from Jira…".into();
     }
 
-    /// Sustituye el tablero de Jira por uno recien cargado, conservando la
-    /// posicion del cursor en lo posible. Lo llama `main.rs` tras releer la API.
-    pub fn set_jira_board(&mut self, board: JiraBoard) {
-        self.source = Source::Jira(board);
+    /// Sustituye las stories por las recien cargadas, conservando la posicion
+    /// del cursor en lo posible. Lo llama `main.rs` tras releer la API.
+    ///
+    /// Solo cambia el tablero y el mapeo a repos: el cliente y las asignaciones
+    /// siguen siendo los mismos, y rehacerlos aqui perderia el registro de que
+    /// pane atiende a que story.
+    ///
+    /// Los repos se rehacen porque un proyecto que fallo al resolverse en el
+    /// arranque no dejo entrada, y al recargar puede resolverse ya.
+    pub fn set_jira_board(&mut self, board: JiraBoard, repos: HashMap<String, PathBuf>) {
+        if let Source::Jira(j) = &mut self.source {
+            j.board = board;
+            j.repos = repos;
+        }
         self.clamp();
     }
 
-    /// Si el tablero es de solo lectura. En modo Jira lo es: T08 muestra lo que
-    /// hay en Jira y no mueve tarjetas ni escribe en ningun pane.
+    /// Si el tablero no admite las acciones del tablero de tmux (prompts, notas,
+    /// lanes, envios). En modo Jira no las admite: sus tarjetas son stories, no
+    /// prompts ni panes, y el indice de la seleccion apunta a otra lista.
+    ///
+    /// Lo unico que el modo Jira SI hace es arrancar una story, que tiene su
+    /// propio camino (`start_selected`) y su confirmacion.
     pub fn is_read_only(&self) -> bool {
         matches!(self.source, Source::Jira(_))
     }
@@ -203,12 +263,20 @@ impl App {
         self.prev_state.retain(|k, _| seen.contains(k));
         self.cont_armed.retain(|k, _| seen.contains(k));
 
-        // El modo continuous escribe en panes vivos. En la vista de Jira, que
-        // es de solo lectura, no se conduce: el usuario abrio un tablero para
-        // MIRAR sus stories y no espera que eso teclee en sus sesiones.
-        match self.source {
+        // El modo continuous escribe en panes vivos. En la vista de Jira no se
+        // conduce: el usuario abrio un tablero para MIRAR sus stories y no
+        // espera que eso teclee en sus sesiones.
+        match &mut self.source {
             Source::Tmux => self.drive_continuous(),
-            Source::Jira(_) => {}
+            // Un pane cerrado a mano deja su asignacion huerfana. Se descarta
+            // aqui tambien, y no solo al cargar, porque el pane puede morir
+            // durante la sesion y la tarjeta seguiria diciendo que hay trabajo
+            // en marcha cuando ya no lo hay.
+            Source::Jira(j) => {
+                if j.assignments.prune(&seen) {
+                    j.assignments.save();
+                }
+            }
         }
         self.clamp();
     }
@@ -302,16 +370,27 @@ impl App {
 
     /// El pane de Claude que esta atendiendo una story, si lo hay.
     ///
-    /// SUPUESTO FRAGIL, y aislado aqui por eso: hoy la unica pista observable de
-    /// que un pane trabaja en una story es que su nombre de ventana o su titulo
-    /// mencionen la clave (`RM-9`). No hay todavia un vinculo explicito porque
-    /// quien lo creara es el arranque de tarea (worktree + pane), que no es de
-    /// T08: esta vista es de solo lectura y no abre panes. Cuando ese vinculo
-    /// exista, se sustituye esta funcion y nada mas.
+    /// PRIMERO el registro de asignaciones, que es un dato CIERTO: lo escribio
+    /// la propia aplicacion en el momento de crear el pane, con el `pane_id` que
+    /// tmux le devolvio.
+    ///
+    /// La heuristica por nombre queda como FALLBACK y no se borra: sigue siendo
+    /// la unica pista para un pane que el usuario haya abierto por su cuenta. Es
+    /// un SUPUESTO FRAGIL — un titulo que Claude reescribe o una ventana
+    /// renombrada bastan para que falle, y no casa `RM-9-hotfix` con `RM-9`
+    /// porque el guion no es separador — y por eso se consulta la SEGUNDA.
     ///
     /// La clave se busca como palabra completa: sin eso, `RM-1` casaria dentro
     /// de `RM-12` y la tarjeta equivocada se marcaria como atendida.
     pub fn pane_for_story(&self, key: &str) -> Option<&Pane> {
+        if let Source::Jira(j) = &self.source {
+            if let Some(a) = j.assignments.for_story(key) {
+                // Una asignacion cuyo pane ya no existe no cae al fallback: el
+                // registro es la respuesta buena, y buscar por nombre despues
+                // solo podria devolver un pane que NO es el de esa story.
+                return self.panes.iter().find(|p| p.id == a.pane_id);
+            }
+        }
         self.panes
             .iter()
             .find(|p| mentions_key(&p.window, key) || mentions_key(&p.title, key))
@@ -354,7 +433,7 @@ impl App {
     pub fn lanes(&self) -> Vec<usize> {
         match &self.source {
             Source::Tmux => self.store.lane_order.clone(),
-            Source::Jira(b) => (0..b.lanes.len()).collect(),
+            Source::Jira(j) => (0..j.board.lanes.len()).collect(),
         }
     }
 
@@ -370,7 +449,7 @@ impl App {
                     self.panes_in(lane, col).len()
                 }
             }
-            Source::Jira(b) => b.stories(lane, col).len(),
+            Source::Jira(j) => j.board.stories(lane, col).len(),
         }
     }
 
@@ -395,8 +474,8 @@ impl App {
                 }
                 // En Jira las stories ya vienen agrupadas por lane y columna,
                 // asi que el indice es la posicion dentro de esa seccion.
-                Source::Jira(b) => {
-                    for i in 0..b.stories(lane, col).len() {
+                Source::Jira(j) => {
+                    for i in 0..j.board.stories(lane, col).len() {
                         out.push((lane, i));
                     }
                 }
@@ -836,6 +915,150 @@ impl App {
         self.status = "swimlane renamed".into();
         self.persist();
     }
+
+    // ---- arranque de una story ----
+
+    /// Prepara el arranque de la story seleccionada y pide confirmacion.
+    ///
+    /// AQUI NO SE CREA NADA. Todo lo que se hace es resolver los datos (repo,
+    /// ruta del worktree, rama, destino) para poder ensenarlos: el usuario tiene
+    /// que ver que se va a crear ANTES de aceptar, no despues.
+    pub fn start_selected(&mut self) {
+        let Source::Jira(j) = &self.source else {
+            // La tecla no esta atada en el tablero de tmux, asi que esto es la
+            // segunda linea; ahi `s` ya significa enviar un prompt.
+            self.status = "starting a story needs the Jira board — run ckan --jira".into();
+            return;
+        };
+        let Some((lane, i)) = self.selected() else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let Some(story) = j.board.stories(lane, self.col).get(i) else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let Some(project_key) = j.board.lanes.get(lane).map(|l| l.key.clone()) else {
+            self.status = "no story selected".into();
+            return;
+        };
+        // Sin repo no hay donde crear el worktree. El proyecto viene de un
+        // `[[mapping]]`, asi que esto solo pasa si la clave real que resolvio
+        // Jira no es la que se mapeo; se dice cual falta para poder arreglarlo.
+        let Some(repo) = j.repos.get(&project_key).cloned() else {
+            self.status = format!(
+                "no repo mapped for {} — add a [[mapping]] block with its repo",
+                project_key
+            );
+            return;
+        };
+
+        let slug = crate::worktree::slug_for_key(&story.key);
+        if slug.is_empty() {
+            self.status = format!("cannot build a branch name from {}", story.key);
+            return;
+        }
+        self.mode = Mode::StartConfirm(Start {
+            story_key: story.key.clone(),
+            summary: story.summary.clone(),
+            status: story.status.clone(),
+            project_key,
+            worktree_path: crate::worktree::path_for_slug(&repo, &slug),
+            branch: crate::worktree::branch_for_slug(&slug),
+            repo,
+            target: orchestrator::dev_state_label().to_string(),
+        });
+    }
+
+    /// Ejecuta el arranque ya confirmado.
+    ///
+    /// La secuencia entera vive en `orchestrator.rs`; aqui solo se le pasa lo
+    /// que necesita y se traduce el resultado a estado de la aplicacion:
+    /// registro en disco, tarjeta movida en el modelo en memoria, y mensaje.
+    pub fn confirm_start(&mut self, s: Start) {
+        self.mode = Mode::Board;
+        let Source::Jira(j) = &mut self.source else {
+            return;
+        };
+        let story = StoryRef {
+            key: &s.story_key,
+            summary: &s.summary,
+            status: &s.status,
+            project_key: &s.project_key,
+        };
+        let existing = j.assignments.for_story(&s.story_key).cloned();
+        match orchestrator::start(&j.client, &s.repo, &story, existing.as_ref()) {
+            Ok(done) => {
+                let pane_id = done.assignment.pane_id.clone();
+                j.assignments.set(done.assignment.clone());
+                j.assignments.save();
+                // La tarjeta se mueve en el tablero SIN volver a la red: el
+                // estado nuevo lo acabamos de escribir nosotros y lo conocemos.
+                // La tecla `r` sigue siendo para los cambios hechos FUERA.
+                if let Some(to) = &done.moved_to {
+                    set_story_status(&mut j.board, &s.story_key, to);
+                }
+                self.status = start_summary(&s.story_key, &pane_id, &done);
+                self.clamp();
+            }
+            Err(e) => {
+                // El mensaje de cada variante ya dice que quedo hecho y que no.
+                self.status = format!("{}: {}", s.story_key, e);
+            }
+        }
+    }
+}
+
+/// Cambia el estado de una story ya cargada, para que el reparto en columnas la
+/// recoloque en el siguiente frame.
+///
+/// Se mueve la story de columna a mano en vez de recalcular el tablero entero:
+/// `ProjectLane::new` agrupa al construirse, asi que reordenar exige sacarla de
+/// donde esta y volver a meterla.
+fn set_story_status(board: &mut JiraBoard, key: &str, status: &str) {
+    for lane in &mut board.lanes {
+        for c in 0..lane.cols.len() {
+            let Some(pos) = lane.cols[c].iter().position(|s| s.key == key) else {
+                continue;
+            };
+            let mut story = lane.cols[c].remove(pos);
+            story.status = status.to_string();
+            // La categoria tambien: sin ella una story movida a un estado
+            // terminal seguiria pintandose. El destino del arranque no lo es,
+            // pero dejarla con la categoria vieja seria guardar un dato falso.
+            story.status_category = "indeterminate".to_string();
+            match crate::jira_board::column_for(&story) {
+                Some(col) => lane.cols[col.idx()].push(story),
+                // Un estado que el tablero no muestra: la tarjeta desaparece,
+                // igual que si hubiera llegado asi de la API.
+                None => {}
+            }
+            return;
+        }
+    }
+}
+
+/// Que contarle al usuario tras un arranque con exito.
+///
+/// Dice las tres cosas por separado — worktree, pane y tarjeta — porque cada una
+/// pudo hacerse o reutilizarse, y "started" a secas no distingue haber creado un
+/// worktree de haber retomado uno que ya estaba.
+fn start_summary(key: &str, pane_id: &str, done: &orchestrator::Started) -> String {
+    let wt = if done.reused_worktree {
+        "worktree reused"
+    } else {
+        "worktree created"
+    };
+    let pane = if done.reused_pane {
+        "pane reused"
+    } else {
+        "pane opened"
+    };
+    let card = match &done.moved_to {
+        Some(to) => format!("moved to {}", to),
+        None => "already in progress, not moved".to_string(),
+    };
+    format!("{} started · {} · {} {} · {}", key, wt, pane, pane_id, card)
 }
 
 /// Si un texto menciona la clave de una story como palabra completa.
@@ -875,6 +1098,138 @@ mod tests {
     fn an_empty_key_matches_nothing() {
         assert!(!mentions_key("cualquier cosa", ""));
         assert!(!mentions_key("", ""));
+    }
+
+    fn board_with(status: &str) -> JiraBoard {
+        use crate::jira::Story;
+        use crate::jira_board::ProjectLane;
+        JiraBoard {
+            lanes: vec![ProjectLane::new(
+                "RM".into(),
+                "revolucionmusic".into(),
+                vec![
+                    Story {
+                        key: "RM-9".into(),
+                        summary: "Arreglar el reproductor".into(),
+                        status: status.into(),
+                        status_category: "new".into(),
+                    },
+                    Story {
+                        key: "RM-12".into(),
+                        summary: "Otra cosa".into(),
+                        status: "To Do".into(),
+                        status_category: "new".into(),
+                    },
+                ],
+            )],
+        }
+    }
+
+    #[test]
+    fn a_story_the_app_moved_changes_column_without_going_back_to_the_network() {
+        // El criterio: la tarjeta se mueve en el tablero SIN pulsar `r`. Lo que
+        // lo hace posible es que el estado nuevo lo acabamos de escribir
+        // nosotros, asi que no hay nada que preguntar.
+        let mut b = board_with("To Do");
+        assert_eq!(b.stories(0, Col::Todo).len(), 2);
+        assert_eq!(b.stories(0, Col::InProgress).len(), 0);
+
+        set_story_status(&mut b, "RM-9", "In Progress");
+        assert_eq!(b.stories(0, Col::InProgress).len(), 1);
+        assert_eq!(b.stories(0, Col::InProgress)[0].key, "RM-9");
+        assert_eq!(b.stories(0, Col::InProgress)[0].status, "In Progress");
+        // La otra no se toca.
+        assert_eq!(b.stories(0, Col::Todo).len(), 1);
+        assert_eq!(b.stories(0, Col::Todo)[0].key, "RM-12");
+    }
+
+    #[test]
+    fn moving_a_story_that_is_not_on_the_board_changes_nothing() {
+        let mut b = board_with("To Do");
+        set_story_status(&mut b, "VT-1", "In Progress");
+        assert_eq!(b.stories(0, Col::Todo).len(), 2);
+        assert_eq!(b.stories(0, Col::InProgress).len(), 0);
+    }
+
+    #[test]
+    fn the_registry_answers_before_the_name_heuristic() {
+        // Un pane cuyo titulo menciona OTRA story. Sin registro, la heuristica
+        // lo daria por bueno; con registro, la respuesta es la del registro.
+        let mut a = App::empty(Source::Jira(Jira {
+            board: board_with("To Do"),
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: HashMap::new(),
+            mappings: Vec::new(),
+            assignments: Assignments::default(),
+        }));
+        a.panes = vec![
+            Pane {
+                id: "%17".into(),
+                loc: "0:1.0".into(),
+                window: "RM-12".into(),
+                title: "RM-12 otra cosa".into(),
+                state: State::Working,
+            },
+            Pane {
+                id: "%18".into(),
+                loc: "0:1.1".into(),
+                window: "shell".into(),
+                title: "sin marca".into(),
+                state: State::Waiting,
+            },
+        ];
+        // Sin registro, la heuristica encuentra el pane por el nombre.
+        assert_eq!(a.pane_for_story("RM-12").map(|p| p.id.as_str()), Some("%17"));
+
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-12".into(),
+                pane_id: "%18".into(),
+                worktree_path: "/x".into(),
+                branch: "feat/rm-12".into(),
+                project_key: "RM".into(),
+            });
+        }
+        // Con registro manda el registro, aunque el titulo diga otra cosa.
+        assert_eq!(a.pane_for_story("RM-12").map(|p| p.id.as_str()), Some("%18"));
+    }
+
+    #[test]
+    fn an_orphan_assignment_reads_as_no_pane_and_never_falls_back() {
+        // Si el registro apunta a un pane muerto, la respuesta es "no hay pane".
+        // Caer a la heuristica ahi solo podria devolver un pane que NO es suyo.
+        let mut a = App::empty(Source::Jira(Jira {
+            board: board_with("To Do"),
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: HashMap::new(),
+            mappings: Vec::new(),
+            assignments: Assignments::default(),
+        }));
+        a.panes = vec![Pane {
+            id: "%17".into(),
+            loc: "0:1.0".into(),
+            window: "RM-9".into(),
+            title: "RM-9 el reproductor".into(),
+            state: State::Working,
+        }];
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%99".into(),
+                worktree_path: "/x".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        assert!(a.pane_for_story("RM-9").is_none());
     }
 
     #[test]

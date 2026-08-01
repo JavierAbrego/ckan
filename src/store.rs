@@ -1,4 +1,5 @@
-//! Estado que sobrevive entre ejecuciones: lanes, prompts y notas por pane.
+//! Estado que sobrevive entre ejecuciones: lanes, prompts y notas por pane, y
+//! el registro de que pane atiende a que story de Jira.
 //!
 //! Las notas y la lane se anclan al pane_id de tmux (%17), no a la posicion
 //! (0:2.1), para que sigan al pane si reordenas la ventana. Lo que no sobrevive
@@ -9,6 +10,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub const N_LANES: usize = 9;
+
+/// Fichero del registro de asignaciones. Aparte de `board.json` a proposito: el
+/// tablero de tmux se guarda en cada accion del usuario y sus entradas se podan
+/// contra los panes vivos; las asignaciones son de la vista de Jira, que no
+/// escribe el board (ver `App::persist`). Mezclarlas obligaria a una de las dos
+/// vistas a guardar estado de la otra.
+const ASSIGNMENTS_NAME: &str = "assignments.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prompt {
@@ -235,6 +243,105 @@ impl Store {
     }
 }
 
+/// Una story de Jira con el pane que la atiende y el worktree donde vive.
+///
+/// Guarda MAS que `story_key -> pane_id` a proposito: la limpieza posterior
+/// (cerrar la tarea, borrar el worktree) tendra que saber que borrar, y esos
+/// datos solo se conocen con certeza en el momento de crearlos. Deducirlos
+/// despues seria volver a adivinar, que es justo lo que este registro existe
+/// para evitar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assignment {
+    pub story_key: String,
+    pub pane_id: String,
+    pub worktree_path: String,
+    pub branch: String,
+    /// Clave del proyecto (`RM`). Dos proyectos pueden tener stories con el
+    /// mismo numero, y el limite de tareas activas se cuenta por proyecto.
+    pub project_key: String,
+}
+
+/// El registro de asignaciones story <-> pane.
+///
+/// Es un `Vec<Assignment>` y NO un `HashMap<String, String>`: un mapa de
+/// strings solo puede guardar el par clave-valor, asi que anadir un campo
+/// obligaria a migrar el formato del fichero. Con una lista de structs, un campo
+/// nuevo con `#[serde(default)]` lo lee todo lo anterior sin tocar nada.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Assignments {
+    #[serde(default)]
+    pub items: Vec<Assignment>,
+}
+
+fn assignments_path() -> PathBuf {
+    let mut p = dirs_state();
+    p.push("ckan");
+    let _ = std::fs::create_dir_all(&p);
+    p.push(ASSIGNMENTS_NAME);
+    p
+}
+
+impl Assignments {
+    /// Lee el registro y descarta los huerfanos: entradas cuyo pane ya no
+    /// existe.
+    ///
+    /// La limpieza es AL CARGAR y no al guardar porque una asignacion se vuelve
+    /// huerfana por algo que pasa FUERA de ckan (el usuario cierra el pane), y
+    /// puede que ckan no vuelva a escribir el fichero en toda la sesion. Si no
+    /// se limpiara aqui, la vista seguiria diciendo que una story tiene sesion
+    /// abierta cuando hace rato que no la tiene.
+    ///
+    /// El fichero solo se reescribe si algo cambio: cargar el tablero no tiene
+    /// por que tocar el disco.
+    pub fn load(live_pane_ids: &[String]) -> Assignments {
+        let mut a: Assignments = match std::fs::read_to_string(assignments_path()) {
+            // Un fichero corrupto no puede impedir abrir el tablero: se
+            // descarta y se sigue sin registro, que degrada a la heuristica.
+            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+            Err(_) => Assignments::default(),
+        };
+        if a.prune(live_pane_ids) {
+            a.save();
+        }
+        a
+    }
+
+    /// Descarta las entradas cuyo pane ya no existe. Devuelve si quito alguna.
+    pub fn prune(&mut self, live_pane_ids: &[String]) -> bool {
+        let before = self.items.len();
+        self.items
+            .retain(|x| live_pane_ids.iter().any(|id| id == &x.pane_id));
+        self.items.len() != before
+    }
+
+    /// La asignacion de una story, si la hay.
+    pub fn for_story(&self, key: &str) -> Option<&Assignment> {
+        self.items.iter().find(|a| a.story_key == key)
+    }
+
+    /// Registra una asignacion, sustituyendo la que hubiera para esa story.
+    ///
+    /// Se sustituye y no se acumula: una story tiene un pane. Si el anterior
+    /// murio y se arranca otra vez, la entrada vieja apunta a un pane que ya no
+    /// existe y conservarla solo daria dos respuestas a la misma pregunta.
+    pub fn set(&mut self, a: Assignment) {
+        self.items.retain(|x| x.story_key != a.story_key);
+        self.items.push(a);
+    }
+
+    /// Escritura atomica, mismo criterio que `Store::save`: si algo peta a
+    /// media escritura, el fichero bueno sigue entero.
+    pub fn save(&self) {
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let p = assignments_path();
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+    }
+}
+
 pub fn now() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -251,5 +358,97 @@ pub fn fmt_dur(secs: u64) -> String {
         format!("{}m{:02}s", secs / 60, secs % 60)
     } else {
         format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assignment(key: &str, pane: &str) -> Assignment {
+        Assignment {
+            story_key: key.into(),
+            pane_id: pane.into(),
+            worktree_path: format!("/home/me/repo-{}", key.to_lowercase()),
+            branch: format!("feat/{}", key.to_lowercase()),
+            project_key: key.split('-').next().unwrap_or("").into(),
+        }
+    }
+
+    #[test]
+    fn an_assignment_survives_a_round_trip_through_json() {
+        let mut a = Assignments::default();
+        a.set(assignment("RM-9", "%17"));
+        let raw = serde_json::to_string(&a).expect("serializa");
+        let back: Assignments = serde_json::from_str(&raw).expect("deserializa");
+        assert_eq!(back.items, a.items);
+        let x = back.for_story("RM-9").expect("esta");
+        assert_eq!(x.pane_id, "%17");
+        assert_eq!(x.worktree_path, "/home/me/repo-rm-9");
+        assert_eq!(x.branch, "feat/rm-9");
+        assert_eq!(x.project_key, "RM");
+    }
+
+    #[test]
+    fn the_registry_is_a_list_so_a_new_field_does_not_break_old_files() {
+        // Lo que justifica no usar un mapa de strings: un fichero escrito por
+        // una version anterior se sigue leyendo, y los campos que falten caen a
+        // su valor por defecto en vez de invalidar el fichero entero.
+        let old = r#"{"items":[{"story_key":"RM-9","pane_id":"%17","worktree_path":"/x","branch":"feat/rm-9","project_key":"RM"}]}"#;
+        let a: Assignments = serde_json::from_str(old).expect("lee el formato viejo");
+        assert_eq!(a.items.len(), 1);
+        // Y un fichero sin la lista tampoco revienta.
+        let empty: Assignments = serde_json::from_str("{}").expect("lee un objeto vacio");
+        assert!(empty.items.is_empty());
+    }
+
+    #[test]
+    fn an_orphan_assignment_is_dropped_when_its_pane_is_gone() {
+        let mut a = Assignments::default();
+        a.set(assignment("RM-9", "%17"));
+        a.set(assignment("VT-3", "%18"));
+
+        // El pane %18 ya no existe: su asignacion sobra.
+        assert!(a.prune(&["%17".to_string()]));
+        assert_eq!(a.items.len(), 1);
+        assert!(a.for_story("RM-9").is_some());
+        assert!(a.for_story("VT-3").is_none());
+    }
+
+    #[test]
+    fn nothing_changes_when_every_pane_is_still_alive() {
+        // Importa porque el fichero solo se reescribe si hubo cambios: cargar el
+        // tablero no tiene por que tocar el disco.
+        let mut a = Assignments::default();
+        a.set(assignment("RM-9", "%17"));
+        assert!(!a.prune(&["%17".to_string(), "%99".to_string()]));
+        assert_eq!(a.items.len(), 1);
+    }
+
+    #[test]
+    fn with_no_live_panes_the_registry_empties_instead_of_lying() {
+        let mut a = Assignments::default();
+        a.set(assignment("RM-9", "%17"));
+        assert!(a.prune(&[]));
+        assert!(a.items.is_empty());
+    }
+
+    #[test]
+    fn starting_the_same_story_again_replaces_its_entry_instead_of_duplicating() {
+        let mut a = Assignments::default();
+        a.set(assignment("RM-9", "%17"));
+        a.set(assignment("RM-9", "%20"));
+        assert_eq!(a.items.len(), 1);
+        assert_eq!(a.for_story("RM-9").map(|x| x.pane_id.as_str()), Some("%20"));
+    }
+
+    #[test]
+    fn a_key_does_not_match_a_longer_one_in_the_registry() {
+        // El registro compara la clave ENTERA, asi que el fallo por prefijo de
+        // la heuristica textual no puede repetirse aqui.
+        let mut a = Assignments::default();
+        a.set(assignment("RM-1", "%17"));
+        assert!(a.for_story("RM-12").is_none());
+        assert!(a.for_story("RM-1").is_some());
     }
 }

@@ -159,9 +159,6 @@ pub enum JiraError {
     /// caso real y MEDIDO: RM no tiene estado `Blocked` y VT si, asi que el
     /// mismo destino falla en un proyecto y funciona en el otro.
     ///
-    /// `allow(dead_code)`: solo la construye `transition_to`, que en T10 aun no
-    /// tiene llamante (ver alli). Su Display si se prueba.
-    #[allow(dead_code)]
     TransitionUnavailable {
         key: String,
         target: String,
@@ -195,9 +192,6 @@ pub enum JiraError {
     /// "no se pudo mover" seria afirmar algo que no consta, y el usuario se
     /// quedaria con una story movida creyendo que no lo esta.
     ///
-    /// `allow(dead_code)`: igual que `TransitionUnavailable`, solo la construye
-    /// `transition_to`.
-    #[allow(dead_code)]
     WriteNetwork {
         key: String,
         target: String,
@@ -484,13 +478,6 @@ impl JiraClient {
     /// dejaria en un estado que nadie pidio. Falla y se reporta (ver
     /// `JiraError::WriteNetwork`).
     ///
-    /// `allow(dead_code)` acotado a este metodo: T10 entrega SOLO la capa de
-    /// cliente, y la decision explicita es que nada la invoque todavia (el
-    /// tablero sigue de solo lectura y no gana teclas mutadoras). El crate es un
-    /// binario, asi que `pub` no basta para que el compilador lo cuente como
-    /// usado. Se quita en cuanto el orquestador lo llame; no vale extenderlo al
-    /// modulo entero, que taparia codigo muerto de verdad.
-    #[allow(dead_code)]
     pub fn transition_to(&self, key: &str, target: &str) -> Result<Transition, JiraError> {
         // Resolver SIEMPRE contra la lista viva: los `id` no son estables entre
         // proyectos y la disponibilidad depende del estado actual.

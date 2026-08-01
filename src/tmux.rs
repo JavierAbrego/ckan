@@ -232,6 +232,43 @@ pub fn send_line(pane_id: &str, text: &str) {
     let _ = tmux(&["send-keys", "-t", pane_id, "Enter"]);
 }
 
+/// Abre un pane nuevo en la ventana ACTUAL, con `cwd` como directorio de
+/// trabajo, y devuelve su `pane_id`.
+///
+/// `-P -F '#{pane_id}'` no es un adorno: sin pedirle a tmux que imprima el id
+/// del pane que acaba de crear habria que adivinar cual es de la lista, y eso es
+/// una carrera — otro pane creado en el mismo instante (o el propio Claude aun
+/// sin escribir su titulo) daria el id equivocado, y el registro story<->pane
+/// apuntaria a la sesion de otro.
+///
+/// SIN `-d`: el foco tiene que quedarse en el tablero. `split-window` no lo
+/// mueve por defecto, pero el default de tmux es lo que estamos afirmando, asi
+/// que se verifica ejecutando.
+///
+/// Split en la ventana actual y no ventana nueva: el sentido de ckan es ver a
+/// Claude trabajando AL LADO del tablero; una ventana nueva esconderia el pane.
+pub fn split_pane(cwd: &str, cmd: &str) -> Option<String> {
+    let out = tmux(&["split-window", "-c", cwd, "-P", "-F", "#{pane_id}", cmd])?;
+    let id = out.trim();
+    // tmux puede salir con exito y no imprimir nada si el formato no resuelve.
+    // Un id vacio es peor que un fallo: se registraria como pane bueno y
+    // cualquier `send-keys` posterior iria al pane activo, que es otro.
+    if id.is_empty() {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+/// Si un pane existe ahora mismo. Se pregunta por su id, no por la lista de
+/// panes de Claude: un pane recien abierto puede no tener aun el titulo por el
+/// que `list_claude_panes` lo reconoceria.
+pub fn pane_exists(pane_id: &str) -> bool {
+    match tmux(&["list-panes", "-a", "-F", "#{pane_id}"]) {
+        Some(out) => out.lines().any(|l| l.trim() == pane_id),
+        None => false,
+    }
+}
+
 /// Copia al portapapeles. En esta VM no hay X11, asi que la via real es OSC52
 /// (set-clipboard external + allow-passthrough on, ya verificados).
 /// El buffer de tmux queda siempre como red de seguridad: prefix+] pega.

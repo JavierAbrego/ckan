@@ -1,6 +1,6 @@
 //! Dibujado del tablero.
 
-use crate::app::{App, Col, Mode, Source};
+use crate::app::{App, Col, Mode, Source, Start};
 use crate::store::{fmt_dur, now, N_LANES};
 use crate::tmux::State;
 use ratatui::prelude::*;
@@ -43,15 +43,12 @@ const STALE_SECS: u64 = 3600;
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
 
-    // El titulo dice de que tablero se trata. En modo Jira es lo que distingue
-    // de un vistazo una vista de solo lectura del tablero de sesiones, que
-    // comparten esqueleto justo para no obligar a aprender otra interfaz.
+    // El titulo dice de que tablero se trata: es lo que distingue de un vistazo
+    // el tablero de stories del de sesiones, que comparten esqueleto justo para
+    // no obligar a aprender otra interfaz.
     let title = match &app.source {
         Source::Tmux => format!(" CLAUDE KANBAN · {} sessions ", app.panes.len()),
-        Source::Jira(b) => format!(
-            " JIRA BOARD · {} · read-only ",
-            projects(b.lanes.len())
-        ),
+        Source::Jira(j) => format!(" JIRA BOARD · {} ", projects(j.board.lanes.len())),
     };
     let outer = Block::default()
         .borders(Borders::ALL)
@@ -81,6 +78,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         } => draw_note_editor(f, area, doing, next, *field),
         Mode::LaneRename { lane, buf } => draw_rename(f, area, *lane, buf, app),
         Mode::SendConfirm { targets, sel, .. } => draw_send(f, area, targets, *sel),
+        Mode::StartConfirm(s) => draw_start_confirm(f, area, s),
         Mode::Help => draw_help(f, area, app),
         Mode::Board => {}
     }
@@ -306,7 +304,7 @@ fn draw_lane_buf(buf: &mut Buffer, area: Rect, app: &App, lane: usize) {
     let color = LANE_COLORS[lane % LANE_COLORS.len()];
     let label = match &app.source {
         Source::Tmux => app.store.lane_label(lane),
-        Source::Jira(b) => match b.lanes.get(lane) {
+        Source::Jira(j) => match j.board.lanes.get(lane) {
             Some(l) => l.label(),
             None => String::new(),
         },
@@ -323,8 +321,8 @@ fn draw_lane_buf(buf: &mut Buffer, area: Rect, app: &App, lane: usize) {
     // Un proyecto que no se pudo cargar sigue pintando su swimlane, con el
     // motivo en el borde inferior. Desaparecer seria peor: el usuario no sabria
     // que ese proyecto existe y esta fallando, solo que no lo ve.
-    if let Source::Jira(b) = &app.source {
-        if let Some(err) = b.lanes.get(lane).and_then(|l| l.error.as_deref()) {
+    if let Source::Jira(j) = &app.source {
+        if let Some(err) = j.board.lanes.get(lane).and_then(|l| l.error.as_deref()) {
             block = block.title_bottom(Span::styled(
                 format!(" failed: {} ", err),
                 Style::default().fg(Color::Yellow),
@@ -398,14 +396,14 @@ fn draw_section(buf: &mut Buffer, area: Rect, app: &App, lane: usize, col: Col, 
         }
         // Las stories ya vienen agrupadas por lane y columna: aqui el indice es
         // la posicion dentro de la seccion.
-        Source::Jira(b) => (0..b.stories(lane, col).len()).collect(),
+        Source::Jira(j) => (0..j.board.stories(lane, col).len()).collect(),
     };
 
     let render_card = |i: usize, w: u16| -> Vec<Line<'static>> {
         match &app.source {
             Source::Tmux if col == Col::Todo => prompt_card(app, lane, i, color, w),
             Source::Tmux => pane_card(app, lane, i, col, color, w),
-            Source::Jira(b) => story_card(app, b, lane, i, col, color, w),
+            Source::Jira(j) => story_card(app, &j.board, lane, i, col, color, w),
         }
     };
 
@@ -744,7 +742,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     // hacer cosas que no puede.
     let keys = match (&app.mode, &app.source) {
         (Mode::Board, Source::Tmux) => "[←→↑↓] nav  [J/K] move swimlane  [1-9] assign  [n]ew [e]dit [d]el  [y] copy  [s] send  [c]ontinuous  [enter] jump  [R] rename  [?] help  [q] quit",
-        (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [r] reload from Jira  [?] help  [q] quit",
+        (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [s] start story  [r] reload from Jira  [?] help  [q] quit",
         _ => "[esc] cancel",
     };
     let line = Line::from(vec![
@@ -762,19 +760,40 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
 /// Ayuda del tablero de Jira. Explica lo unico que no se deduce mirando: por
 /// que una columna agrupa varios estados y por que no esta el trabajo cerrado.
 const JIRA_HELP: &str = "\
- JIRA BOARD (read-only)
+ JIRA BOARD
 
    One swimlane per Jira project from your [[mapping]]
-   blocks, one card per story. This view shows what is in
-   Jira: it does not create worktrees, open panes or move
-   cards.
+   blocks, one card per story.
 
  NAVIGATE
    ←  →        move between cards; at the edge of a section
                it switches column (TODO / IN PROGRESS / WAITING)
    ↑  ↓        move up/down within the card column
+   s           start the selected story
    r           reload the stories from Jira
    q           quit
+
+ START A STORY
+   s asks first, showing the worktree path, the branch and
+   the target state. Only y starts it; any other key cancels
+   and nothing is created.
+
+   Three things then happen, in this order:
+     1. a worktree next to the repo, on branch feat/<key>
+     2. a tmux pane with a Claude session inside it
+     3. the card moves to the in-progress state
+
+   The order is not arbitrary: a worktree can be removed and
+   a pane killed, but a Jira transition leaves a permanent
+   entry in the card history, so it goes last. If a step
+   fails, the message says what was done and what was not:
+   a failed pane removes the worktree and never touches
+   Jira, while a failed transition keeps both, because local
+   work is still valid.
+
+   The focus stays on the board, so you can watch the card
+   move. Starting the same story twice reuses its worktree
+   and its pane instead of opening a second one.
 
  COLUMNS
    The headers are generic on purpose. A column groups
@@ -799,7 +818,12 @@ const JIRA_HELP: &str = "\
    Each card shows the story key, its real Jira state and
    the state of the pane working on it (working / waiting
    for you / needs you). 'no pane yet' means no session is
-   on that story.
+   on that story — press s to open one.
+
+   The pane of a story is looked up in the registry ckan
+   writes when it opens it, so it is exact. For panes you
+   opened yourself, it falls back to matching the story key
+   in the window name or the pane title.
 
  NOTES
    The board is loaded once at start and whenever you press
@@ -987,6 +1011,63 @@ fn draw_send(f: &mut Frame, area: Rect, targets: &[(String, String)], sel: usize
         })
         .collect();
     f.render_widget(List::new(items), rows[1]);
+}
+
+/// Confirmacion del arranque de una story.
+///
+/// Ensena las TRES cosas que se van a hacer con sus valores reales — la ruta del
+/// worktree, la rama y el estado destino — porque son irreversibles en distinto
+/// grado y el usuario no puede aceptarlas a ciegas. Sin la ruta no sabe donde le
+/// van a aparecer directorios; sin el destino no sabe que le van a mover la
+/// tarjeta.
+fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
+    let a = centered(area, 78, 55);
+    f.render_widget(Clear, a);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(Span::styled(
+            format!(" Start {}? ", s.story_key),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " [y] start · any other key cancels ",
+            Style::default().fg(DIM),
+        ));
+    let inner = block.inner(a);
+    f.render_widget(block, a);
+
+    let label = |t: &str| Span::styled(format!("{:<10}", t), Style::default().fg(FAINT));
+    let value = |t: String| Span::styled(t, Style::default().fg(TEXT));
+
+    // El estado ya de desarrollo se dice aqui y no despues: es la diferencia
+    // entre mover la tarjeta y no tocarla, y el usuario tiene que saber cual de
+    // las dos esta aceptando.
+    let card = if crate::orchestrator::is_dev_state(&s.status) {
+        format!("stays in {} (already in progress)", s.status)
+    } else {
+        format!("{}  →  {}", s.status, s.target)
+    };
+
+    let lines = vec![
+        Line::from(vec![
+            label("story"),
+            value(format!("{}  {}", s.story_key, s.summary)),
+        ]),
+        Line::from(""),
+        Line::from(vec![label("worktree"), value(s.worktree_path.display().to_string())]),
+        Line::from(vec![label("branch"), value(s.branch.clone())]),
+        Line::from(vec![label("card"), value(card)]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "A Claude session opens in a new pane, in that worktree. The focus stays here.",
+            Style::default().fg(DIM),
+        )),
+    ];
+    f.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_help(f: &mut Frame, area: Rect, app: &App) {

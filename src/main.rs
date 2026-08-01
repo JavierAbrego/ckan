@@ -3,11 +3,13 @@ mod config;
 mod jira;
 mod jira_board;
 mod jira_check;
+mod orchestrator;
 mod store;
 mod tmux;
 mod ui;
+mod worktree;
 
-use app::{App, Mode};
+use app::{App, Jira, Mode};
 use jira_board::{JiraBoard, ProjectLane};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -104,7 +106,7 @@ fn main() -> io::Result<()> {
     // screen, el usuario veria una pantalla en negro y el mensaje se perderia
     // al salir.
     let source = if want_jira {
-        Some(load_jira_board_or_exit())
+        Some(load_jira_or_exit())
     } else {
         None
     };
@@ -126,15 +128,15 @@ fn main() -> io::Result<()> {
     res
 }
 
-/// Carga el tablero de Jira para el arranque, o aborta con un mensaje que diga
+/// Monta la vista de Jira para el arranque, o aborta con un mensaje que diga
 /// que hacer.
 ///
 /// Se sale por stderr y no se abre la TUI: sin configuracion o sin credenciales
 /// no hay tablero que pintar, y una pantalla en blanco dentro del alternate
 /// screen esconderia el motivo.
-fn load_jira_board_or_exit() -> JiraBoard {
-    match load_jira_board() {
-        Ok(b) => b,
+fn load_jira_or_exit() -> Jira {
+    match load_jira() {
+        Ok(j) => j,
         Err(e) => {
             eprintln!("ckan: {}", e);
             eprintln!("Run ckan --jira-check for a detailed diagnostic.");
@@ -143,13 +145,17 @@ fn load_jira_board_or_exit() -> JiraBoard {
     }
 }
 
-/// Trae las stories de cada proyecto mapeado y las agrupa en swimlanes.
+/// Lee la configuracion, autentica y trae las stories.
+///
+/// El cliente y el mapeo proyecto -> repo se conservan junto al tablero: el
+/// arranque de una story los necesita, y volver a leer la configuracion en cada
+/// pulsacion seria releer disco para un dato que ya tenemos.
 ///
 /// El error que devuelve es el que impide montar el tablero ENTERO (no hay
 /// config, las credenciales no valen, no hay ningun mapeo). El fallo de UN
 /// proyecto no llega aqui: se queda dentro de su swimlane, para que un proyecto
 /// roto no borre a los demas.
-fn load_jira_board() -> Result<JiraBoard, String> {
+fn load_jira() -> Result<Jira, String> {
     let cfg = config::load().map_err(|e| e.to_string())?;
     if cfg.mappings.is_empty() {
         return Err(format!(
@@ -164,8 +170,36 @@ fn load_jira_board() -> Result<JiraBoard, String> {
     // sin esto el tablero se pintaria vacio como si no hubiera trabajo.
     client.verify_credentials().map_err(|e| e.to_string())?;
 
-    let mut lanes = Vec::with_capacity(cfg.mappings.len());
-    for m in &cfg.mappings {
+    let mut repos = std::collections::HashMap::new();
+    let board = load_board(&client, &cfg.mappings, &mut repos);
+
+    // El registro se limpia contra los panes VIVOS al cargar: una asignacion a
+    // un pane que el usuario cerro apuntaria a una sesion que ya no existe.
+    let live: Vec<String> = tmux::list_claude_panes()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    Ok(Jira {
+        board,
+        client,
+        repos,
+        mappings: cfg.mappings,
+        assignments: store::Assignments::load(&live),
+    })
+}
+
+/// Trae las stories de cada proyecto mapeado y las agrupa en swimlanes.
+///
+/// Rellena de paso `repos` con la clave REAL del proyecto (`RM`), que es la que
+/// tienen las swimlanes y por la que el arranque busca el repo. La del fichero
+/// puede ser un nombre (`revolucionmusic`), asi que indexar por ella no valdria.
+fn load_board(
+    client: &jira::JiraClient,
+    mappings: &[config::Mapping],
+    repos: &mut std::collections::HashMap<String, std::path::PathBuf>,
+) -> JiraBoard {
+    let mut lanes = Vec::with_capacity(mappings.len());
+    for m in mappings {
         // La clave real puede no ser lo que hay en el fichero: el usuario mapea
         // nombres (`revolucionmusic`) y Jira los resuelve a su clave (`RM`).
         let key = match client.resolve_project(&m.jira_project) {
@@ -179,6 +213,7 @@ fn load_jira_board() -> Result<JiraBoard, String> {
                 continue;
             }
         };
+        repos.insert(key.clone(), std::path::PathBuf::from(&m.repo));
         match client.list_stories(&m.jira_project) {
             Ok(stories) => lanes.push(ProjectLane::new(key, m.jira_project.clone(), stories)),
             Err(e) => lanes.push(ProjectLane::failed(
@@ -188,8 +223,7 @@ fn load_jira_board() -> Result<JiraBoard, String> {
             )),
         }
     }
-
-    Ok(JiraBoard { lanes })
+    JiraBoard { lanes }
 }
 
 /// Uso breve. Va a stdout porque `--help` pedido a proposito es la salida que
@@ -211,9 +245,9 @@ fn print_usage() {
     println!("Jira settings live in {}", config::config_path().display());
 }
 
-fn run<B: Backend>(term: &mut Terminal<B>, board: Option<JiraBoard>) -> io::Result<()> {
-    let mut app = match board {
-        Some(b) => App::new_jira(b),
+fn run<B: Backend>(term: &mut Terminal<B>, jira: Option<Jira>) -> io::Result<()> {
+    let mut app = match jira {
+        Some(j) => App::new_jira(j),
         None => App::new(),
     };
     let mut last = Instant::now();
@@ -245,16 +279,22 @@ fn run<B: Backend>(term: &mut Terminal<B>, board: Option<JiraBoard>) -> io::Resu
         if app.jira_reload_pending {
             app.jira_reload_pending = false;
             term.draw(|f| ui::draw(f, &app))?;
-            match load_jira_board() {
-                Ok(b) => {
-                    let n = b.lanes.len();
-                    app.set_jira_board(b);
-                    app.status = format!("reloaded · {}", ui::projects(n));
+            // El fallo de un proyecto no llega hasta aqui: se queda dentro de su
+            // swimlane, para que uno roto no borre a los demas. Por eso la
+            // recarga ya no puede fallar entera — lo unico que podia, la
+            // configuracion, se leyo y valido al arrancar.
+            let loaded = match &app.source {
+                app::Source::Jira(j) => {
+                    let mut repos = std::collections::HashMap::new();
+                    let b = load_board(&j.client, &j.mappings, &mut repos);
+                    Some((b, repos))
                 }
-                // El fallo NO tira el tablero que ya se veia: se conserva lo
-                // ultimo bueno y se dice que la recarga no pudo ser. Vaciar la
-                // pantalla por un timeout perderia informacion valida.
-                Err(e) => app.status = format!("reload failed: {}", e),
+                app::Source::Tmux => None,
+            };
+            if let Some((b, repos)) = loaded {
+                let n = b.lanes.len();
+                app.set_jira_board(b, repos);
+                app.status = format!("reloaded · {}", ui::projects(n));
             }
             last = Instant::now();
         }
@@ -416,6 +456,18 @@ fn on_key(app: &mut App, k: KeyEvent) {
             }
         },
 
+        // Por defecto NO: solo `y` arranca. Cualquier otra tecla cancela, que es
+        // lo que ya hace el `[y/N]` del script `wt` del usuario. Esto crea
+        // directorios y mueve tarjetas en Jira: aceptarlo por accidente con un
+        // Enter de mas seria el fallo caro.
+        Mode::StartConfirm(s) => match k.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_start(s),
+            _ => {
+                app.mode = Mode::Board;
+                app.status = "start cancelled — nothing was created".into();
+            }
+        },
+
         Mode::Help => {
             if matches!(k.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')) {
                 app.mode = Mode::Board;
@@ -437,7 +489,8 @@ fn on_board_key(app: &mut App, k: KeyEvent, ctrl: bool) {
     on_tmux_board_key(app, k, ctrl);
 }
 
-/// Teclas del tablero de Jira: navegar, recargar, ayuda y salir.
+/// Teclas del tablero de Jira: navegar, arrancar una story, recargar, ayuda y
+/// salir.
 fn on_jira_board_key(app: &mut App, k: KeyEvent) {
     match k.code {
         KeyCode::Char('q') => app.should_quit = true,
@@ -448,6 +501,11 @@ fn on_jira_board_key(app: &mut App, k: KeyEvent) {
         KeyCode::Down | KeyCode::Char('j') => app.move_row(1),
         // Solo se pide: la carga la sirve el bucle, despues de pintar el aviso.
         KeyCode::Char('r') => app.request_jira_reload(),
+        // `s` de start, y NO Enter: Enter ya salta a un pane en el tablero de
+        // tmux, y la misma tecla para "saltar a un pane" y para "crear
+        // directorios y mover tarjetas en Jira" es como se dispara algo sin
+        // querer. Aqui solo se PREPARA: nada se crea hasta confirmar.
+        KeyCode::Char('s') => app.start_selected(),
         _ => {}
     }
 }
