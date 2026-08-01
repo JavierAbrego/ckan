@@ -26,17 +26,47 @@ const IDLE_MARK: char = '\u{2733}'; // ✳
 ///
 /// Guardamos un fichero por pane bajo `<state>/ckan/signals/`, con el pane_id
 /// saneado como nombre y la palabra `done` o `blocked` dentro.
+///
+/// El formato es: PRIMERA LINEA el verbo, y el RESTO —si lo hay— el motivo en
+/// texto libre. Un fichero con solo el verbo sigue siendo valido, que es lo que
+/// escriben las sesiones que ya estaban corriendo cuando esto se amplio.
 const SIGNAL_DIR: &str = "signals";
 
+/// Tope del motivo que se acepta del fichero de senal.
+///
+/// El fichero lo escribe la sesion, o sea que su contenido es tan largo como
+/// Claude decida. El motivo acaba en un comentario de Jira y en la barra de
+/// estado, y ninguno de los dos sitios gana nada con kilobytes: 2 KB caben de
+/// sobra para "necesito la API key de Stripe" y ponen un techo a lo que se
+/// manda por la red. El recorte va en frontera de CARACTER, no de byte, para no
+/// partir un multibyte y mandar a Jira algo que no es UTF-8 valido.
+const MAX_REASON_BYTES: usize = 2 * 1024;
+
+/// Lo que se dice cuando la sesion senalizo un bloqueo sin explicar por que.
+///
+/// Un motivo vacio no puede quedarse vacio: el comentario de Jira se escribe
+/// igual, y una tarjeta que dice "ckan · blocked:" y nada mas no le dice al
+/// equipo si la sesion se callo o si el motivo se perdio por el camino.
+pub const GENERIC_REASON: &str = "the session signalled it is blocked";
+
 /// Lo que una sesion puede senalizar para cerrar el modo continuous.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Blocked` lleva el motivo DENTRO y `Done` no, y la asimetria es deliberada:
+/// un bloqueo hay que contarlo (acaba en la tarjeta de Jira, donde alguien
+/// tiene que leer que hace falta), mientras que un trabajo terminado no necesita
+/// explicacion — que termino ya lo dice el verbo.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
     /// Termino el trabajo de verdad.
     Done,
     /// No puede seguir sin ti (una credencial, una decision, un comando
     /// interactivo). Sin esta salida, una sesion bloqueada se queda recibiendo
     /// "continua" en bucle sin que nadie pueda avanzar.
-    Blocked,
+    ///
+    /// El texto es lo que la sesion escribio tras el verbo, ya recortado y sin
+    /// espacios de sobra. Vacio si no escribio nada: quien lo publique decide
+    /// con que texto generico rellenarlo (ver `GENERIC_REASON`).
+    Blocked { reason: String },
 }
 
 /// Directorio donde las sesiones dejan sus senales. Mismo criterio que el
@@ -69,14 +99,88 @@ pub fn signal_path(pane_id: &str) -> std::path::PathBuf {
 }
 
 /// Lee la senal que haya dejado un pane, si la hay.
+///
+/// El verbo es la PRIMERA LINEA y el motivo es todo lo que venga detras. Se
+/// parte por la primera linea y no se mira el fichero entero como antes
+/// (`raw.trim()` contra `"done"`/`"blocked"`) porque ahora puede traer texto
+/// detras; un fichero con SOLO el verbo se sigue leyendo igual, que es lo que
+/// escriben las sesiones a las que ya se les dijo el comando viejo.
 pub fn read_signal(pane_id: &str) -> Option<Signal> {
     let raw = std::fs::read_to_string(signal_path(pane_id)).ok()?;
-    match raw.trim() {
+    parse_signal(&raw)
+}
+
+/// La parte de `read_signal` que no toca el disco: recibe el contenido y decide.
+///
+/// Va aparte para poder EJERCITARLA con cada forma que puede traer el fichero
+/// (solo el verbo, verbo y motivo, un motivo enorme, basura) sin escribir en el
+/// directorio de senales del usuario.
+fn parse_signal(raw: &str) -> Option<Signal> {
+    let mut parts = raw.splitn(2, '\n');
+    let verb = parts.next().unwrap_or("").trim();
+    let rest = parts.next().unwrap_or("");
+    match verb {
         "done" => Some(Signal::Done),
-        "blocked" => Some(Signal::Blocked),
+        "blocked" => Some(Signal::Blocked {
+            reason: clean_reason(rest),
+        }),
         // Contenido que no reconocemos: lo ignoramos en vez de adivinar. Mejor
         // seguir dando nudges que apagar el modo por un fichero corrupto.
         _ => None,
+    }
+}
+
+/// Deja el motivo en una sola linea, recortado al tope y sin espacios de sobra.
+///
+/// Las lineas se pegan con un espacio en vez de conservarse: el destino es un
+/// comentario de Jira y la barra de estado, y en la barra un salto de linea no
+/// se ve — lo que hay detras del salto simplemente no existiria para el usuario.
+///
+/// El recorte es en frontera de CARACTER aunque el tope sea en bytes, mismo
+/// criterio que `jira::flatten_adf`: cortar a medias un acento o un ideograma
+/// daria una cadena que no es UTF-8 valido.
+fn clean_reason(raw: &str) -> String {
+    let joined = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.len() <= MAX_REASON_BYTES {
+        return joined;
+    }
+    let end = joined
+        .char_indices()
+        .map(|(i, _)| i)
+        .take_while(|i| *i <= MAX_REASON_BYTES)
+        .last()
+        .unwrap_or(0);
+    joined[..end].trim_end().to_string()
+}
+
+/// El comando que le pedimos a la sesion que ejecute para senalizar. Va dentro
+/// del mensaje de "continua", asi que tiene que ser una linea que funcione tal
+/// cual en cualquier shell.
+///
+/// Para `blocked` el comando lleva un hueco donde la sesion escribe el motivo, y
+/// se lo damos con `cat <<'EOF'` y no con `echo "..."`: el motivo lo redacta
+/// Claude en lenguaje natural, asi que llevara comillas, acentos y muy
+/// probablemente rutas o comandos entre backticks. Dentro de unas comillas
+/// dobles el shell expandiria `$(...)` y `` ` ` `` de ese texto ANTES de
+/// escribirlo, ejecutando lo que la sesion solo queria citar. El heredoc con el
+/// delimitador entrecomillado (`'EOF'`) no expande nada.
+pub fn signal_cmd(pane_id: &str, sig: &Signal) -> String {
+    match sig {
+        Signal::Done => format!(
+            "mkdir -p {dir} && echo done > {path}",
+            dir = signal_dir().display(),
+            path = signal_path(pane_id).display(),
+        ),
+        Signal::Blocked { .. } => format!(
+            "mkdir -p {dir} && cat > {path} <<'EOF'\nblocked\n<aqui, en una linea, que necesitas de mi>\nEOF",
+            dir = signal_dir().display(),
+            path = signal_path(pane_id).display(),
+        ),
     }
 }
 
@@ -86,20 +190,6 @@ pub fn clear_signal(pane_id: &str) {
     let _ = std::fs::remove_file(signal_path(pane_id));
 }
 
-/// El comando que le pedimos a la sesion que ejecute para senalizar. Va dentro
-/// del mensaje de "continua", asi que tiene que ser una linea que funcione tal
-/// cual en cualquier shell.
-pub fn signal_cmd(pane_id: &str, sig: Signal) -> String {
-    let word = match sig {
-        Signal::Done => "done",
-        Signal::Blocked => "blocked",
-    };
-    format!(
-        "mkdir -p {dir} && echo {word} > {path}",
-        dir = signal_dir().display(),
-        path = signal_path(pane_id).display(),
-    )
-}
 /// Caracteres de spinner braille que usa mientras trabaja. Todos caen en el
 /// bloque Braille Patterns (U+2800..=U+28FF); ver `is_busy_mark`. Se conserva
 /// como registro de los frames vistos en la practica, aunque la deteccion use
@@ -365,5 +455,123 @@ pub fn copy(text: &str) {
             let _ = si.write_all(text.as_bytes());
         }
         let _ = ch.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_with_only_the_verb_still_works() {
+        // COMPATIBILIDAD HACIA ATRAS, y no es teorica: es lo que escriben las
+        // sesiones a las que ya se les dio el comando viejo (`echo blocked >
+        // ...`), que siguen vivas cuando ckan se actualiza. Si esto dejara de
+        // leerse, esas sesiones se quedarian recibiendo nudges para siempre.
+        assert_eq!(parse_signal("done\n"), Some(Signal::Done));
+        assert_eq!(
+            parse_signal("blocked\n"),
+            Some(Signal::Blocked {
+                reason: String::new()
+            })
+        );
+        // Y sin salto de linea final, que es como lo deja un `printf`.
+        assert_eq!(parse_signal("blocked"), Some(Signal::Blocked { reason: String::new() }));
+    }
+
+    #[test]
+    fn the_reason_is_everything_after_the_first_line() {
+        assert_eq!(
+            parse_signal("blocked\nNecesito la API key de Stripe.\n"),
+            Some(Signal::Blocked {
+                reason: "Necesito la API key de Stripe.".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_multi_line_reason_becomes_one_line() {
+        // El motivo acaba en la barra de estado, donde un salto de linea no se
+        // ve: lo que fuera detras del salto no existiria para el usuario.
+        assert_eq!(
+            parse_signal("blocked\nprimera\n\nsegunda\n"),
+            Some(Signal::Blocked {
+                reason: "primera segunda".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_verb_that_is_not_recognised_is_ignored() {
+        // Un fichero corrupto no puede apagar el modo: mejor seguir dando
+        // nudges que dar por terminada una sesion que no lo dijo.
+        assert_eq!(parse_signal("finished\nlo que sea"), None);
+        assert_eq!(parse_signal(""), None);
+        // Y el verbo tiene que ser la PRIMERA linea: un fichero que solo
+        // menciona la palabra mas abajo no es una senal.
+        assert_eq!(parse_signal("algo\nblocked"), None);
+    }
+
+    #[test]
+    fn a_reason_with_shell_syntax_is_kept_as_text() {
+        // Nada de esto se ejecuta ni se reinterpreta aqui: es texto y se queda
+        // como texto. Quien lo escriba en Jira lo mandara como valor JSON.
+        let raw = "blocked\nfalta $(id) y `whoami`, con \"comillas\" y 'apostrofes'";
+        let Some(Signal::Blocked { reason }) = parse_signal(raw) else {
+            panic!("tiene que ser un bloqueo");
+        };
+        assert!(reason.contains("$(id)"), "{}", reason);
+        assert!(reason.contains("`whoami`"), "{}", reason);
+        assert!(reason.contains("\"comillas\""), "{}", reason);
+    }
+
+    #[test]
+    fn a_non_ascii_reason_survives_intact() {
+        let raw = "blocked\nFaltan las credenciales de producción — 需要密钥 · ключ";
+        let Some(Signal::Blocked { reason }) = parse_signal(raw) else {
+            panic!("tiene que ser un bloqueo");
+        };
+        assert_eq!(reason, "Faltan las credenciales de producción — 需要密钥 · ключ");
+    }
+
+    #[test]
+    fn an_oversized_reason_is_cut_at_a_character_boundary() {
+        // Un motivo de CJK al limite es el caso que parte un multibyte si se
+        // corta por bytes a pelo: cada ideograma son 3 bytes, asi que el tope
+        // de 2 KB no cae en frontera de caracter.
+        let long: String = "需".repeat(MAX_REASON_BYTES);
+        let raw = format!("blocked\n{}", long);
+        let Some(Signal::Blocked { reason }) = parse_signal(&raw) else {
+            panic!("tiene que ser un bloqueo");
+        };
+        assert!(reason.len() <= MAX_REASON_BYTES, "{} bytes", reason.len());
+        // Lo que se conserva sigue siendo UTF-8 valido y son ideogramas enteros:
+        // si se hubiera cortado a medias, esto no seria ni una cadena.
+        assert!(reason.chars().all(|c| c == '需'));
+        assert!(!reason.is_empty());
+    }
+
+    #[test]
+    fn the_blocked_command_does_not_let_the_shell_expand_the_reason() {
+        // El motivo lo redacta Claude y llevara backticks y rutas. Con `echo
+        // "..."` el shell expandiria `$(...)` de ese texto ANTES de escribirlo,
+        // ejecutando lo que la sesion solo queria citar. El heredoc con el
+        // delimitador entrecomillado no expande nada.
+        let cmd = signal_cmd("%17", &Signal::Blocked { reason: String::new() });
+        assert!(cmd.contains("<<'EOF'"), "{}", cmd);
+        assert!(cmd.contains("\nblocked\n"), "{}", cmd);
+        // Y el verbo de `done` sigue yendo por el camino simple de siempre.
+        let done = signal_cmd("%17", &Signal::Done);
+        assert!(done.contains("echo done >"), "{}", done);
+    }
+
+    #[test]
+    fn the_signal_file_name_never_leaves_its_directory() {
+        // El pane_id viene de tmux, pero se usa como nombre de fichero: si algo
+        // que no sea alfanumerico llegara a la ruta, un id con `../` escribiria
+        // fuera del directorio de senales.
+        let p = signal_path("%17/../../etc/passwd");
+        assert_eq!(p.parent(), Some(signal_dir().as_path()));
+        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("17etcpasswd"));
     }
 }
