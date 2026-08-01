@@ -139,6 +139,17 @@ pub struct Start {
     pub nominal_branch: String,
     /// Estado destino, para poder ensenarlo antes de aceptar.
     pub target: String,
+    /// Los adjuntos de la story, tal y como los trajo la ultima carga.
+    ///
+    /// Se copian aqui junto al resto por el mismo motivo que el estado: lo que
+    /// el usuario acepta tiene que ser EXACTAMENTE lo que se ejecuta, y una
+    /// recarga entre la pregunta y la respuesta cambiaria la lista bajo los pies.
+    ///
+    /// De aqui sale tambien el recuento que ensena la confirmacion, SIN ninguna
+    /// peticion nueva al pulsar `s`: el dato ya vino en el `fields` de
+    /// `list_stories`. La contrapartida aceptada es que puede estar viejo si
+    /// alguien adjunto algo tras el ultimo refresco; `r` lo actualiza.
+    pub attachments: Vec<crate::jira::Attachment>,
 }
 
 pub struct App {
@@ -1010,6 +1021,7 @@ impl App {
             nominal_branch,
             repo,
             target: orchestrator::dev_state_label(),
+            attachments: story.attachments.clone(),
         });
     }
 
@@ -1039,6 +1051,7 @@ impl App {
             summary: &s.summary,
             status: &s.status,
             project_key: &s.project_key,
+            attachments: &s.attachments,
         };
         let existing = j.assignments.for_story(&s.story_key).cloned();
         match orchestrator::start(&j.client, &s.repo, &story, existing.as_ref()) {
@@ -1094,9 +1107,14 @@ fn set_story_status(board: &mut JiraBoard, key: &str, status: &str) {
 
 /// Que contarle al usuario tras un arranque con exito.
 ///
-/// Dice las tres cosas por separado — worktree, pane y tarjeta — porque cada una
-/// pudo hacerse o reutilizarse, y "started" a secas no distingue haber creado un
+/// Dice las cosas por separado — worktree, imagenes, pane y tarjeta — porque
+/// cada una pudo hacerse o no, y "started" a secas no distingue haber creado un
 /// worktree de haber retomado uno que ya estaba.
+///
+/// Los adjuntos entran aqui aunque el arranque haya ido bien: la descarga es la
+/// unica parte que puede fallar SIN abortar, asi que este mensaje es el unico
+/// sitio donde el usuario se entera de que una imagen no llego. Callarlo le
+/// haria creer que la sesion vio una captura que nunca recibio.
 fn start_summary(key: &str, pane_id: &str, done: &orchestrator::Started) -> String {
     let wt = if done.reused_worktree {
         "worktree reused"
@@ -1112,7 +1130,26 @@ fn start_summary(key: &str, pane_id: &str, done: &orchestrator::Started) -> Stri
         Some(to) => format!("moved to {}", to),
         None => "already in progress, not moved".to_string(),
     };
-    format!("{} started · {} · {} {} · {}", key, wt, pane, pane_id, card)
+    let mut msg = format!("{} started · {} · ", key, wt);
+    // Una story SIN adjuntos no anade nada: el mensaje tiene que quedar
+    // identico al de antes de que este paso existiera.
+    if !done.attachments.is_empty() {
+        msg.push_str(&format!(
+            "{} downloaded · ",
+            orchestrator::images(done.attachments.saved.len())
+        ));
+    }
+    msg.push_str(&format!("{} {} · {}", pane, pane_id, card));
+    if !done.attachments.skipped.is_empty() {
+        // El motivo de cada descarte, no un recuento: "2 skipped" no le dice al
+        // usuario si fue por tamano, por tipo o por un fallo de red, que son
+        // tres arreglos distintos.
+        msg.push_str(&format!(
+            " · not downloaded: {}",
+            done.attachments.skipped.join("; ")
+        ));
+    }
+    msg
 }
 
 /// Si un texto menciona la clave de una story como palabra completa.
@@ -1167,12 +1204,14 @@ mod tests {
                         summary: "Arreglar el reproductor".into(),
                         status: status.into(),
                         status_category: "new".into(),
+                        attachments: Vec::new(),
                     },
                     Story {
                         key: "RM-12".into(),
                         summary: "Otra cosa".into(),
                         status: "To Do".into(),
                         status_category: "new".into(),
+                        attachments: Vec::new(),
                     },
                 ],
             )],
@@ -1207,6 +1246,7 @@ mod tests {
             branch: "feat/rm-9".into(),
             nominal_branch: "feat/rm-9".into(),
             target: "In Progress".into(),
+            attachments: Vec::new(),
         });
         assert!(a.status.contains("RM-9"));
         assert!(a.status.contains("starting"));
@@ -1230,6 +1270,87 @@ mod tests {
         // La otra no se toca.
         assert_eq!(b.stories(0, Col::Todo).len(), 1);
         assert_eq!(b.stories(0, Col::Todo)[0].key, "RM-12");
+    }
+
+    /// Un arranque con exito, para ejercitar el resumen sin ejecutar nada.
+    fn started(attachments: orchestrator::Attachments) -> orchestrator::Started {
+        orchestrator::Started {
+            assignment: crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%42".into(),
+                worktree_path: "/home/me/repo-rm-9".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            },
+            reused_worktree: false,
+            reused_pane: false,
+            attachments,
+            moved_to: Some("In Progress".into()),
+        }
+    }
+
+    #[test]
+    fn the_start_message_says_how_many_images_came_down() {
+        // Uno de los tres criterios del click-path: el usuario tiene que poder
+        // leer en el arranque cuantas imagenes recibio la sesion.
+        let done = started(orchestrator::Attachments {
+            saved: vec![
+                ".ckan/attachments/a.png".into(),
+                ".ckan/attachments/b.png".into(),
+            ],
+            skipped: Vec::new(),
+        });
+        let msg = start_summary("RM-9", "%42", &done);
+        assert!(msg.contains("2 images downloaded"), "{}", msg);
+        assert!(msg.contains("worktree created"), "{}", msg);
+        assert!(msg.contains("moved to In Progress"), "{}", msg);
+    }
+
+    #[test]
+    fn a_start_without_attachments_says_exactly_what_it_said_before() {
+        // La regresion mas probable: una story sin adjuntos no puede ganar ni
+        // una palabra en el resumen.
+        let msg = start_summary("RM-9", "%42", &started(orchestrator::Attachments::default()));
+        assert_eq!(
+            msg,
+            "RM-9 started · worktree created · pane opened %42 · moved to In Progress"
+        );
+    }
+
+    #[test]
+    fn what_was_not_downloaded_is_said_with_its_reason() {
+        // Un descarte silencioso es peor que no descargar: el usuario creeria
+        // que Claude vio una captura que nunca recibio. Y el MOTIVO importa
+        // porque "2 skipped" no distingue tamano, tipo y fallo de red, que son
+        // tres arreglos distintos.
+        let done = started(orchestrator::Attachments {
+            saved: vec![".ckan/attachments/a.png".into()],
+            skipped: vec![
+                "notas.pdf (not an image: application/pdf)".into(),
+                "enorme.png (too big: 12.0 MB > 10.0 MB)".into(),
+            ],
+        });
+        let msg = start_summary("RM-9", "%42", &done);
+        assert!(msg.contains("1 image downloaded"), "{}", msg);
+        assert!(msg.contains("not downloaded:"), "{}", msg);
+        assert!(msg.contains("notas.pdf"), "{}", msg);
+        assert!(msg.contains("not an image"), "{}", msg);
+        assert!(msg.contains("enorme.png"), "{}", msg);
+        assert!(msg.contains("too big"), "{}", msg);
+    }
+
+    #[test]
+    fn a_failed_download_is_reported_even_though_the_start_succeeded() {
+        // La descarga es la unica parte que puede fallar SIN abortar, asi que
+        // este mensaje es el unico sitio donde el usuario se entera.
+        let done = started(orchestrator::Attachments {
+            saved: Vec::new(),
+            skipped: vec!["shot.png (Jira answered 500 for https://x)".into()],
+        });
+        let msg = start_summary("RM-9", "%42", &done);
+        assert!(msg.contains("0 images downloaded"), "{}", msg);
+        assert!(msg.contains("shot.png"), "{}", msg);
+        assert!(msg.contains("500"), "{}", msg);
     }
 
     #[test]

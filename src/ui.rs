@@ -1065,7 +1065,7 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
         ));
     }
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             label("story"),
             value(format!("{}  {}", s.story_key, s.summary)),
@@ -1074,12 +1074,46 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
         Line::from(vec![label("worktree"), value(s.worktree_path.display().to_string())]),
         Line::from(branch_line),
         Line::from(vec![label("card"), value(card)]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "A Claude session opens in a new pane, in that worktree. The focus stays here.",
-            Style::default().fg(DIM),
-        )),
     ];
+
+    // El recuento de imagenes sale de lo que la carga YA trajo: pulsar `s` no
+    // hace ninguna peticion, y meter red en este camino convertiria en una
+    // espera lo que hoy es instantaneo. Puede quedarse viejo si alguien adjunta
+    // algo tras el ultimo refresco, y esta bien: la confirmacion no miente sobre
+    // lo que ckan va a hacer, dice lo que ckan SABE. Para lo demas esta `r`.
+    //
+    // La linea solo aparece cuando hay adjuntos: una story sin ellos tiene que
+    // ver exactamente el mismo cuadro que antes de que esto existiera.
+    if !s.attachments.is_empty() {
+        // El recuento sale de la MISMA funcion que ejecuta la descarga, no de un
+        // "cuantos son imagen": si una pasa de tamano o sobra por cupo, aqui
+        // tiene que verse ya. Prometer 6 y bajar 5 seria aceptar una cosa y que
+        // ocurriera otra.
+        let (n, skipped) = crate::orchestrator::preview_attachments(&s.attachments);
+        lines.push(Line::from(vec![
+            label("images"),
+            value(if n == 0 {
+                "none will be downloaded".to_string()
+            } else {
+                format!("{} downloaded into the worktree", crate::orchestrator::images(n))
+            }),
+        ]));
+        // Lo que NO se va a bajar se dice ANTES de aceptar y no solo despues: el
+        // usuario que adjunto un PDF, o una captura de 12 MB, tiene que saber que
+        // la sesion no la vera mientras aun puede cancelar.
+        for reason in skipped {
+            lines.push(Line::from(vec![
+                label(""),
+                Span::styled(format!("skipped: {}", reason), Style::default().fg(Color::Yellow)),
+            ]));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "A Claude session opens in a new pane, in that worktree. The focus stays here.",
+        Style::default().fg(DIM),
+    )));
     f.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }), inner);
 }
 

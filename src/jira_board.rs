@@ -167,6 +167,7 @@ mod tests {
             summary: format!("summary of {}", key),
             status: status.into(),
             status_category: category.into(),
+            attachments: Vec::new(),
         }
     }
 

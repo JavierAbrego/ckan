@@ -225,6 +225,85 @@ pub fn ensure_for_key(repo: &Path, key: &str) -> Result<Worktree, WorktreeError>
     })
 }
 
+/// Excluye una ruta del control de versiones para el worktree dado.
+///
+/// Se escribe en `info/exclude` y NUNCA en el `.gitignore` del usuario: ese
+/// fichero esta VERSIONADO, y anadirle una linea seria un cambio que nadie pidio
+/// y que acabaria dentro del PR de la story. `info/exclude` no se versiona y
+/// hace exactamente el mismo efecto.
+///
+/// La ruta se pide a git (`rev-parse --git-path info/exclude`) en vez de
+/// componer `.git/info/exclude` a mano: en un worktree `.git` NO es un
+/// directorio sino un fichero que apunta al `.git/worktrees/<nombre>` del repo
+/// principal, asi que la ruta compuesta a mano no existiria.
+///
+/// MEDIDO, y conviene no llevarse la sorpresa: `--git-path` resuelve
+/// `info/exclude` al del repo COMUN, no a uno por worktree — git no tiene un
+/// exclude por worktree salvo que se active `extensions.worktreeConfig`. O sea
+/// que la linea se escribe UNA vez en el repo principal y vale para todos sus
+/// worktrees. Es inofensivo y de hecho es lo que se quiere: el patron es
+/// relativo y solo esconde `.ckan/attachments`, un directorio que solo existe
+/// donde ckan lo crea, asi que en los demas worktrees no esconde absolutamente
+/// nada. La alternativa — un exclude por worktree — exigiria tocar la
+/// configuracion del repo del usuario, que es justo lo que se evita.
+///
+/// Es IDEMPOTENTE: arrancar diez stories del mismo repo no puede dejar la linea
+/// repetida diez veces. Y solo anade; no reescribe lo que hubiera, que puede ser
+/// del usuario.
+pub fn exclude_in_worktree(worktree: &Path, pattern: &str) -> Result<(), WorktreeError> {
+    let raw = run(worktree, &["rev-parse", "--git-path", "info/exclude"])?;
+    let rel = raw.trim();
+    if rel.is_empty() {
+        return Err(WorktreeError::Git {
+            what: "rev-parse --git-path info/exclude".into(),
+            status: None,
+            stderr: "git did not report a path for info/exclude".into(),
+        });
+    }
+    // `--git-path` devuelve una ruta relativa AL WORKTREE cuando el .git esta
+    // dentro; resolverla contra el worktree deja bien los dos casos.
+    let path = worktree.join(rel);
+
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == pattern) {
+        return Ok(());
+    }
+
+    // El directorio `info/` puede no existir en un repo recien creado.
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| WorktreeError::Git {
+            what: "info/exclude".into(),
+            status: None,
+            stderr: e.to_string(),
+        })?;
+    }
+
+    // Se reescribe el fichero entero con lo que ya tenia mas la linea nueva, en
+    // vez de abrir en modo append: si lo anterior no terminaba en salto de
+    // linea, un append pegaria el patron al final de la linea del usuario y
+    // estropearia las dos.
+    let mut out = existing;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(pattern);
+    out.push('\n');
+
+    // Atomica como el resto de escrituras del proyecto: este fichero puede ser
+    // del usuario, y dejarlo a medias le romperia sus propias exclusiones.
+    let tmp = path.with_extension("ckan-tmp");
+    std::fs::write(&tmp, &out)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            WorktreeError::Git {
+                what: "info/exclude".into(),
+                status: None,
+                stderr: e.to_string(),
+            }
+        })
+}
+
 /// Deshace lo que creo `ensure_for_key`: el worktree y, si la creamos nosotros,
 /// tambien la rama.
 ///
@@ -641,6 +720,100 @@ mod tests {
         // Y una ruta donde git no conoce ningun worktree es "no hay", no una
         // rama inventada: es lo que decide si se crea o se reutiliza.
         assert_eq!(worktree_branch(&repo, Path::new("/no/such/wt")).ok().flatten(), None);
+    }
+
+    #[test]
+    fn an_excluded_directory_never_shows_up_as_untracked() {
+        // El criterio que impide que las imagenes acaben en el PR de la story.
+        // Se comprueba con `git status` DE VERDAD y no leyendo el fichero: lo
+        // que importa no es que la linea este escrita, es que git la respete.
+        let repo = scratch_repo("wt-exclude");
+        let Ok(wt) = ensure_for_key(&repo, "RM-9") else {
+            return;
+        };
+
+        // SONDA DE CONTROL: sin la exclusion, el directorio TIENE que aparecer.
+        // Si `git status --porcelain` no lo viera ni siquiera aqui, el test de
+        // abajo no probaria nada.
+        let dir = wt.path.join(".ckan/attachments");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("shot.png"), b"\x89PNG");
+        let dirty = Command::new("git")
+            .arg("-C")
+            .arg(&wt.path)
+            .args(["status", "--porcelain"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        assert!(
+            dirty.contains(".ckan"),
+            "la sonda no detecta el directorio sin excluir: {:?}",
+            dirty
+        );
+
+        // Y ahora la medida de verdad.
+        assert!(exclude_in_worktree(&wt.path, ".ckan/attachments").is_ok());
+        let clean = Command::new("git")
+            .arg("-C")
+            .arg(&wt.path)
+            .args(["status", "--porcelain"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        assert!(
+            !clean.contains(".ckan"),
+            "las imagenes acabarian en el PR: {:?}",
+            clean
+        );
+
+        // El .gitignore del usuario NO se toca: es un fichero versionado, y
+        // anadirle una linea seria un cambio que nadie pidio.
+        assert!(!wt.path.join(".gitignore").exists());
+
+        // Idempotente: arrancar la misma story dos veces no repite la linea.
+        assert!(exclude_in_worktree(&wt.path, ".ckan/attachments").is_ok());
+        let excl = std::fs::read_to_string(
+            repo.join(".git/worktrees/wt-exclude-rm-9/info/exclude"),
+        )
+        .or_else(|_| std::fs::read_to_string(repo.join(".git/info/exclude")))
+        .unwrap_or_default();
+        assert_eq!(
+            excl.lines().filter(|l| l.trim() == ".ckan/attachments").count(),
+            1,
+            "{:?}",
+            excl
+        );
+
+        let _ = remove(&repo, &wt);
+    }
+
+    #[test]
+    fn excluding_does_not_destroy_what_the_user_already_had() {
+        // El fichero puede ser del usuario. Reescribirlo entero le romperia sus
+        // propias exclusiones, y un append sin salto de linea previo pegaria el
+        // patron al final de la suya, estropeando las dos.
+        let repo = scratch_repo("wt-exclude-keep");
+        let Ok(wt) = ensure_for_key(&repo, "RM-9") else {
+            return;
+        };
+        let raw = match run(&wt.path, &["rev-parse", "--git-path", "info/exclude"]) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let path = wt.path.join(raw.trim());
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        // Sin salto de linea final a proposito: es el caso que rompe el append.
+        let _ = std::fs::write(&path, "*.log\nmis-notas.txt");
+
+        assert!(exclude_in_worktree(&wt.path, ".ckan/attachments").is_ok());
+        let out = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(out.lines().any(|l| l == "*.log"), "{:?}", out);
+        assert!(out.lines().any(|l| l == "mis-notas.txt"), "{:?}", out);
+        assert!(out.lines().any(|l| l == ".ckan/attachments"), "{:?}", out);
+
+        let _ = remove(&repo, &wt);
     }
 
     #[test]

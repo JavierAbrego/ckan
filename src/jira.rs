@@ -27,6 +27,7 @@
 use crate::config::{JiraConfig, Secret};
 use serde::Deserialize;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// SUPUESTO FRAGIL: la version de la API de Jira Cloud va incrustada en la
@@ -86,7 +87,13 @@ const ISSUE_PATH: &str = "/issue";
 /// Campos que pedimos explicitamente. Sin esto Jira devuelve el issue entero
 /// (decenas de campos, incluido el ADF de la descripcion): kilobytes por story
 /// que ni deserializamos.
-const SEARCH_FIELDS: &str = "summary,status";
+///
+/// `attachment` entra en la MISMA peticion que ya se hacia y no cuesta ninguna
+/// llamada extra. Es lo que permite que la confirmacion del arranque diga
+/// cuantas imagenes trae la story sin tocar la red al pulsar `s`: el dato ya
+/// esta cargado. La contrapartida aceptada es que el recuento puede quedarse
+/// viejo si alguien adjunta algo despues del ultimo refresco; para eso esta `r`.
+const SEARCH_FIELDS: &str = "summary,status,attachment";
 
 /// Cuantos issues por pagina. El maximo que acepta Jira es 100; pedimos eso
 /// para gastar el minimo de peticiones en proyectos con muchas stories.
@@ -127,6 +134,45 @@ pub struct Story {
     /// No cuesta una peticion extra: el `fields=summary,status` que ya se pide
     /// trae el objeto `statusCategory` anidado.
     pub status_category: String,
+    /// Los ficheros adjuntos, TAL Y COMO los lista Jira: sin filtrar por tipo ni
+    /// por tamano. Que cuenta como adjunto util (solo imagenes, con topes) es
+    /// decision del arranque y vive en `orchestrator.rs`; aqui solo se trae el
+    /// dato, igual que `list_stories` no decide que issue es una story.
+    ///
+    /// Tampoco cuesta una peticion extra: ver `SEARCH_FIELDS`.
+    pub attachments: Vec<Attachment>,
+}
+
+/// Un fichero adjunto a una story, con lo justo para decidir si se baja y donde.
+///
+/// Solo se deserializa lo que se usa: la respuesta real trae ademas `id`,
+/// `author` (un objeto de usuario entero), `created`, `self` y `thumbnail`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// El nombre TAL CUAL lo subio quien lo subio. Viene de fuera y puede llevar
+    /// `/`, `..`, espacios o unicode: NUNCA se usa como ruta sin sanear.
+    pub filename: String,
+    /// El tipo que calculo Jira (`image/png`). Es por lo que se filtra, y no por
+    /// la extension: la extension la elige quien sube el fichero, el mime lo
+    /// calcula el servidor.
+    pub mime_type: String,
+    /// Tamano en bytes segun Jira. Se usa para descartar ANTES de bajar lo que
+    /// supera el tope: comprobarlo despues seria haber gastado ya la descarga.
+    pub size: u64,
+    /// De donde se baja el binario. Requiere autenticacion (MEDIDO: sin
+    /// credenciales responde 403), asi que solo la puede usar este modulo.
+    pub content_url: String,
+}
+
+impl Attachment {
+    /// Si el adjunto es una imagen, segun el mime que calculo Jira.
+    ///
+    /// Se compara sin distinguir mayusculas porque el mime es
+    /// case-insensitive por RFC 2045, y quedarse fuera por un `Image/PNG`
+    /// descartaria una imagen buena.
+    pub fn is_image(&self) -> bool {
+        self.mime_type.to_ascii_lowercase().starts_with("image/")
+    }
 }
 
 /// Una transicion tal y como la ofrece Jira DESDE EL ESTADO ACTUAL de la story.
@@ -200,6 +246,17 @@ pub enum JiraError {
     },
     /// Respondio, pero con algo que no encaja con lo que esperabamos.
     BadResponse { url: String, source: String },
+    /// El binario de un adjunto llego (o no) pero no se pudo dejar en disco.
+    ///
+    /// Variante aparte de `Network` y `Http` porque el fallo NO es de Jira: el
+    /// disco esta lleno, el destino no se puede crear, o la copia se corto a
+    /// mitad. Decir "no se pudo hablar con Jira" mandaria al usuario a mirar la
+    /// red cuando el problema esta en su maquina.
+    DownloadFailed {
+        filename: String,
+        dest: String,
+        source: String,
+    },
 }
 
 impl fmt::Display for JiraError {
@@ -286,6 +343,15 @@ Check the current state of {} in Jira before retrying, or this could move it twi
                 f,
                 "unexpected answer from {}: {}. The Jira API may have changed.",
                 url, source
+            ),
+            JiraError::DownloadFailed {
+                filename,
+                dest,
+                source,
+            } => write!(
+                f,
+                "could not save the attachment {} to {}: {}. Check that the path is writable and has free space.",
+                filename, dest, source
             ),
         }
     }
@@ -431,6 +497,72 @@ impl JiraClient {
         // lo reunido en vez de fallar: una lista larga truncada sigue siendo
         // util, y el corte esta documentado en MAX_PAGES.
         Ok(stories)
+    }
+
+    /// Baja el binario de un adjunto a `dest` y devuelve cuantos bytes escribio.
+    ///
+    /// Vive aqui y no en el orquestador porque es un GET AUTENTICADO: MEDIDO
+    /// contra el Jira real, la url de contenido sin credenciales responde 403.
+    /// La cabecera de autenticacion no sale de este modulo, asi que la descarga
+    /// tampoco puede.
+    ///
+    /// Se escribe en STREAMING con `std::io::copy`: el binario nunca se carga
+    /// entero en memoria. Un adjunto de decenas de megas en un `Vec<u8>` es
+    /// memoria que no hace falta gastar para acabar copiandolo a disco.
+    ///
+    /// Y de forma ATOMICA (`.tmp` + rename), igual que `store.rs`: una descarga
+    /// cortada a mitad dejaria un PNG truncado en el worktree, y la sesion que
+    /// se abre justo despues intentaria abrirlo creyendo que es la captura.
+    ///
+    /// `dest` lo construye el llamante ya saneado: este metodo no interpreta el
+    /// nombre remoto (ver `orchestrator::safe_filename`).
+    pub fn download_attachment(&self, url: &str, dest: &Path) -> Result<u64, JiraError> {
+        let req = self
+            .agent
+            .get(url)
+            .header("Authorization", self.auth.expose())
+            // El contenido es binario: pedir `application/json` haria que Jira
+            // negociara otra cosa.
+            .header("Accept", "*/*");
+
+        // Vacio como `project_key`: un 404 aqui es "ese adjunto ya no esta", no
+        // "ese proyecto no existe".
+        let mut resp = self.send(req, url, "")?;
+
+        // El `.tmp` va AL LADO del destino y no en el temporal del sistema: el
+        // rename solo es atomico dentro del mismo sistema de ficheros, y con
+        // /tmp en otro montaje (lo normal con tmpfs) degradaria a copia.
+        let tmp = tmp_path(dest);
+        let failed = |source: String| JiraError::DownloadFailed {
+            filename: dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            dest: dest.to_string_lossy().into_owned(),
+            source,
+        };
+
+        let mut file = std::fs::File::create(&tmp).map_err(|e| failed(e.to_string()))?;
+        let written = std::io::copy(&mut resp.body_mut().as_reader(), &mut file);
+
+        let written = match written {
+            Ok(n) => n,
+            Err(e) => {
+                // Lo que se escribio a medias se barre: dejarlo seria justo el
+                // fichero truncado que la escritura atomica evita.
+                let _ = std::fs::remove_file(&tmp);
+                return Err(failed(e.to_string()));
+            }
+        };
+        // El rename no espera al cierre implicito: sin esto el fichero podria
+        // renombrarse con bytes aun en el buffer del proceso.
+        drop(file);
+
+        if let Err(e) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(failed(e.to_string()));
+        }
+        Ok(written)
     }
 
     /// Transiciones disponibles desde el estado ACTUAL de la story.
@@ -636,6 +768,18 @@ impl JiraClient {
     }
 }
 
+/// El fichero intermedio de una descarga: `shot.png` -> `shot.png.tmp`.
+///
+/// Se APENDA el sufijo en vez de usar `with_extension`, que daria `shot.tmp` y
+/// perderia la extension real. Importa porque el sufijo se le quita al
+/// renombrar: dos adjuntos `shot.png` y `shot.jpg` compartirian `shot.tmp` y una
+/// descarga pisaria a la otra a mitad.
+fn tmp_path(dest: &Path) -> PathBuf {
+    let mut s = dest.as_os_str().to_os_string();
+    s.push(".tmp");
+    PathBuf::from(s)
+}
+
 /// Cuanto de un mensaje de error de Jira cabe en el terminal sin inundarlo.
 const MAX_ERROR_BODY: usize = 300;
 
@@ -729,6 +873,42 @@ struct Fields {
     summary: Option<String>,
     #[serde(default)]
     status: Option<Status>,
+    /// Jira OMITE el campo en un issue sin adjuntos (no manda una lista vacia),
+    /// asi que el `default` no es un adorno: sin el, la story mas comun del
+    /// tablero fallaria al deserializar y se perderia el proyecto entero.
+    #[serde(default)]
+    attachment: Vec<RawAttachment>,
+}
+
+/// Forma real de un elemento de `fields.attachment`, MEDIDA contra el Jira real.
+#[derive(Debug, Deserialize)]
+struct RawAttachment {
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(rename = "mimeType", default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    /// La url del BINARIO (`.../attachment/content/10000`), no la del objeto
+    /// (`self`), que devuelve los metadatos en JSON.
+    #[serde(default)]
+    content: Option<String>,
+}
+
+impl From<RawAttachment> for Attachment {
+    fn from(a: RawAttachment) -> Attachment {
+        Attachment {
+            // Un adjunto sin nombre queda vacio, y el saneado lo convertira en
+            // un nombre generico antes de tocar el disco. Degradar es mejor que
+            // perder la lista entera de una story por un campo raro.
+            filename: a.filename.unwrap_or_default(),
+            // Sin mime no casa con `image/` y por tanto no se baja. Es
+            // deliberado: sin saber que es, no se escribe en el worktree.
+            mime_type: a.mime_type.unwrap_or_default(),
+            size: a.size.unwrap_or_default(),
+            content_url: a.content.unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -886,6 +1066,12 @@ impl From<Issue> for Story {
                 .and_then(|s| s.category)
                 .and_then(|c| c.key)
                 .unwrap_or_default(),
+            attachments: i
+                .fields
+                .attachment
+                .into_iter()
+                .map(Attachment::from)
+                .collect(),
         }
     }
 }
@@ -1061,8 +1247,130 @@ mod tests {
                 summary: "Arreglar el reproductor".into(),
                 status: "To Do".into(),
                 status_category: "new".into(),
+                // Jira OMITE `attachment` en un issue sin adjuntos, que es la
+                // story mas comun del tablero. Sin el `default` de `Fields`,
+                // esta respuesta fallaria al deserializar y se perderia el
+                // proyecto entero: es la regresion mas probable de T09d.
+                attachments: Vec::new(),
             }]
         );
+    }
+
+    /// Forma REAL de `fields.attachment`, MEDIDA contra el Jira del usuario
+    /// (`GET /rest/api/3/issue/{key}?fields=attachment`). Se conservan los
+    /// campos que hay que ignorar — `id`, `author` entero, `created`, `self` —
+    /// porque el test que vale es el que se enfrenta a la respuesta autentica y
+    /// no a una recortada a la medida de lo que el codigo espera.
+    #[test]
+    fn the_real_attachment_json_deserialises_into_what_we_use() {
+        let raw = r#"{
+            "isLast": true,
+            "issues": [{
+                "id": "10005",
+                "key": "RM-3",
+                "fields": {
+                    "summary": "Captura con una flecha",
+                    "status": {"name": "To Do", "statusCategory": {"key": "new"}},
+                    "attachment": [
+                        {
+                            "self": "https://x.atlassian.net/rest/api/3/attachment/10000",
+                            "id": "10000",
+                            "filename": "probe.png",
+                            "author": {
+                                "accountId": "5f0a",
+                                "displayName": "Javier Abrego",
+                                "active": true,
+                                "avatarUrls": {"48x48": "https://x/avatar.png"}
+                            },
+                            "created": "2026-08-01T09:00:00.000+0200",
+                            "size": 70,
+                            "mimeType": "image/png",
+                            "content": "https://x.atlassian.net/rest/api/3/attachment/content/10000",
+                            "thumbnail": "https://x.atlassian.net/rest/api/3/attachment/thumbnail/10000"
+                        },
+                        {
+                            "id": "10001",
+                            "filename": "notas.pdf",
+                            "size": 4096,
+                            "mimeType": "application/pdf",
+                            "content": "https://x.atlassian.net/rest/api/3/attachment/content/10001"
+                        }
+                    ]
+                }
+            }]
+        }"#;
+        let page: SearchPage = serde_json::from_str(raw).expect("must deserialise");
+        let s = Story::from(page.issues.into_iter().next().expect("one issue"));
+        assert_eq!(s.attachments.len(), 2);
+        assert_eq!(
+            s.attachments[0],
+            Attachment {
+                filename: "probe.png".into(),
+                mime_type: "image/png".into(),
+                size: 70,
+                content_url: "https://x.atlassian.net/rest/api/3/attachment/content/10000".into(),
+            }
+        );
+        // La url que se guarda es la del BINARIO (`content`), no la del objeto
+        // (`self`), que devolveria los metadatos en JSON.
+        assert!(s.attachments[0].content_url.contains("/attachment/content/"));
+        assert!(s.attachments[0].is_image());
+        assert!(!s.attachments[1].is_image());
+    }
+
+    #[test]
+    fn an_attachment_with_missing_fields_degrades_instead_of_failing() {
+        // Un adjunto raro no puede tumbar la lista entera de un proyecto.
+        let raw = r#"{"issues": [{"key": "RM-4", "fields": {"attachment": [{"id": "1"}]}}]}"#;
+        let page: SearchPage = serde_json::from_str(raw).expect("must deserialise");
+        let s = Story::from(page.issues.into_iter().next().expect("one issue"));
+        assert_eq!(s.attachments.len(), 1);
+        assert_eq!(s.attachments[0].filename, "");
+        // Sin mime no cuenta como imagen: sin saber que es, no se escribe en el
+        // worktree.
+        assert!(!s.attachments[0].is_image());
+        assert_eq!(s.attachments[0].size, 0);
+    }
+
+    #[test]
+    fn the_attachment_field_is_requested_in_the_same_call_as_the_rest() {
+        // La decision que hace que el recuento de la confirmacion no cueste
+        // ninguna peticion nueva: `attachment` viaja en el `fields` que
+        // `list_stories` ya pedia. Si alguien lo quitara de aqui, la
+        // confirmacion diria "0 images" para toda story.
+        assert!(SEARCH_FIELDS.split(',').any(|f| f == "attachment"), "{}", SEARCH_FIELDS);
+    }
+
+    #[test]
+    fn the_temporary_file_keeps_the_real_extension_out_of_the_way() {
+        // `with_extension` daria `shot.tmp` y dos descargas simultaneas de
+        // `shot.png` y `shot.jpg` compartirian temporal, pisandose a mitad.
+        assert_eq!(tmp_path(Path::new("/w/shot.png")), PathBuf::from("/w/shot.png.tmp"));
+        assert_eq!(tmp_path(Path::new("/w/shot.jpg")), PathBuf::from("/w/shot.jpg.tmp"));
+        assert_ne!(
+            tmp_path(Path::new("/w/shot.png")),
+            tmp_path(Path::new("/w/shot.jpg"))
+        );
+        // Y el temporal nunca es el destino: renombrarlo sobre si mismo dejaria
+        // el fichero sin el nombre bueno.
+        assert_ne!(tmp_path(Path::new("/w/a.png")), PathBuf::from("/w/a.png"));
+    }
+
+    #[test]
+    fn a_download_failure_blames_the_disk_and_not_jira() {
+        // El verbo tiene que describir lo que de verdad ocurrio. Un fallo al
+        // escribir no es un fallo de red, y decir "cannot reach Jira" mandaria
+        // al usuario a mirar donde no esta el problema.
+        let e = JiraError::DownloadFailed {
+            filename: "shot.png".into(),
+            dest: "/w/.ckan/attachments/shot.png".into(),
+            source: "No space left on device".into(),
+        };
+        let shown = e.to_string();
+        assert!(shown.contains("shot.png"), "{}", shown);
+        assert!(shown.contains("No space left on device"), "{}", shown);
+        assert!(shown.contains("free space"), "{}", shown);
+        assert!(!shown.contains("Jira"), "{}", shown);
     }
 
     /// Reproduce el criterio de `resolve_project` sobre una respuesta ya

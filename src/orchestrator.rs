@@ -6,10 +6,15 @@
 //!
 //! # El orden es la parte importante
 //!
-//! **worktree -> pane -> transicion**, de menos a mas irreversible. Un worktree
-//! se borra con `git worktree remove`, un pane se mata con `kill-pane`, pero una
-//! transicion en Jira NO se deshace sin dejar rastro en el changelog de la
-//! tarjeta. Lo irreversible va el ultimo.
+//! **worktree -> adjuntos -> pane -> transicion**, de menos a mas irreversible.
+//! Un worktree se borra con `git worktree remove`, un pane se mata con
+//! `kill-pane`, pero una transicion en Jira NO se deshace sin dejar rastro en el
+//! changelog de la tarjeta. Lo irreversible va el ultimo.
+//!
+//! Los adjuntos van entre el worktree y el pane por dos razones que no se pueden
+//! invertir: NECESITAN el worktree (es su destino), y la sesion tiene que
+//! encontrarlos YA AHI al abrirse — una sesion que arranca antes de que las
+//! imagenes existan empieza ciega, que es justo lo que este paso viene a evitar.
 //!
 //! # Que se deshace cuando algo falla a mitad
 //!
@@ -18,15 +23,20 @@
 //! | Falla | Que se hace |
 //! |---|---|
 //! | El worktree | Nada mas que hacer: no se habia creado nada. |
+//! | Un adjunto | NADA se deshace: el arranque sigue y se avisa. |
 //! | El pane | Se elimina el worktree y NO se llama a Jira. |
 //! | La transicion | El worktree y el pane se DEJAN EN PIE, y se avisa. |
+//!
+//! El caso de los adjuntos es el unico que NO aborta: son informacion de apoyo,
+//! no un requisito. Destruir un worktree valido porque una imagen no se pudo
+//! bajar seria desproporcionado, asi que se cuenta en el mensaje final y ya.
 //!
 //! El ultimo caso es el que parece inconsistente y no lo es: el trabajo local es
 //! valido y esta listo para usarse. Destruirlo porque una peticion de red no
 //! llego seria convertir un fallo recuperable (mover la tarjeta a mano) en la
 //! perdida de un worktree y una sesion que ya estaban bien.
 
-use crate::jira::{JiraClient, JiraError};
+use crate::jira::{Attachment, JiraClient, JiraError};
 use crate::store::Assignment;
 use crate::tmux;
 use crate::worktree::{self, WorktreeError};
@@ -48,6 +58,30 @@ const CLAUDE_CMD: &str = "claude";
 /// esta aqui arriba, marcada.
 const CLAUDE_WARMUP: std::time::Duration = std::time::Duration::from_millis(2500);
 
+/// Donde caen las imagenes DENTRO del worktree.
+///
+/// Dentro y no en un directorio de estado externo: el worktree es el contexto de
+/// trabajo y la sesion ya arranca ahi con el `cwd` puesto, asi que una ruta
+/// relativa corta le basta. Un directorio fuera obligaria a rutas absolutas
+/// largas y a que la sesion saliera de su arbol para leer sus propias imagenes.
+///
+/// El punto inicial no es cosmetico: lo mantiene fuera de un `ls` normal y de
+/// cualquier glob del proyecto.
+const ATTACHMENTS_DIR: &str = ".ckan/attachments";
+
+/// Cuantas imagenes como maximo se bajan de una story.
+///
+/// SUPUESTO FRAGIL aislado aqui: es un tope de sentido comun, no un limite de
+/// Jira. Una story con veinte capturas tardaria mas en arrancar de lo que la
+/// sesion tarda en necesitarlas. Al superarse se descartan SOLO las que sobran y
+/// se dice; ver `plan_downloads`.
+const MAX_IMAGES: usize = 10;
+
+/// Tamano maximo por imagen. Mismo criterio: la que se pasa se descarta SOLA, y
+/// las demas se bajan igual — castigar a las otras nueve por un adjunto gigante
+/// que quiza ni le importa al usuario seria peor que no poner tope.
+const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Estados que valen como "en desarrollo", en orden de preferencia.
 ///
 /// SUPUESTO FRAGIL, aislado aqui a proposito: el nombre del estado lo configura
@@ -62,6 +96,30 @@ const CLAUDE_WARMUP: std::time::Duration = std::time::Duration::from_millis(2500
 /// ojos del usuario, que leeria el arranque como que no funciono.
 const DEV_STATES: &[&str] = &["In Dev", "In Development", "In Progress"];
 
+/// Lo que paso con los adjuntos de una story, para poder contarlo entero.
+///
+/// Lleva los descartes y no solo los aciertos porque un descarte silencioso es
+/// PEOR que no descargar nada: el usuario creeria que la sesion vio una captura
+/// que en realidad nunca llego, y leeria como error de Claude lo que fue una
+/// imagen que no se bajo.
+#[derive(Debug, Clone, Default)]
+pub struct Attachments {
+    /// Rutas de las imagenes que estan en disco, relativas al worktree. Es lo
+    /// que se le dice a la sesion.
+    pub saved: Vec<String>,
+    /// Lo que NO se bajo, con el motivo ya redactado.
+    pub skipped: Vec<String>,
+}
+
+impl Attachments {
+    /// Si no hubo nada que contar. Una story sin adjuntos tiene que arrancar
+    /// EXACTAMENTE igual que antes de que existiera este paso: ni directorio, ni
+    /// mencion en el prompt, ni linea en el resumen.
+    pub fn is_empty(&self) -> bool {
+        self.saved.is_empty() && self.skipped.is_empty()
+    }
+}
+
 /// Lo que el arranque hizo, para poder contarlo.
 #[derive(Debug, Clone)]
 pub struct Started {
@@ -70,6 +128,9 @@ pub struct Started {
     pub reused_worktree: bool,
     /// El pane ya existia: la story ya estaba arrancada.
     pub reused_pane: bool,
+    /// Que se bajo y que no. Nunca hace fallar el arranque: ver la tabla del
+    /// encabezado del modulo.
+    pub attachments: Attachments,
     /// Estado al que se movio la tarjeta, o `None` si ya estaba en uno de
     /// desarrollo y no se llamo a Jira.
     ///
@@ -173,6 +234,10 @@ pub struct StoryRef<'a> {
     /// autotransicion no cuesta ninguna peticion.
     pub status: &'a str,
     pub project_key: &'a str,
+    /// Los adjuntos tal y como los trajo la carga del tablero. Se pasan enteros
+    /// y sin filtrar: quien decide cuales valen es este modulo, y `list_stories`
+    /// ya los trajo en la misma peticion, asi que no cuestan una llamada.
+    pub attachments: &'a [Attachment],
 }
 
 /// Arranca una story: worktree, pane y transicion, en ese orden.
@@ -189,11 +254,16 @@ pub fn start(
     let wt = worktree::ensure_for_key(repo, story.key).map_err(StartError::Worktree)?;
     let path_str = wt.path.to_string_lossy().into_owned();
 
-    // 2. Pane. Si la story ya tenia uno vivo, se reutiliza: arrancar dos veces
+    // 2. Adjuntos. ANTES del pane porque la sesion tiene que encontrarlos ya en
+    // el worktree al abrirse, y DESPUES del worktree porque es su destino. No
+    // puede abortar el arranque: lo que falle sale en el mensaje final.
+    let attachments = fetch_attachments(client, &wt.path, story);
+
+    // 3. Pane. Si la story ya tenia uno vivo, se reutiliza: arrancar dos veces
     // no puede dejar dos sesiones sobre el mismo worktree pisandose.
     let (pane_id, reused_pane) = match existing.filter(|a| tmux::pane_exists(&a.pane_id)) {
         Some(a) => (a.pane_id.clone(), true),
-        None => match open_pane(&path_str, story, &wt.branch) {
+        None => match open_pane(&path_str, story, &wt.branch, &attachments) {
             Some(id) => (id, false),
             None => return Err(undo_worktree(repo, &wt, &path_str)),
         },
@@ -207,7 +277,7 @@ pub fn start(
         project_key: story.project_key.to_string(),
     };
 
-    // 3. Transicion. La ultima porque es la unica que no se deshace sin dejar
+    // 4. Transicion. La ultima porque es la unica que no se deshace sin dejar
     // rastro. Y solo si hace falta: si ya esta en un estado de desarrollo, no se
     // llama, porque la autotransicion escribe igualmente en el changelog.
     if is_dev_state(story.status) {
@@ -215,6 +285,7 @@ pub fn start(
             assignment,
             reused_worktree: wt.reused,
             reused_pane,
+            attachments,
             moved_to: None,
         });
     }
@@ -224,6 +295,7 @@ pub fn start(
             assignment,
             reused_worktree: wt.reused,
             reused_pane,
+            attachments,
             moved_to: Some(to),
         }),
         // Lo local se queda. Ver la tabla del encabezado del modulo.
@@ -241,10 +313,15 @@ pub fn start(
 /// Lo que se envia es DESCRIPTIVO: la clave, el summary y el worktree. No se
 /// lanza ningun bucle autonomo (`/manager` y similares): el arranque abre la
 /// sesion, y quien decide cuando empieza el trabajo de verdad es el usuario.
-fn open_pane(cwd: &str, story: &StoryRef, branch: &str) -> Option<String> {
+fn open_pane(
+    cwd: &str,
+    story: &StoryRef,
+    branch: &str,
+    attachments: &Attachments,
+) -> Option<String> {
     let id = tmux::split_pane(cwd, CLAUDE_CMD)?;
     std::thread::sleep(CLAUDE_WARMUP);
-    tmux::send_line(&id, &context_msg(story, cwd, branch));
+    tmux::send_line(&id, &context_msg(story, cwd, branch, attachments));
     Some(id)
 }
 
@@ -254,11 +331,288 @@ fn open_pane(cwd: &str, story: &StoryRef, branch: &str) -> Option<String> {
 /// lo entrega tal cual y el prompt de Claude junta las dos partes sin separacion
 /// ("...audioWorktree: /home/..."), que es justo el dato que la frase existe
 /// para dar. El separador es " · " porque sobrevive a cualquier campo de texto.
-pub fn context_msg(story: &StoryRef, worktree_path: &str, branch: &str) -> String {
-    format!(
+/// Las imagenes van con su RUTA y no con un "hay 2 imagenes": la sesion tiene
+/// que poder abrirlas, y para eso necesita donde estan. Son relativas al
+/// worktree porque el pane arranca ahi con el `cwd` puesto.
+///
+/// Una story sin imagenes no cambia el mensaje NI UN CARACTER: la frase de los
+/// adjuntos solo aparece cuando hay alguno. Mencionar "no attachments" gastaria
+/// contexto en decir que no hay nada que mirar.
+pub fn context_msg(
+    story: &StoryRef,
+    worktree_path: &str,
+    branch: &str,
+    attachments: &Attachments,
+) -> String {
+    let mut msg = format!(
         "Working on {}: {} · Worktree: {} (branch {})",
         story.key, story.summary, worktree_path, branch
-    )
+    );
+    if !attachments.saved.is_empty() {
+        msg.push_str(&format!(
+            " · {} attached to the story, already downloaded: {}",
+            images(attachments.saved.len()),
+            attachments.saved.join(", ")
+        ));
+    }
+    msg
+}
+
+/// "1 image" / "2 images". Una `s` de mas en el singular queda descuidada en un
+/// texto que el usuario lee cada vez que arranca una story.
+pub fn images(n: usize) -> String {
+    if n == 1 {
+        "1 image".to_string()
+    } else {
+        format!("{} images", n)
+    }
+}
+
+/// Que va a pasar con los adjuntos, para poder ENSENARLO antes de aceptar.
+///
+/// Sale de `plan_downloads`, LA MISMA funcion que ejecuta la descarga, y no de
+/// un recuento propio. Es deliberado y es el principio que mas ha costado en
+/// este proyecto: lo que el usuario acepta en una confirmacion tiene que ser lo
+/// que ocurre. Contar aqui "todas las que son imagen" prometeria seis y bajaria
+/// cinco en cuanto una pasara de tamano, y el usuario no tendria forma de saber
+/// que la captura que le importaba era justo la que se quedo fuera.
+///
+/// No toca la red NI el disco: solo mira la lista que la carga ya trajo.
+pub fn preview_attachments(attachments: &[Attachment]) -> (usize, Vec<String>) {
+    let (planned, skipped) = plan_downloads(attachments);
+    (planned.len(), skipped)
+}
+
+/// Una imagen elegida para bajar, con el nombre YA saneado y sin colisiones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Planned {
+    /// De donde se baja.
+    url: String,
+    /// Nombre de fichero final, seguro para usar como ruta.
+    name: String,
+}
+
+/// Decide QUE se baja y con que nombre, sin tocar la red ni el disco.
+///
+/// Separado de la descarga a proposito: es toda la logica que puede equivocarse
+/// (filtrar por mime, aplicar topes, sanear nombres, resolver colisiones) y asi
+/// se prueba entera sin red. Devuelve tambien lo descartado, con el motivo ya
+/// redactado, porque callarlo haria creer al usuario que la sesion vio algo que
+/// no vio.
+///
+/// El orden de las comprobaciones importa: primero "no es imagen" (el motivo mas
+/// concreto), luego el tamano (que es del adjunto en si) y por ultimo el cupo
+/// (que depende de cuantos hayan pasado ya). Al reves, una imagen gigante en el
+/// puesto once se reportaria como "demasiadas" y el usuario no sabria que
+/// tambien pasaba de tamano.
+fn plan_downloads(attachments: &[Attachment]) -> (Vec<Planned>, Vec<String>) {
+    let mut planned: Vec<Planned> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut taken: Vec<String> = Vec::new();
+
+    for a in attachments {
+        let shown = shown_name(&a.filename);
+        if !a.is_image() {
+            skipped.push(format!(
+                "{} (not an image: {})",
+                shown,
+                if a.mime_type.is_empty() {
+                    "no type"
+                } else {
+                    &a.mime_type
+                }
+            ));
+            continue;
+        }
+        if a.size > MAX_IMAGE_BYTES {
+            skipped.push(format!(
+                "{} (too big: {} > {})",
+                shown,
+                human_size(a.size),
+                human_size(MAX_IMAGE_BYTES)
+            ));
+            continue;
+        }
+        // Sin url no hay de donde bajarlo. Se dice en vez de omitirlo: es la
+        // misma regla, si algo no se procesa el usuario se entera.
+        if a.content_url.trim().is_empty() {
+            skipped.push(format!("{} (Jira gave no download url)", shown));
+            continue;
+        }
+        if planned.len() >= MAX_IMAGES {
+            skipped.push(format!("{} (over the limit of {} images)", shown, MAX_IMAGES));
+            continue;
+        }
+
+        let name = unique_name(&safe_filename(&a.filename), &taken);
+        taken.push(name.clone());
+        planned.push(Planned {
+            url: a.content_url.clone(),
+            name,
+        });
+    }
+
+    (planned, skipped)
+}
+
+/// Baja las imagenes al worktree y cuenta que quedo dentro y que no.
+///
+/// NUNCA devuelve error: un fallo de descarga no aborta el arranque. Es
+/// informacion de apoyo, y tirar un worktree valido porque una imagen no bajo
+/// seria desproporcionado. Todo lo que falla acaba en `skipped`, que el mensaje
+/// final ensena.
+fn fetch_attachments(client: &JiraClient, worktree: &Path, story: &StoryRef) -> Attachments {
+    let (planned, mut skipped) = plan_downloads(story.attachments);
+    if planned.is_empty() && skipped.is_empty() {
+        // Una story sin adjuntos no deja rastro: ni directorio vacio, ni
+        // exclusion en git, ni mencion en el prompt.
+        return Attachments::default();
+    }
+
+    let dir = worktree.join(ATTACHMENTS_DIR);
+    if !planned.is_empty() {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            // Sin directorio no hay nada que bajar, pero el arranque sigue: se
+            // nombran todas para que ninguna desaparezca en silencio.
+            for p in &planned {
+                skipped.push(format!("{} (could not create {}: {})", p.name, ATTACHMENTS_DIR, e));
+            }
+            return Attachments {
+                saved: Vec::new(),
+                skipped,
+            };
+        }
+        // Excluir ANTES de bajar: si se excluyera despues, un fallo a mitad
+        // dejaria las imagenes ya escritas como untracked y acabarian en el PR.
+        // Un fallo aqui no impide la descarga — se avisa y se sigue, porque el
+        // usuario prefiere las imagenes con un aviso a ninguna imagen.
+        if let Err(e) = worktree::exclude_in_worktree(worktree, ATTACHMENTS_DIR) {
+            skipped.push(format!(
+                "{} is NOT excluded from git ({}): remove it before committing",
+                ATTACHMENTS_DIR, e
+            ));
+        }
+    }
+
+    let mut saved = Vec::new();
+    for p in planned {
+        let dest = dir.join(&p.name);
+        match client.download_attachment(&p.url, &dest) {
+            Ok(_) => saved.push(format!("{}/{}", ATTACHMENTS_DIR, p.name)),
+            // El motivo entero, no un "failed": el usuario tiene que poder
+            // distinguir un 403 de un disco lleno.
+            Err(e) => skipped.push(format!("{} ({})", p.name, e)),
+        }
+    }
+
+    Attachments { saved, skipped }
+}
+
+/// Nombre de fichero SEGURO a partir del que puso quien subio el adjunto.
+///
+/// Nada que venga de fuera se usa como ruta sin sanear: Jira acepta `/`, `..`,
+/// espacios y unicode en el nombre de un adjunto, y `../../.bashrc` escribiria
+/// fuera del worktree.
+///
+/// Mismo criterio que `slug_for_key` — que ya neutraliza el traversal, porque
+/// convierte cualquier `/` y cualquier `.` inicial en material inofensivo — pero
+/// CONSERVANDO la extension: aqui el sufijo importa, es lo que hace que la
+/// sesion (y el visor) sepa que es un PNG. Por eso el punto sobrevive dentro del
+/// nombre y solo se neutraliza en los extremos.
+///
+/// El resultado nunca esta vacio, nunca contiene separadores de ruta y nunca es
+/// `.` ni `..`.
+fn safe_filename(raw: &str) -> String {
+    // Quedarse SOLO con el ultimo componente antes de sanear: asi
+    // `../../.bashrc` es `.bashrc` y no `------bashrc`, que seria un nombre
+    // seguro pero ilegible. Se parten las dos barras porque el nombre puede
+    // venir de un cliente de Windows.
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+
+    let mut out = String::with_capacity(base.len());
+    for c in base.to_lowercase().chars() {
+        // Sobre chars y no sobre bytes: un multibyte da UN guion, no uno por
+        // byte. Mismo motivo que en `slug_for_key`.
+        if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    // Los puntos de los extremos son el traversal (`..`, `.`) y un nombre
+    // oculto; los guiones de los extremos son basura del saneado.
+    let out = out.trim_matches(|c| c == '-' || c == '.').to_string();
+
+    if out.is_empty() {
+        // Un nombre que no deja nada utilizable (solo emoji, o solo puntos)
+        // sigue necesitando un fichero: la imagen es valida aunque su nombre no
+        // lo sea. `unique_name` se encarga de que dos de estas no se pisen.
+        return "attachment".to_string();
+    }
+    out
+}
+
+/// Sufijo numerico determinista para que dos adjuntos con el mismo nombre no se
+/// pisen: `shot.png`, `shot-2.png`, `shot-3.png`.
+///
+/// NUNCA se sobrescribe en silencio: dos capturas distintas llamadas igual es un
+/// caso normal (todo el mundo tiene varias `image.png`), y quedarse con la
+/// ultima haria que la sesion viera una sola creyendo que las vio todas.
+///
+/// El numero va ANTES de la extension y no al final: `shot.png-2` dejaria de ser
+/// un PNG a ojos de cualquier visor.
+fn unique_name(name: &str, taken: &[String]) -> String {
+    if !taken.iter().any(|t| t == name) {
+        return name.to_string();
+    }
+    // Se parte por el ULTIMO punto: `captura.tar.gz` conserva `.gz` como
+    // extension, que es lo que hacen los visores.
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{}", e)),
+        _ => (name, String::new()),
+    };
+    // El tope es el numero de nombres ya tomados mas uno: con `n` ocupados, uno
+    // de los `n+1` primeros candidatos esta libre por fuerza, asi que el bucle
+    // no puede quedarse dando vueltas.
+    for n in 2..=(taken.len() + 2) {
+        let candidate = format!("{}-{}{}", stem, n, ext);
+        if !taken.iter().any(|t| *t == candidate) {
+            return candidate;
+        }
+    }
+    name.to_string()
+}
+
+/// Como se NOMBRA un adjunto en un aviso, sin ser una ruta.
+///
+/// Se ensena el nombre original (recortado) y no el saneado: el usuario busca en
+/// Jira lo que ve en Jira, y decirle `-----bashrc` no le ayudaria a encontrarlo.
+/// No se usa como ruta en ningun sitio, asi que no necesita saneado, solo un
+/// tope de longitud para que un nombre absurdo no inunde la barra de estado.
+fn shown_name(raw: &str) -> String {
+    const MAX: usize = 60;
+    let t = raw.trim();
+    if t.is_empty() {
+        return "(unnamed attachment)".to_string();
+    }
+    if t.chars().count() <= MAX {
+        return t.to_string();
+    }
+    // Por caracteres y no por bytes: los nombres llevan acentos y emoji.
+    format!("{}…", t.chars().take(MAX).collect::<String>())
+}
+
+/// Un tamano en la unidad que se lee de un vistazo. Solo para mensajes.
+fn human_size(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    const KB: u64 = 1024;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{} B", bytes)
+    }
 }
 
 /// Deshace el worktree tras un fallo del pane, y devuelve el error que
@@ -350,12 +704,28 @@ mod tests {
             summary: "Arreglar el reproductor de audio",
             status: "To Do",
             project_key: "RM",
+            attachments: &[],
+        }
+    }
+
+    /// Un adjunto de mentira, con lo justo para el caso que se prueba.
+    fn att(filename: &str, mime: &str, size: u64) -> Attachment {
+        Attachment {
+            filename: filename.into(),
+            mime_type: mime.into(),
+            size,
+            content_url: format!("https://x.atlassian.net/rest/api/3/attachment/content/{}", size),
         }
     }
 
     #[test]
     fn the_session_gets_the_key_the_summary_and_the_worktree() {
-        let msg = context_msg(&story(), "/home/me/revolucionmusic.com-rm-9", "feat/rm-9");
+        let msg = context_msg(
+            &story(),
+            "/home/me/revolucionmusic.com-rm-9",
+            "feat/rm-9",
+            &Attachments::default(),
+        );
         assert_eq!(
             msg,
             "Working on RM-9: Arreglar el reproductor de audio · \
@@ -370,7 +740,7 @@ mod tests {
         // La decision que este test protege: T09 abre la sesion, no lanza un
         // bucle autonomo. Un `/manager` colado aqui desarrollaria la story
         // entera sin supervision.
-        let msg = context_msg(&story(), "/tmp/x", "feat/rm-9");
+        let msg = context_msg(&story(), "/tmp/x", "feat/rm-9", &Attachments::default());
         assert!(!msg.contains("/manager"), "{}", msg);
         // Ninguna LINEA empieza por un comando slash, que es como se lanzaria un
         // bucle. Buscar "/" a secas no valdria: las rutas llevan barras.
@@ -386,9 +756,406 @@ mod tests {
             summary: "Añadir búsqueda 🔎 al índice",
             status: "To Do",
             project_key: "VT",
+            attachments: &[],
         };
-        let msg = context_msg(&s, "/home/me/vortextual.com-vt-3", "feat/vt-3");
+        let msg = context_msg(
+            &s,
+            "/home/me/vortextual.com-vt-3",
+            "feat/vt-3",
+            &Attachments::default(),
+        );
         assert!(msg.contains("Añadir búsqueda 🔎 al índice"));
+    }
+
+    // ---- adjuntos ----
+
+    #[test]
+    fn the_session_is_told_where_the_images_are() {
+        // El criterio principal de T09d: sin la RUTA, la sesion sabe que hay una
+        // captura pero no puede abrirla, que es igual de ciega que no saberlo.
+        let a = Attachments {
+            saved: vec![
+                ".ckan/attachments/shot.png".into(),
+                ".ckan/attachments/flecha.png".into(),
+            ],
+            skipped: Vec::new(),
+        };
+        let msg = context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &a);
+        assert!(msg.contains(".ckan/attachments/shot.png"), "{}", msg);
+        assert!(msg.contains(".ckan/attachments/flecha.png"), "{}", msg);
+        assert!(msg.contains("2 images"), "{}", msg);
+        // Sigue siendo UNA linea: ver el doc de `context_msg`.
+        assert_eq!(msg.lines().count(), 1);
+    }
+
+    #[test]
+    fn a_story_without_images_gets_exactly_the_message_it_got_before() {
+        // La regresion mas probable de T09d. El mensaje de una story sin
+        // adjuntos no puede cambiar ni un caracter: gastar contexto en decir que
+        // no hay nada que mirar es peor que no decirlo.
+        let before = "Working on RM-9: Arreglar el reproductor de audio · \
+             Worktree: /home/me/repo-rm-9 (branch feat/rm-9)";
+        assert_eq!(
+            context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &Attachments::default()),
+            before
+        );
+        // Y tampoco cuando hubo adjuntos pero ninguno se pudo bajar: la sesion
+        // no puede recibir una lista vacia de rutas.
+        let only_skipped = Attachments {
+            saved: Vec::new(),
+            skipped: vec!["notas.pdf (not an image: application/pdf)".into()],
+        };
+        assert_eq!(
+            context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &only_skipped),
+            before
+        );
+    }
+
+    #[test]
+    fn only_images_are_planned_and_the_rest_is_reported() {
+        // Se filtra por MIME y no por extension: la extension la controla quien
+        // sube el fichero, el mime lo calcula Jira.
+        let list = vec![
+            att("captura.png", "image/png", 1000),
+            att("notas.pdf", "application/pdf", 1000),
+            att("datos.txt", "text/plain", 10),
+        ];
+        let (planned, skipped) = plan_downloads(&list);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].name, "captura.png");
+        // Y lo descartado SE DICE, con el motivo: un descarte silencioso haria
+        // creer al usuario que Claude vio el PDF.
+        assert_eq!(skipped.len(), 2);
+        assert!(skipped.iter().any(|s| s.contains("notas.pdf") && s.contains("not an image")), "{:?}", skipped);
+        assert!(skipped.iter().any(|s| s.contains("datos.txt") && s.contains("text/plain")), "{:?}", skipped);
+    }
+
+    #[test]
+    fn a_png_that_jira_typed_as_something_else_is_not_downloaded() {
+        // La otra mitad del filtro por mime, y la que una implementacion que
+        // mirase la extension pasaria por alto: el nombre acaba en `.png` pero
+        // el contenido no es una imagen.
+        let list = vec![att("trampa.png", "application/octet-stream", 100)];
+        let (planned, skipped) = plan_downloads(&list);
+        assert!(planned.is_empty());
+        assert!(skipped[0].contains("not an image"), "{}", skipped[0]);
+
+        // Y al reves: una imagen cuyo nombre no delata que lo es SI se baja.
+        let list = vec![att("captura", "image/png", 100)];
+        let (planned, _) = plan_downloads(&list);
+        assert_eq!(planned.len(), 1);
+    }
+
+    #[test]
+    fn the_mime_type_is_matched_case_insensitively() {
+        // El mime es case-insensitive por RFC 2045; quedarse fuera por una
+        // mayuscula descartaria una imagen buena.
+        let list = vec![att("a.png", "Image/PNG", 10)];
+        let (planned, _) = plan_downloads(&list);
+        assert_eq!(planned.len(), 1);
+    }
+
+    #[test]
+    fn an_oversized_image_is_dropped_alone_and_the_others_still_arrive() {
+        // La decision: se descarta SOLO la que excede. Descartarlas todas por un
+        // adjunto gigante seria castigar al usuario por algo que quiza ni le
+        // importa.
+        let list = vec![
+            att("pequena.png", "image/png", 1024),
+            att("enorme.png", "image/png", MAX_IMAGE_BYTES + 1),
+            att("otra.png", "image/png", 2048),
+        ];
+        let (planned, skipped) = plan_downloads(&list);
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].name, "pequena.png");
+        assert_eq!(planned[1].name, "otra.png");
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].contains("enorme.png"), "{}", skipped[0]);
+        assert!(skipped[0].contains("too big"), "{}", skipped[0]);
+        // El motivo lleva el tamano: sin el, el usuario no sabe por cuanto se
+        // paso ni si merece la pena recortarla.
+        assert!(skipped[0].contains("10.0 MB"), "{}", skipped[0]);
+    }
+
+    #[test]
+    fn exactly_the_limit_is_still_downloaded() {
+        // El borde: el tope es "mas de", no "a partir de". Una imagen de
+        // exactamente 10 MB entra.
+        let list = vec![att("justa.png", "image/png", MAX_IMAGE_BYTES)];
+        let (planned, skipped) = plan_downloads(&list);
+        assert_eq!(planned.len(), 1);
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn over_ten_images_only_the_extra_ones_are_dropped() {
+        let list: Vec<Attachment> = (0..13)
+            .map(|i| att(&format!("shot{}.png", i), "image/png", 100))
+            .collect();
+        let (planned, skipped) = plan_downloads(&list);
+        assert_eq!(planned.len(), MAX_IMAGES);
+        assert_eq!(skipped.len(), 3);
+        for s in &skipped {
+            assert!(s.contains("over the limit"), "{}", s);
+        }
+        // Las que entran son las primeras, no un subconjunto al azar.
+        assert_eq!(planned[0].name, "shot0.png");
+        assert_eq!(planned[MAX_IMAGES - 1].name, "shot9.png");
+    }
+
+    #[test]
+    fn nothing_is_ever_dropped_in_silence() {
+        // La propiedad que hay que blindar entera: TODO adjunto de la story sale
+        // o en `planned` o en `skipped`, pase lo que pase. Si uno se perdiera por
+        // el camino, el usuario creeria que la sesion lo vio.
+        let mut list: Vec<Attachment> = (0..15)
+            .map(|i| att(&format!("shot{}.png", i), "image/png", 100))
+            .collect();
+        list.push(att("notas.pdf", "application/pdf", 1));
+        list.push(att("enorme.png", "image/png", MAX_IMAGE_BYTES + 1));
+        list.push(att("", "image/png", 1));
+        let mut sin_url = att("sinurl.png", "image/png", 1);
+        sin_url.content_url = String::new();
+        list.push(sin_url);
+
+        let (planned, skipped) = plan_downloads(&list);
+        assert_eq!(planned.len() + skipped.len(), list.len());
+    }
+
+    // ---- nombres adversarios ----
+
+    #[test]
+    fn a_traversing_filename_can_never_escape_the_directory() {
+        // Lo que impide que un adjunto llamado `../../.bashrc` escriba fuera del
+        // worktree. Es la razon de ser del saneado.
+        for evil in [
+            "../../.bashrc",
+            "..\\..\\.bashrc",
+            "/etc/passwd",
+            "../../../../../../tmp/pwned",
+            "....//....//x.png",
+        ] {
+            let safe = safe_filename(evil);
+            assert!(!safe.contains('/'), "{} -> {}", evil, safe);
+            assert!(!safe.contains('\\'), "{} -> {}", evil, safe);
+            assert!(!safe.starts_with('.'), "{} -> {}", evil, safe);
+            assert_ne!(safe, "..");
+            assert_ne!(safe, ".");
+            assert!(!safe.is_empty(), "{}", evil);
+            // Y la prueba que de verdad importa: la ruta compuesta sigue dentro.
+            let base = Path::new("/w/.ckan/attachments");
+            let joined = base.join(&safe);
+            assert_eq!(joined.parent(), Some(base), "{} -> {:?}", evil, joined);
+        }
+    }
+
+    #[test]
+    fn a_dotdot_left_inside_the_name_is_inert_because_there_is_no_separator() {
+        // MEDIDO contra el Jira real: Jira sanea `../../.bashrc` a
+        // `.._.._.bashrc` ANTES de guardarlo, asi que lo que nos llega ya trae
+        // `..` por el medio. El saneado lo deja en `_.._.bashrc`, que CONSERVA
+        // los puntos — y es correcto: sin un separador de ruta, `..` es texto
+        // corriente dentro de un nombre y no sube ningun nivel. Quitarlo seria
+        // mutilar nombres legitimos sin ganar nada.
+        //
+        // Lo que de verdad hay que garantizar es esto: la ruta compuesta sigue
+        // teniendo el directorio de adjuntos como padre.
+        let base = Path::new("/w/.ckan/attachments");
+        for evil in [".._.._.bashrc", "_.._.", "..-..", "a..b.png"] {
+            let safe = safe_filename(evil);
+            let joined = base.join(&safe);
+            assert_eq!(joined.parent(), Some(base), "{} -> {}", evil, safe);
+            // Y ningun componente de la ruta es un `..` de verdad, que es lo
+            // unico que subiria un nivel.
+            assert!(
+                !joined
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+                "{} -> {:?}",
+                evil,
+                joined
+            );
+        }
+    }
+
+    #[test]
+    fn an_absolute_path_as_a_filename_does_not_become_an_absolute_path() {
+        // `Path::join` con un absoluto DESCARTA la base entera: sin quitarle la
+        // barra, `/etc/passwd` se escribiria en /etc/passwd de verdad.
+        let safe = safe_filename("/etc/passwd");
+        assert!(!Path::new(&safe).is_absolute(), "{}", safe);
+        assert_eq!(Path::new("/w").join(&safe), Path::new("/w/passwd"));
+    }
+
+    #[test]
+    fn the_extension_survives_the_sanitising() {
+        // Se conserva a proposito, al contrario que en `slug_for_key`: el mime
+        // importa, y sin sufijo ningun visor sabe que abrir.
+        assert_eq!(safe_filename("captura.png"), "captura.png");
+        assert_eq!(safe_filename("Captura De Pantalla.PNG"), "captura-de-pantalla.png");
+        assert_eq!(safe_filename("foto.tar.gz"), "foto.tar.gz");
+    }
+
+    #[test]
+    fn spaces_accents_and_emoji_become_one_dash_each() {
+        // Un multibyte tiene que dar UN guion, no uno por byte.
+        assert_eq!(safe_filename("captura de ñ.png"), "captura-de-.png");
+        assert_eq!(safe_filename("día 😀 uno.png"), "d-a-uno.png");
+        assert_eq!(safe_filename("a   b.png"), "a-b.png");
+    }
+
+    #[test]
+    fn a_filename_with_nothing_usable_still_gets_a_file() {
+        // La imagen es valida aunque su nombre no lo sea: descartarla por eso
+        // seria perder el dato que la sesion necesita.
+        assert_eq!(safe_filename("😀"), "attachment");
+        assert_eq!(safe_filename(""), "attachment");
+        assert_eq!(safe_filename("..."), "attachment");
+        assert_eq!(safe_filename("///"), "attachment");
+    }
+
+    #[test]
+    fn two_attachments_with_the_same_name_never_overwrite_each_other() {
+        // Todo el mundo tiene varias `image.png`. Quedarse con la ultima haria
+        // que la sesion viera una sola creyendo que las vio todas.
+        let list = vec![
+            att("shot.png", "image/png", 1),
+            att("shot.png", "image/png", 2),
+            att("shot.png", "image/png", 3),
+        ];
+        let (planned, _) = plan_downloads(&list);
+        let names: Vec<&str> = planned.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["shot.png", "shot-2.png", "shot-3.png"]);
+        // Y las tres urls son distintas: son tres ficheros, no el mismo tres
+        // veces.
+        assert_eq!(planned.len(), 3);
+    }
+
+    #[test]
+    fn the_collision_suffix_goes_before_the_extension() {
+        // `shot.png-2` dejaria de ser un PNG a ojos de cualquier visor.
+        assert_eq!(unique_name("shot.png", &["shot.png".into()]), "shot-2.png");
+        assert_eq!(
+            unique_name("shot.png", &["shot.png".into(), "shot-2.png".into()]),
+            "shot-3.png"
+        );
+        // Sin extension, el sufijo va al final y ya.
+        assert_eq!(unique_name("shot", &["shot".into()]), "shot-2");
+        // Con varias extensiones se parte por la ULTIMA, como hacen los visores.
+        assert_eq!(unique_name("a.tar.gz", &["a.tar.gz".into()]), "a.tar-2.gz");
+    }
+
+    #[test]
+    fn names_that_only_collide_after_sanitising_are_still_separated() {
+        // El caso que se escapa si se comprueba la colision con el nombre
+        // ORIGINAL: `Shot.png` y `shot.png` son distintos en Jira y el mismo
+        // fichero en disco.
+        let list = vec![
+            att("Shot.png", "image/png", 1),
+            att("shot.png", "image/png", 2),
+            att("SHOT.png", "image/png", 3),
+        ];
+        let (planned, _) = plan_downloads(&list);
+        let names: Vec<&str> = planned.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["shot.png", "shot-2.png", "shot-3.png"]);
+
+        // Y el par adversario que colapsa al mismo nombre por el saneado.
+        let list = vec![
+            att("a b.png", "image/png", 1),
+            att("a/b.png", "image/png", 2),
+        ];
+        let (planned, _) = plan_downloads(&list);
+        assert_ne!(planned[0].name, planned[1].name);
+    }
+
+    #[test]
+    fn an_unusable_name_repeated_does_not_collapse_into_one_file() {
+        // Dos adjuntos que solo son emoji dan los dos "attachment": sin el
+        // sufijo, el segundo pisaria al primero.
+        let list = vec![
+            att("😀", "image/png", 1),
+            att("🎉", "image/png", 2),
+        ];
+        let (planned, _) = plan_downloads(&list);
+        assert_eq!(planned[0].name, "attachment");
+        assert_eq!(planned[1].name, "attachment-2");
+    }
+
+    #[test]
+    fn the_name_shown_in_a_warning_is_the_one_the_user_sees_in_jira() {
+        // Se avisa con el nombre ORIGINAL: el usuario busca en Jira lo que ve en
+        // Jira, y decirle `-----bashrc` no le ayudaria a encontrarlo.
+        let list = vec![att("Mis Notas (v2).pdf", "application/pdf", 10)];
+        let (_, skipped) = plan_downloads(&list);
+        assert!(skipped[0].contains("Mis Notas (v2).pdf"), "{}", skipped[0]);
+    }
+
+    #[test]
+    fn a_ridiculous_name_does_not_flood_the_status_bar() {
+        let long = "ñ".repeat(500);
+        let shown = shown_name(&long);
+        assert!(shown.chars().count() <= 61, "{}", shown.chars().count());
+        // Y no parte un multibyte por el medio.
+        assert!(shown.starts_with('ñ'));
+        assert_eq!(shown_name(""), "(unnamed attachment)");
+    }
+
+    #[test]
+    fn a_size_is_shown_in_a_unit_that_reads_at_a_glance() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(2048), "2.0 KB");
+        assert_eq!(human_size(10 * 1024 * 1024), "10.0 MB");
+    }
+
+    #[test]
+    fn the_confirmation_promises_exactly_what_the_download_will_do() {
+        // EL principio que ya costo dos correcciones en este proyecto: lo que el
+        // usuario acepta tiene que ser lo que ocurre. La confirmacion contaba
+        // "cuantos adjuntos son imagen" (6) mientras la descarga aplicaba los
+        // topes y bajaba 5. El usuario aceptaba seis capturas y recibia cinco,
+        // sin saber que la que faltaba era justo la que le importaba.
+        let list = vec![
+            att("a.png", "image/png", 10),
+            att("enorme.png", "image/png", MAX_IMAGE_BYTES + 1),
+            att("notas.pdf", "application/pdf", 10),
+            att("b.png", "image/png", 10),
+        ];
+        let (shown, shown_skipped) = preview_attachments(&list);
+        let (planned, skipped) = plan_downloads(&list);
+
+        // El numero que se ENSENA y el que se BAJA son el mismo, por
+        // construccion: salen de la misma funcion.
+        assert_eq!(shown, planned.len());
+        assert_eq!(shown, 2);
+        assert_eq!(shown_skipped, skipped);
+        // Y el contador ingenuo, el que estaba mal, habria dicho 3.
+        assert_eq!(list.iter().filter(|a| a.is_image()).count(), 3);
+        assert_ne!(shown, list.iter().filter(|a| a.is_image()).count());
+    }
+
+    #[test]
+    fn the_preview_touches_neither_the_network_nor_the_disk() {
+        // Pulsar `s` es hoy instantaneo y tiene que seguir siendolo: el dato ya
+        // vino en el `fields` de `list_stories`. Si esto necesitara red, la
+        // confirmacion pasaria a costar una espera.
+        //
+        // Se ejercita con urls que NO existen: si el preview las tocara, esto
+        // tardaria lo que tarda un timeout en vez de microsegundos.
+        let list = vec![
+            att("a.png", "image/png", 10),
+            att("b.png", "image/png", 10),
+        ];
+        let t = std::time::Instant::now();
+        let (n, _) = preview_attachments(&list);
+        assert_eq!(n, 2);
+        assert!(t.elapsed() < std::time::Duration::from_millis(100), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn one_image_is_not_called_one_images() {
+        assert_eq!(images(1), "1 image");
+        assert_eq!(images(0), "0 images");
+        assert_eq!(images(2), "2 images");
     }
 
     #[test]
@@ -423,6 +1190,7 @@ mod tests {
                 summary: "x".into(),
                 status: (*d).into(),
                 status_category: "indeterminate".into(),
+                attachments: Vec::new(),
             };
             assert_eq!(
                 crate::jira_board::column_for(&s),
