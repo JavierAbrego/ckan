@@ -224,7 +224,20 @@ pub fn remove(repo: &Path, wt: &Worktree) -> Result<(), WorktreeError> {
 }
 
 /// Raiz del worktree principal del repo.
+///
+/// Se comprueba PRIMERO que la ruta sea un repo, y no se deduce del fallo de
+/// `worktree list`. MEDIDO: sobre una ruta que no es repo, `worktree list` sale
+/// con 128 y `run` devuelve `Git`, asi que el `NotARepo` del final quedaba
+/// inalcanzable y el usuario leia "git worktree list --porcelain failed (exit
+/// 128): fatal: not a git repository..." en vez del mensaje que le dice DONDE
+/// arreglarlo (el bloque `[[mapping]]` de su config). Una ruta mal mapeada es el
+/// error mas probable de todo el arranque: merece el mensaje accionable.
 fn main_worktree(repo: &Path) -> Result<PathBuf, WorktreeError> {
+    if !is_repo(repo)? {
+        return Err(WorktreeError::NotARepo {
+            repo: repo.to_path_buf(),
+        });
+    }
     let out = run(repo, &["worktree", "list", "--porcelain"])?;
     for line in out.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
@@ -232,11 +245,18 @@ fn main_worktree(repo: &Path) -> Result<PathBuf, WorktreeError> {
             return Ok(PathBuf::from(p));
         }
     }
-    // Sin lineas no hay repo del que hablar; `run` ya habria fallado si git no
-    // pudiera ejecutarse, asi que aqui el motivo es que la ruta no es un repo.
+    // Es un repo pero no ha listado ningun worktree. No deberia ocurrir, y
+    // seguir adelante construiria rutas a partir de nada.
     Err(WorktreeError::NotARepo {
         repo: repo.to_path_buf(),
     })
+}
+
+/// Si la ruta esta dentro de un repo de git. `rev-parse --git-dir` es la
+/// pregunta barata y estable para esto: sale con codigo != 0 cuando no lo esta,
+/// que aqui es una RESPUESTA y no un fallo.
+fn is_repo(repo: &Path) -> Result<bool, WorktreeError> {
+    status_ok(repo, &["rev-parse", "--git-dir"])
 }
 
 /// Si git ya conoce un worktree en esa ruta exacta.
@@ -436,3 +456,4 @@ mod tests {
         assert!(s.contains("boom"));
     }
 }
+
