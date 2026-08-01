@@ -25,7 +25,12 @@
 //! El unico uso de `statusCategory` es descartar lo terminal (ver `CAT_DONE`).
 
 use crate::app::Col;
-use crate::jira::Story;
+// `normalize_status` viene de `jira.rs` y no se duplica aqui: la resolucion de
+// transiciones tiene que plegar los nombres de estado EXACTAMENTE igual que
+// este reparto en columnas. Con dos copias acabarian divergiendo, y el sintoma
+// seria una story que la vista coloca en una columna y la transicion no
+// encuentra. Este modulo ya dependia de `jira.rs` por `Story`.
+use crate::jira::{normalize_status, Story};
 
 /// Categoria de estado terminal segun Jira. Es el UNICO uso que se le da a
 /// `statusCategory`, y se usa aqui en vez del nombre "Done" porque ese nombre
@@ -142,7 +147,7 @@ pub fn column_for(s: &Story) -> Option<Col> {
     if s.status_category.trim().eq_ignore_ascii_case(CAT_DONE) {
         return None;
     }
-    let name = normalize(&s.status);
+    let name = normalize_status(&s.status);
     if IN_PROGRESS_STATES.contains(&name.as_str()) {
         return Some(Col::InProgress);
     }
@@ -150,17 +155,6 @@ pub fn column_for(s: &Story) -> Option<Col> {
         return Some(Col::Waiting);
     }
     Some(Col::Todo)
-}
-
-/// Deja un nombre de estado en la forma con la que se compara: minusculas y una
-/// sola separacion entre palabras. Sin esto, `In  Progress` (dos espacios, que
-/// Jira acepta al renombrar un estado) no casaria con nada y caeria en TODO.
-fn normalize(status: &str) -> String {
-    status
-        .split_whitespace()
-        .collect::<Vec<&str>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 #[cfg(test)]

@@ -134,6 +134,7 @@ Add one with jira_project and repo, or run without arguments to check every mapp
                 println!("  {}", count(stories.len()));
                 for s in &stories {
                     println!("  {:<12} [{}] {}", s.key, s.status, s.summary);
+                    print_transitions(&client, &s.key);
                 }
             }
             Err(e) => {
@@ -148,6 +149,37 @@ Add one with jira_project and repo, or run without arguments to check every mapp
         EXIT_FAILED
     } else {
         EXIT_OK
+    }
+}
+
+/// Imprime los estados a los que la story puede moverse ahora mismo.
+///
+/// SOLO LECTURA, y es la propiedad importante de esta funcion: llama a
+/// `available_transitions` (un GET) y NUNCA a `transition_to`. `--jira-check`
+/// es un diagnostico; ejecutarlo dos veces tiene que dejar Jira igual que
+/// estaba, asi que ninguna ruta de aqui escribe.
+///
+/// El dato importa porque el workflow difiere entre proyectos: RM no tiene
+/// `Blocked` y VT si. Sin verlo, un salto que falla parece una errata.
+///
+/// Cuesta un GET extra por story. Aceptable: esto se invoca a mano cuando algo
+/// ya ha fallado, no en un bucle.
+///
+/// Un fallo aqui NO cuenta para el codigo de salida ni corta el listado: la
+/// story se ha listado bien y ese es el diagnostico principal. Que las
+/// transiciones no se puedan leer es informacion de menos, no un mapeo roto.
+fn print_transitions(client: &JiraClient, key: &str) {
+    match client.available_transitions(key) {
+        Ok(ts) if ts.is_empty() => {
+            println!("  {:<12} -> (no transitions available)", "");
+        }
+        Ok(ts) => {
+            let dests: Vec<&str> = ts.iter().map(|t| t.to.as_str()).collect();
+            println!("  {:<12} -> {}", "", dests.join(", "));
+        }
+        Err(e) => {
+            eprintln!("  {:<12} -> transitions unavailable: {}", "", e);
+        }
     }
 }
 

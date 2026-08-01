@@ -12,6 +12,17 @@
 //! Lo que expone son metodos de DOMINIO (`list_stories`), no un `get(path)`
 //! generico: si la forma de la API se filtrase a los llamantes, cambiar de
 //! endpoint obligaria a tocarlos a todos.
+//!
+//! DEJO DE SER SOLO LECTURA en T10: `transition_to` hace un POST que MUEVE una
+//! story en el Jira real del usuario. Es la primera escritura de la aplicacion,
+//! y eso cambia el peor fallo posible: antes era mostrar algo mal, ahora es
+//! dejar el tablero del usuario tocado y que tenga que arreglarlo a mano. De
+//! ahi dos reglas que valen solo para la escritura:
+//!
+//! - NINGUNA ruta ejecuta una transicion sin que se pida explicitamente. No hay
+//!   transiciones al refrescar, al navegar ni al arrancar, y la TUI no expone
+//!   ninguna tecla que mueva tarjetas.
+//! - El POST NO se reintenta. Ver `transition_to`.
 
 use crate::config::{JiraConfig, Secret};
 use serde::Deserialize;
@@ -55,6 +66,22 @@ const MYSELF_PATH: &str = "/myself";
 /// resuelve; con `/project/{key}` una configuracion que hoy funciona pasaria a
 /// fallar. `/project/search` acepta ambos, igual que JQL.
 const PROJECT_SEARCH_PATH: &str = "/project/search";
+
+/// Endpoint de transiciones de un issue, GET y POST sobre la MISMA ruta.
+///
+/// SUPUESTO FRAGIL, y el que mas cuesta si se olvida: mover una story NO es
+/// escribir el campo `status`. Es un protocolo de dos pasos: el GET dice que
+/// transiciones ofrece Jira DESDE EL ESTADO ACTUAL, y el POST ejecuta una de
+/// ellas por `id`.
+///
+/// Consecuencia que obliga a resolver el id en cada llamada: los `id` NO son
+/// estables entre proyectos ni entre workflows, asi que no se pueden cachear ni
+/// escribir a mano. Y la lista depende del estado actual: la misma story ofrece
+/// transiciones distintas segun donde este.
+const TRANSITIONS_PATH: &str = "/transitions";
+
+/// Prefijo del endpoint de un issue concreto (`/issue/{key}`).
+const ISSUE_PATH: &str = "/issue";
 
 /// Campos que pedimos explicitamente. Sin esto Jira devuelve el issue entero
 /// (decenas de campos, incluido el ADF de la descripcion): kilobytes por story
@@ -102,10 +129,45 @@ pub struct Story {
     pub status_category: String,
 }
 
+/// Una transicion tal y como la ofrece Jira DESDE EL ESTADO ACTUAL de la story.
+///
+/// Los tres campos son distintos y confundirlos es el bug clasico de esta API:
+/// la transicion se LLAMA "Start Progress" (`name`) pero el estado al que
+/// LLEVA es "In Progress" (`to`). Quien quiere mover una story piensa en el
+/// destino, asi que se resuelve por `to`; ver `find_transition`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transition {
+    /// El identificador que hay que enviar en el POST. No es estable entre
+    /// proyectos: se resuelve en cada llamada, nunca se guarda.
+    pub id: String,
+    /// La ACCION ("Start Progress"). Se conserva para poder registrar que se
+    /// hizo con el nombre que el usuario ve en Jira.
+    pub name: String,
+    /// El ESTADO DESTINO ("In Progress"). Es por lo que se busca.
+    pub to: String,
+}
+
 #[derive(Debug)]
 pub enum JiraError {
     /// Credenciales rechazadas (401) o sin permiso sobre el recurso (403).
     Unauthorized { status: u16, url: String },
+    /// No hay ninguna transicion al destino pedido desde el estado actual.
+    ///
+    /// `available` es OBLIGATORIO y no un adorno: sin el, el usuario no puede
+    /// distinguir entre haber escrito mal el nombre y que su workflow no
+    /// permita ese salto, que son dos arreglos completamente distintos. Es un
+    /// caso real y MEDIDO: RM no tiene estado `Blocked` y VT si, asi que el
+    /// mismo destino falla en un proyecto y funciona en el otro.
+    ///
+    /// `allow(dead_code)`: solo la construye `transition_to`, que en T10 aun no
+    /// tiene llamante (ver alli). Su Display si se prueba.
+    #[allow(dead_code)]
+    TransitionUnavailable {
+        key: String,
+        target: String,
+        /// Los destinos que SI estaban disponibles (`to`, no `name`).
+        available: Vec<String>,
+    },
     /// El proyecto no existe o no es visible con estas credenciales.
     ProjectNotFound { project: String },
     /// Cualquier otro codigo de estado inesperado.
@@ -116,6 +178,24 @@ pub enum JiraError {
     },
     /// No se pudo hablar con el servidor (DNS, TLS, timeout, cable).
     Network { url: String, source: String },
+    /// Lo mismo, pero durante el POST que ejecuta una transicion.
+    ///
+    /// Variante aparte de `Network` a proposito, y no por gusto de tener mas
+    /// variantes: en una LECTURA fallida no ha pasado nada y basta con
+    /// reintentar. En la ESCRITURA no se sabe si la peticion llego al servidor
+    /// antes de cortarse, asi que el cambio PUEDE haberse aplicado o no. Decir
+    /// "no se pudo mover" seria afirmar algo que no consta, y el usuario se
+    /// quedaria con una story movida creyendo que no lo esta.
+    ///
+    /// `allow(dead_code)`: igual que `TransitionUnavailable`, solo la construye
+    /// `transition_to`.
+    #[allow(dead_code)]
+    WriteNetwork {
+        key: String,
+        target: String,
+        url: String,
+        source: String,
+    },
     /// Respondio, pero con algo que no encaja con lo que esperabamos.
     BadResponse { url: String, source: String },
 }
@@ -130,6 +210,30 @@ the token must be an Atlassian API token for that account, not your password, an
 Create one at https://id.atlassian.com/manage-profile/security/api-tokens",
                 status, url
             ),
+            JiraError::TransitionUnavailable {
+                key,
+                target,
+                available,
+            } => {
+                write!(f, "cannot move {} to \"{}\": ", key, target)?;
+                // Los dos casos se distinguen porque el arreglo es distinto: sin
+                // ninguna transicion disponible no hay nada que teclear mejor, y
+                // sugerir revisar el nombre mandaria a buscar donde no esta.
+                if available.is_empty() {
+                    write!(
+                        f,
+                        "Jira offers no transitions at all from its current state. \
+Check that the account can transition this issue and that the workflow is not blocking it."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "that is not one of the states it can move to right now. Available: {}. \
+Use one of those, or add the state to the project workflow in Jira.",
+                        available.join(", ")
+                    )
+                }
+            }
             JiraError::ProjectNotFound { project } => write!(
                 f,
                 "project {} does not exist or is not visible to this account. \
@@ -154,6 +258,21 @@ Check the project key in the [[mapping]] block and that the account can browse t
                 f,
                 "cannot reach {}: {}. Check the network and that [jira].url points at your Atlassian site.",
                 url, source
+            ),
+            // El verbo tiene que describir lo que de verdad ocurrio, y lo que
+            // ocurrio es que NO SE SABE. Nada de "failed to move": el POST pudo
+            // llegar y aplicarse antes de que se cortara la respuesta.
+            JiraError::WriteNetwork {
+                key,
+                target,
+                url,
+                source,
+            } => write!(
+                f,
+                "lost contact with {} while moving {} to \"{}\": {}. \
+The change MAY OR MAY NOT have been applied: the request was sent but the answer never arrived. \
+Check the current state of {} in Jira before retrying, or this could move it twice.",
+                url, key, target, source, key
             ),
             JiraError::BadResponse { url, source } => write!(
                 f,
@@ -304,6 +423,123 @@ impl JiraClient {
         // lo reunido en vez de fallar: una lista larga truncada sigue siendo
         // util, y el corte esta documentado en MAX_PAGES.
         Ok(stories)
+    }
+
+    /// Transiciones disponibles desde el estado ACTUAL de la story.
+    ///
+    /// Lectura pura: no mueve nada. La lista no es la de todos los estados del
+    /// proyecto, sino la de los saltos que el workflow permite ahora mismo, asi
+    /// que cambia segun donde este la story.
+    pub fn available_transitions(&self, key: &str) -> Result<Vec<Transition>, JiraError> {
+        let url = self.transitions_url(key);
+        let req = self
+            .agent
+            .get(&url)
+            .header("Authorization", self.auth.expose())
+            .header("Accept", "application/json");
+
+        // `key` como `project_key` para que un 404 (issue inexistente) se
+        // traduzca a un error con nombre en vez de a un Http generico.
+        let mut resp = self.send(req, &url, key)?;
+        let page: TransitionPage =
+            resp.body_mut()
+                .read_json::<TransitionPage>()
+                .map_err(|e| JiraError::BadResponse {
+                    url: url.clone(),
+                    source: e.to_string(),
+                })?;
+
+        Ok(page.transitions.into_iter().map(Transition::from).collect())
+    }
+
+    /// Mueve la story al estado destino, resolviendo el `id` internamente.
+    ///
+    /// ESCRIBE en el Jira del usuario. Solo se llama cuando alguien lo pide
+    /// explicitamente; ninguna ruta de refresco, navegacion o arranque llega
+    /// aqui.
+    ///
+    /// Devuelve la `Transition` ejecutada y no `()`: el llamante querra
+    /// registrar QUE se hizo (la accion, no solo el destino) y ya la tenemos
+    /// resuelta, asi que sale gratis.
+    ///
+    /// SIN REINTENTOS. Si el POST falla por red, la peticion pudo haberse
+    /// aplicado ya en el servidor; reintentar a ciegas moveria la story dos
+    /// veces, y en un workflow con varios saltos posibles el segundo intento la
+    /// dejaria en un estado que nadie pidio. Falla y se reporta (ver
+    /// `JiraError::WriteNetwork`).
+    ///
+    /// `allow(dead_code)` acotado a este metodo: T10 entrega SOLO la capa de
+    /// cliente, y la decision explicita es que nada la invoque todavia (el
+    /// tablero sigue de solo lectura y no gana teclas mutadoras). El crate es un
+    /// binario, asi que `pub` no basta para que el compilador lo cuente como
+    /// usado. Se quita en cuanto el orquestador lo llame; no vale extenderlo al
+    /// modulo entero, que taparia codigo muerto de verdad.
+    #[allow(dead_code)]
+    pub fn transition_to(&self, key: &str, target: &str) -> Result<Transition, JiraError> {
+        // Resolver SIEMPRE contra la lista viva: los `id` no son estables entre
+        // proyectos y la disponibilidad depende del estado actual.
+        let available = self.available_transitions(key)?;
+        let chosen = find_transition(&available, target).ok_or_else(|| {
+            JiraError::TransitionUnavailable {
+                key: key.to_string(),
+                target: target.to_string(),
+                available: available.iter().map(|t| t.to.clone()).collect(),
+            }
+        })?;
+
+        let url = self.transitions_url(key);
+        let body = serde_json::json!({ "transition": { "id": chosen.id } });
+
+        let resp = self
+            .agent
+            .post(&url)
+            .header("Authorization", self.auth.expose())
+            .header("Accept", "application/json")
+            .send_json(&body);
+
+        let mut resp = match resp {
+            Ok(r) => r,
+            // El unico sitio del modulo que NO usa `send`: un fallo de
+            // transporte aqui significa algo distinto que en una lectura, y hay
+            // que decirlo con esas palabras.
+            Err(e) => {
+                return Err(JiraError::WriteNetwork {
+                    key: key.to_string(),
+                    target: target.to_string(),
+                    url,
+                    source: e.to_string(),
+                })
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            if status == 401 || status == 403 {
+                return Err(JiraError::Unauthorized { status, url });
+            }
+            let raw = resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(JiraError::Http {
+                status,
+                url,
+                body: explain_error_body(&raw),
+            });
+        }
+
+        // El exito es 204 No Content: no hay cuerpo que deserializar, e
+        // intentarlo convertiria un acierto en un BadResponse.
+        Ok(chosen)
+    }
+
+    /// La url de transiciones de un issue. GET y POST comparten ruta.
+    fn transitions_url(&self, key: &str) -> String {
+        format!(
+            "{}{}{}/{}{}",
+            self.base,
+            API_BASE,
+            ISSUE_PATH,
+            encode_path_segment(key),
+            TRANSITIONS_PATH
+        )
     }
 
     /// Una pagina de resultados. Aislado para que `list_stories` solo hable de
@@ -501,6 +737,114 @@ struct Status {
 struct StatusCategory {
     #[serde(default)]
     key: Option<String>,
+}
+
+/// Respuesta de `GET /transitions`. Solo los campos que usamos: la real trae
+/// `hasScreen`, `isGlobal`, `isInitial`, `isAvailable`, `fields` y el objeto
+/// `to` entero, que serian kilobytes por story sin ningun uso aqui.
+#[derive(Debug, Deserialize)]
+struct TransitionPage {
+    #[serde(default)]
+    transitions: Vec<RawTransition>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTransition {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    to: Option<TransitionTarget>,
+}
+
+/// Del objeto `to` solo interesa el nombre del estado destino.
+#[derive(Debug, Deserialize)]
+struct TransitionTarget {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+impl From<RawTransition> for Transition {
+    fn from(t: RawTransition) -> Transition {
+        Transition {
+            id: t.id.unwrap_or_default(),
+            name: t.name.unwrap_or_else(|| "(unnamed)".into()),
+            // Un destino sin nombre queda vacio y por tanto no casa con nada en
+            // `find_transition`. Es deliberado: preferimos no encontrarlo a
+            // ejecutar una transicion cuyo destino no sabemos cual es.
+            to: t.to.and_then(|d| d.name).unwrap_or_default(),
+        }
+    }
+}
+
+/// Busca la transicion que lleva al estado destino.
+///
+/// Compara contra `to` (el ESTADO DESTINO), NUNCA contra `name` (la ACCION).
+/// Es el bug clasico de esta API: la transicion se llama "Start Progress" y el
+/// destino es "In Progress", asi que comparando por `name` no se encuentra
+/// nada, o peor, se encuentra otra cosa. Quien pide mover una story piensa en
+/// el destino, que ademas es lo que se ve en el tablero.
+///
+/// La comparacion es case-insensitive y tolerante a espacios (`normalize_status`),
+/// porque el nombre lo teclea una persona y `in progress` es `In Progress`.
+///
+/// Un `to` vacio (destino sin nombre) no casa ni con un `target` vacio: sin
+/// saber a donde lleva, no se ejecuta.
+///
+/// `allow(dead_code)`: solo la usa `transition_to`, que en T10 aun no tiene
+/// llamante (ver alli). Los tests si la ejercitan.
+#[allow(dead_code)]
+fn find_transition(available: &[Transition], target: &str) -> Option<Transition> {
+    let wanted = normalize_status(target);
+    if wanted.is_empty() {
+        return None;
+    }
+    available
+        .iter()
+        .find(|t| normalize_status(&t.to) == wanted)
+        .cloned()
+}
+
+/// Deja un nombre de estado en la forma con la que se compara: minusculas y una
+/// sola separacion entre palabras. Sin esto, `In  Progress` (dos espacios, que
+/// Jira acepta al renombrar un estado) no casaria con nada.
+///
+/// Vive AQUI y no en `jira_board.rs`, que la importa: el tablero ya dependia de
+/// este modulo (usa `Story`), asi que esta direccion respeta la dependencia que
+/// ya existia; al reves el modulo HTTP dependeria de la vista. Y duplicarla
+/// seria peor que cualquiera de las dos: las dos copias divergirian y el
+/// sintoma seria de los malos, una story que la vista coloca en una columna y
+/// la transicion no encuentra.
+///
+/// `to_lowercase` y no `to_ascii_lowercase`: los estados pueden estar en
+/// castellano (`En Revisión`) y el ASCII dejaria la tilde sin plegar.
+pub fn normalize_status(status: &str) -> String {
+    status
+        .split_whitespace()
+        .collect::<Vec<&str>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Escapa una clave de issue para meterla en la RUTA de la url.
+///
+/// Una clave normal (`RM-42`) no necesita nada, pero la clave puede venir de la
+/// configuracion o de un argumento, y un `/` o un `?` sin escapar cambiaria el
+/// endpoint al que apunta la peticion: en un POST eso significa escribir en
+/// otro sitio. Se escapa todo lo que no sea el juego seguro de RFC 3986, byte a
+/// byte, que es lo correcto para UTF-8 multibyte.
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
 
 impl From<Issue> for Story {
@@ -790,6 +1134,263 @@ mod tests {
         let s = Story::from(page.issues.into_iter().next().expect("one issue"));
         assert_eq!(s.status, "Blocked");
         assert_eq!(s.status_category, "");
+    }
+
+    /// Forma REAL (recortada) de `GET /rest/api/3/issue/{key}/transitions`,
+    /// medida contra el Jira real. Se conservan los campos que hay que ignorar
+    /// (`hasScreen`, `isGlobal`, `fields`, el `to` entero) porque el test que
+    /// vale es el que se enfrenta a la respuesta autentica, no a una recortada
+    /// a la medida de lo que el codigo espera.
+    ///
+    /// Fijate en que ningun `name` coincide con su `to`: ese es justo el bug
+    /// que estos tests existen para blindar.
+    fn transitions_page() -> Vec<Transition> {
+        let raw = r#"{
+            "expand": "transitions",
+            "transitions": [
+                {
+                    "id": "11",
+                    "name": "Start Progress",
+                    "to": {
+                        "self": "https://x.atlassian.net/rest/api/3/status/3",
+                        "description": "This issue is being actively worked on.",
+                        "iconUrl": "https://x.atlassian.net/images/icons/statuses/inprogress.png",
+                        "name": "In Progress",
+                        "id": "3",
+                        "statusCategory": {
+                            "self": "https://x.atlassian.net/rest/api/3/statuscategory/4",
+                            "id": 4,
+                            "key": "indeterminate",
+                            "colorName": "yellow",
+                            "name": "In Progress"
+                        }
+                    },
+                    "hasScreen": false,
+                    "isGlobal": false,
+                    "isInitial": false,
+                    "isAvailable": true,
+                    "isConditional": false,
+                    "fields": {},
+                    "expand": "fields",
+                    "looped": false
+                },
+                {
+                    "id": "21",
+                    "name": "Send to Review",
+                    "to": {
+                        "name": "In Review",
+                        "id": "10001",
+                        "statusCategory": { "key": "new", "name": "To Do" }
+                    },
+                    "hasScreen": false,
+                    "isGlobal": false,
+                    "fields": {}
+                },
+                {
+                    "id": "31",
+                    "name": "Close Issue",
+                    "to": {
+                        "name": "Done",
+                        "id": "10002",
+                        "statusCategory": { "key": "done", "name": "Done" }
+                    },
+                    "hasScreen": true,
+                    "isGlobal": true,
+                    "fields": { "resolution": { "required": true } }
+                }
+            ]
+        }"#;
+        let page: TransitionPage = serde_json::from_str(raw).expect("must deserialise");
+        page.transitions.into_iter().map(Transition::from).collect()
+    }
+
+    #[test]
+    fn only_the_used_transition_fields_are_deserialised() {
+        // La respuesta real trae `hasScreen`, `isGlobal`, `fields`, `looped` y
+        // el objeto `to` entero. Deserializarla no debe fallar ni traerse nada
+        // de eso: solo id, name y to.name.
+        let ts = transitions_page();
+        assert_eq!(ts.len(), 3);
+        assert_eq!(
+            ts[0],
+            Transition {
+                id: "11".into(),
+                name: "Start Progress".into(),
+                to: "In Progress".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_transition_resolves_by_its_destination_not_by_its_action_name() {
+        // EL bug clasico de esta API. La transicion se LLAMA "Start Progress" y
+        // lleva a "In Progress": quien busca el destino tiene que encontrarla, y
+        // el id que sale debe ser el suyo.
+        let ts = transitions_page();
+        let t = find_transition(&ts, "In Progress").expect("must resolve by destination");
+        assert_eq!(t.id, "11");
+        assert_eq!(t.to, "In Progress");
+        assert_eq!(t.name, "Start Progress");
+    }
+
+    #[test]
+    fn the_action_name_is_not_accepted_as_a_destination() {
+        // La otra mitad del mismo bug, y la que una implementacion que compara
+        // contra `name` pasaria por alto: "Start Progress" es una ACCION, no un
+        // estado. Aceptarla moveria la story a un sitio que nadie pidio.
+        let ts = transitions_page();
+        assert!(find_transition(&ts, "Start Progress").is_none());
+        assert!(find_transition(&ts, "Send to Review").is_none());
+        assert!(find_transition(&ts, "Close Issue").is_none());
+    }
+
+    #[test]
+    fn destinations_resolve_ignoring_case_and_spacing() {
+        // El destino lo teclea una persona; no puede fallar por una mayuscula.
+        let ts = transitions_page();
+        for spelling in ["in progress", "IN PROGRESS", "  In   Progress  ", "In progress"] {
+            let t = find_transition(&ts, spelling)
+                .unwrap_or_else(|| panic!("{} must resolve", spelling));
+            assert_eq!(t.id, "11", "wrong transition for {}", spelling);
+        }
+        assert_eq!(
+            find_transition(&ts, "in review").expect("must resolve").id,
+            "21"
+        );
+    }
+
+    /// Reproduce el criterio de `transition_to` sobre una lista ya resuelta:
+    /// la parte con logica es elegir el id y construir el error, y eso se puede
+    /// probar sin red. El HTTP se prueba ejecutando contra el Jira real.
+    fn resolve(ts: &[Transition], key: &str, target: &str) -> Result<Transition, JiraError> {
+        find_transition(ts, target).ok_or_else(|| JiraError::TransitionUnavailable {
+            key: key.to_string(),
+            target: target.to_string(),
+            available: ts.iter().map(|t| t.to.clone()).collect(),
+        })
+    }
+
+    #[test]
+    fn an_unknown_destination_lists_the_ones_that_were_available() {
+        // Sin la lista, el usuario no puede distinguir una errata de un
+        // workflow que no permite el salto. Caso real: RM no tiene `Blocked`.
+        let ts = transitions_page();
+        let err = resolve(&ts, "RM-9", "Blocked").expect_err("must not resolve");
+        match &err {
+            JiraError::TransitionUnavailable {
+                key,
+                target,
+                available,
+            } => {
+                assert_eq!(key, "RM-9");
+                assert_eq!(target, "Blocked");
+                assert_eq!(available, &["In Progress", "In Review", "Done"]);
+            }
+            other => panic!("wrong variant: {:?}", other),
+        }
+        // Y el mensaje que ve el usuario tiene que nombrarlos: un error que
+        // solo diga "no se puede" no es accionable.
+        let shown = err.to_string();
+        assert!(shown.contains("In Progress"), "{}", shown);
+        assert!(shown.contains("In Review"), "{}", shown);
+        assert!(shown.contains("RM-9"), "{}", shown);
+    }
+
+    #[test]
+    fn no_direct_path_from_the_current_state_is_reported_with_what_is_reachable() {
+        // El caso "el estado existe en el proyecto pero no hay salto directo
+        // desde donde esta la story". Los workflows simplificados de RM y VT no
+        // lo permiten construir (dejan ir a cualquier estado), asi que se cubre
+        // aqui: una story en `Done` cuyas unicas transiciones vuelven atras.
+        let raw = r#"{"transitions": [
+            {"id": "41", "name": "Reopen", "to": {"name": "To Do"}}
+        ]}"#;
+        let page: TransitionPage = serde_json::from_str(raw).expect("must deserialise");
+        let ts: Vec<Transition> = page.transitions.into_iter().map(Transition::from).collect();
+
+        let err = resolve(&ts, "RM-9", "In Review").expect_err("must not resolve");
+        let shown = err.to_string();
+        // Lo que hace accionable el error: dice que si se puede, que es lo que
+        // el usuario no sabe.
+        assert!(shown.contains("To Do"), "{}", shown);
+        assert!(!shown.contains("In Review, "), "{}", shown);
+    }
+
+    #[test]
+    fn a_story_with_no_transitions_at_all_says_so() {
+        // Sin transiciones no hay lista que ofrecer, asi que el mensaje no debe
+        // sugerir revisar el nombre: mandaria a buscar donde no esta.
+        let err = resolve(&[], "RM-9", "Done").expect_err("must not resolve");
+        let shown = err.to_string();
+        assert!(shown.contains("no transitions at all"), "{}", shown);
+        assert!(!shown.contains("Available:"), "{}", shown);
+    }
+
+    #[test]
+    fn a_transition_without_a_destination_name_is_never_chosen() {
+        // Si no sabemos a donde lleva, no se ejecuta: es una escritura.
+        let raw = r#"{"transitions": [{"id": "51", "name": "Mystery", "to": {}}]}"#;
+        let page: TransitionPage = serde_json::from_str(raw).expect("must deserialise");
+        let ts: Vec<Transition> = page.transitions.into_iter().map(Transition::from).collect();
+        assert_eq!(ts[0].to, "");
+        assert!(find_transition(&ts, "").is_none());
+        assert!(find_transition(&ts, "   ").is_none());
+        assert!(find_transition(&ts, "Mystery").is_none());
+    }
+
+    #[test]
+    fn an_empty_transitions_list_deserialises_to_nothing() {
+        let page: TransitionPage =
+            serde_json::from_str(r#"{"transitions": []}"#).expect("must deserialise");
+        assert!(page.transitions.is_empty());
+        // Y si Jira omitiese el campo, tampoco se rompe.
+        let page: TransitionPage = serde_json::from_str(r#"{}"#).expect("must deserialise");
+        assert!(page.transitions.is_empty());
+    }
+
+    #[test]
+    fn a_write_network_error_says_the_change_may_have_been_applied() {
+        // La propiedad que hace que el usuario vaya a comprobarlo en vez de
+        // asumir que no paso nada. Un "failed to move" seria mentira: el POST
+        // pudo aplicarse antes de cortarse la respuesta.
+        let e = JiraError::WriteNetwork {
+            key: "RM-9".into(),
+            target: "In Review".into(),
+            url: "https://x.atlassian.net/rest/api/3/issue/RM-9/transitions".into(),
+            source: "timed out".into(),
+        };
+        let shown = e.to_string();
+        assert!(shown.contains("MAY OR MAY NOT have been applied"), "{}", shown);
+        assert!(shown.contains("RM-9"), "{}", shown);
+        // No debe afirmar que no se aplico.
+        assert!(!shown.to_lowercase().contains("was not applied"), "{}", shown);
+    }
+
+    #[test]
+    fn normalize_status_folds_case_and_spacing() {
+        assert_eq!(normalize_status("In Progress"), "in progress");
+        assert_eq!(normalize_status("  IN   PROGRESS  "), "in progress");
+        assert_eq!(normalize_status(""), "");
+        assert_eq!(normalize_status("   "), "");
+        // Acentos: los estados pueden estar en castellano y `to_ascii_lowercase`
+        // dejaria la tilde sin plegar.
+        assert_eq!(normalize_status("En Revisión"), "en revisión");
+        assert_eq!(normalize_status("EN REVISIÓN"), "en revisión");
+    }
+
+    #[test]
+    fn an_issue_key_is_escaped_before_it_goes_in_the_path() {
+        // Una clave normal no cambia.
+        assert_eq!(encode_path_segment("RM-42"), "RM-42");
+        // Y una con caracteres de ruta no puede reapuntar la peticion: en un
+        // POST eso seria escribir en otro sitio.
+        assert_eq!(
+            encode_path_segment("RM-1/../../myself"),
+            "RM-1%2F..%2F..%2Fmyself"
+        );
+        assert_eq!(encode_path_segment("a?b=c"), "a%3Fb%3Dc");
+        // Multibyte, byte a byte: la clave puede venir de la configuracion.
+        assert_eq!(encode_path_segment("ñ"), "%C3%B1");
     }
 
     #[test]
