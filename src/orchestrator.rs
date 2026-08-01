@@ -73,6 +73,20 @@ const MAX_IMAGES: usize = 10;
 /// que quiza ni le importa al usuario seria peor que no poner tope.
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 
+/// Tope en BYTES para el nombre de fichero saneado.
+///
+/// SUPUESTO FRAGIL aislado aqui: los sistemas de ficheros (ext4, APFS, XFS)
+/// limitan cada componente del nombre a 255 BYTES, no a 255 caracteres. Jira si
+/// mide en caracteres, asi que un nombre CJK de 90 caracteres es perfectamente
+/// legal para Jira y da 274 bytes: `std::fs::write` lo rechaza con
+/// ENAMETOOLONG. MEDIDO: el limite real cae a 85 caracteres en CJK y 127 en
+/// cirilico, plenamente alcanzables.
+///
+/// 200 y no 255 para que quepa el sufijo `-N` que `unique_name` puede anadir
+/// despues sin volver a pasarse: con 255 justos, un nombre al limite se
+/// desbordaria al desempatar una colision.
+const MAX_FILENAME_BYTES: usize = 200;
+
 /// Estados que valen como "en desarrollo", en orden de preferencia.
 ///
 /// SUPUESTO FRAGIL, aislado aqui a proposito: el nombre del estado lo configura
@@ -551,8 +565,12 @@ fn fetch_attachments(client: &JiraClient, worktree: &Path, story: &StoryRef) -> 
 /// Solo un nombre sin un solo caracter alfanumerico en ningun alfabeto (emoji
 /// puro, o solo puntos) cae en el fallback.
 ///
-/// El resultado nunca esta vacio, nunca contiene separadores de ruta y nunca es
-/// `.` ni `..`.
+/// Conservar unicode obliga a recortar por BYTES: ver `truncate_to_bytes`. Un
+/// nombre CJK legal para Jira pasa de 255 bytes con solo 85 caracteres, y el
+/// sistema de ficheros lo rechazaria.
+///
+/// El resultado nunca esta vacio, nunca contiene separadores de ruta, nunca es
+/// `.` ni `..` y nunca pasa de `MAX_FILENAME_BYTES` bytes.
 fn safe_filename(raw: &str) -> String {
     // Quedarse SOLO con el ultimo componente antes de sanear: asi
     // `../../.bashrc` es `.bashrc` y no `------bashrc`, que seria un nombre
@@ -580,7 +598,72 @@ fn safe_filename(raw: &str) -> String {
         // lo sea. `unique_name` se encarga de que dos de estas no se pisen.
         return "attachment".to_string();
     }
-    out
+    truncate_to_bytes(&out)
+}
+
+/// Recorta un nombre YA saneado a `MAX_FILENAME_BYTES`, conservando la
+/// extension.
+///
+/// Se corta por BYTES y no por caracteres porque es en bytes como mide el
+/// sistema de ficheros, pero SIEMPRE en una frontera de caracter: partir un
+/// multibyte por la mitad daria un nombre con basura al final.
+///
+/// La extension se conserva a costa del nombre, no al reves: sin sufijo ningun
+/// visor sabe que abrir, mientras que un nombre recortado sigue diciendo de que
+/// adjunto viene. Una "extension" que por si sola no cabe en el presupuesto no
+/// es una extension real, asi que se trata el nombre entero como cuerpo.
+///
+/// Solo actua sobre nombres desmesurados: el caso normal sale intacto.
+fn truncate_to_bytes(name: &str) -> String {
+    if name.len() <= MAX_FILENAME_BYTES {
+        return name.to_string();
+    }
+    // Por el ULTIMO punto, igual que `unique_name`: `foto.tar.gz` conserva
+    // `.gz`, que es lo que ensena cualquier visor.
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{}", e)),
+        _ => (name, String::new()),
+    };
+    // Se reserva un minimo para el cuerpo: si la extension se comiera casi todo
+    // el presupuesto, el nombre quedaria reducido a nada y dos adjuntos
+    // distintos colapsarian en el mismo fichero.
+    const MIN_STEM_BYTES: usize = 16;
+    let budget = if ext.len() <= MAX_FILENAME_BYTES - MIN_STEM_BYTES {
+        MAX_FILENAME_BYTES - ext.len()
+    } else {
+        // Extension absurda: se descarta como tal y se recorta el nombre entero.
+        return cut_at_char_boundary(name, MAX_FILENAME_BYTES).to_string();
+    };
+    let cut = cut_at_char_boundary(stem, budget);
+    // El recorte puede dejar un guion o un punto colgando en el corte, y un
+    // punto final volveria a ser un nombre raro. Se limpia igual que arriba.
+    let cut = cut.trim_end_matches(['-', '.']);
+    if cut.is_empty() {
+        // Un cuerpo que se queda en nada tras limpiar (todo guiones) seguiria
+        // necesitando un fichero, y el fallback ya es el nombre acordado.
+        return format!("attachment{}", ext);
+    }
+    format!("{}{}", cut, ext)
+}
+
+/// El prefijo mas largo de `s` que cabe en `max` bytes sin partir un caracter.
+///
+/// `floor_char_boundary` haria esto en una linea, pero sigue siendo inestable en
+/// el compilador estable, asi que se busca la frontera con `char_indices`.
+fn cut_at_char_boundary(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    // La ultima frontera de caracter que no pasa de `max`. `s.len() > max` aqui,
+    // asi que existe al menos la frontera 0 y el resultado nunca parte un
+    // multibyte.
+    let end = s
+        .char_indices()
+        .map(|(i, _)| i)
+        .take_while(|i| *i <= max)
+        .last()
+        .unwrap_or(0);
+    &s[..end]
 }
 
 /// Sufijo numerico determinista para que dos adjuntos con el mismo nombre no se
@@ -1113,6 +1196,96 @@ mod tests {
     }
 
     #[test]
+    fn a_long_non_latin_name_still_fits_on_a_real_filesystem() {
+        // Conservar unicode hizo ALCANZABLE el limite de 255 BYTES del sistema
+        // de ficheros: Jira mide el nombre en CARACTERES, asi que 90 caracteres
+        // CJK es un adjunto legal, y son 274 bytes. MEDIDO: sin recorte,
+        // `std::fs::write` falla con ENAMETOOLONG (os error 36).
+        //
+        // Esta prueba ESCRIBE en disco de verdad, porque el limite lo pone el
+        // sistema de ficheros y no hay forma de comprobarlo razonando.
+        let root = std::env::temp_dir().join(format!("ckan-longname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::create_dir_all(&root).is_ok());
+
+        // SONDA DE CONTROL: el nombre SIN recortar tiene que fallar. Sin esta
+        // mitad, un "se escribio" no probaria que el recorte sirve de algo.
+        let raw: String = "写".repeat(90) + ".png";
+        assert!(raw.len() > 255, "la sonda no mide: {} bytes", raw.len());
+        assert!(
+            std::fs::write(root.join(&raw), b"probe").is_err(),
+            "la sonda de control no disparo: {} bytes tendrian que ser demasiados",
+            raw.len()
+        );
+
+        // Y ahora la medida: el saneado cabe, conserva la extension y sigue
+        // siendo CJK (recortar no puede degenerar en reducir a ASCII).
+        for n in [85usize, 90, 300] {
+            let long: String = "写".repeat(n) + ".png";
+            let safe = safe_filename(&long);
+            assert!(safe.len() <= MAX_FILENAME_BYTES, "{} -> {} bytes", n, safe.len());
+            assert!(safe.ends_with(".png"), "{} -> {}", n, safe);
+            assert!(safe.starts_with('写'), "{} -> {}", n, safe);
+            assert!(
+                std::fs::write(root.join(&safe), b"real").is_ok(),
+                "{} caracteres CJK no se pudieron escribir como {}",
+                n,
+                safe
+            );
+        }
+
+        // Cirilico: el mismo limite cae mas tarde (2 bytes por letra) pero cae.
+        let cyr: String = "д".repeat(200) + ".png";
+        let safe = safe_filename(&cyr);
+        assert!(std::fs::write(root.join(&safe), b"real").is_ok(), "{}", safe);
+
+        // Y el sufijo de `unique_name` sobre un nombre ya al limite tampoco se
+        // pasa: por eso el tope es 200 y no 255.
+        let taken = vec![safe.clone()];
+        let second = unique_name(&safe, &taken);
+        assert_ne!(second, safe);
+        assert!(second.len() <= 255, "{} bytes con sufijo", second.len());
+        assert!(std::fs::write(root.join(&second), b"real").is_ok(), "{}", second);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_normal_name_is_not_touched_by_the_length_cap() {
+        // El recorte solo puede actuar sobre lo desmesurado: si tocara un nombre
+        // corriente, cada adjunto normal perderia parte del nombre.
+        assert_eq!(safe_filename("captura.png"), "captura.png");
+        assert_eq!(safe_filename("диаграмма.png"), "диаграмма.png");
+        assert_eq!(truncate_to_bytes("foto.tar.gz"), "foto.tar.gz");
+        // Justo en el limite tampoco se toca.
+        let exact = "a".repeat(MAX_FILENAME_BYTES);
+        assert_eq!(truncate_to_bytes(&exact), exact);
+    }
+
+    #[test]
+    fn the_length_cap_never_splits_a_multibyte_character() {
+        // Cortar por bytes a pelo dejaria medio caracter y un nombre con basura.
+        // Que el resultado sea &str ya lo garantiza en Rust, pero el corte tiene
+        // que caer donde toca: se comprueba que el prefijo es CJK entero.
+        for n in [80usize, 150, 400] {
+            let long: String = "写".repeat(n) + ".png";
+            let safe = safe_filename(&long);
+            let stem = safe.trim_end_matches(".png");
+            assert!(
+                stem.chars().all(|c| c == '写'),
+                "el corte partio un caracter: {}",
+                safe
+            );
+        }
+        // Una "extension" que no cabe en el presupuesto no es una extension: el
+        // nombre se recorta entero en vez de quedarse sin cuerpo.
+        let absurd = format!("foto.{}", "z".repeat(300));
+        let safe = truncate_to_bytes(&absurd);
+        assert!(safe.len() <= MAX_FILENAME_BYTES, "{} bytes", safe.len());
+        assert!(safe.starts_with("foto."), "{}", safe);
+    }
+
+    #[test]
     fn spaces_and_emoji_become_one_dash_each() {
         // Un multibyte tiene que dar UN guion, no uno por byte. El emoji no es
         // alfanumerico en ningun alfabeto, asi que sigue siendo un guion; la
@@ -1293,6 +1466,67 @@ mod tests {
         assert!(is_dev_state("  IN   PROGRESS "));
         assert!(is_dev_state("In Dev"));
         assert!(is_dev_state("In Development"));
+    }
+
+    #[test]
+    fn a_story_without_attachments_leaves_no_trace_on_disk() {
+        // El "sin adjuntos tiene que arrancar como antes" descansaba en un
+        // retorno temprano SIN test que lo fijara: `app.rs` comprueba el MENSAJE,
+        // pero nadie comprobaba que no se toca el disco. Si alguien moviera el
+        // `create_dir_all` o el `exclude_in_worktree` por encima de ese retorno,
+        // toda story sin adjuntos se llevaria un `.ckan` vacio y una entrada en
+        // el excludes del worktree, y ninguna prueba se enteraria.
+        //
+        // Se ejecuta `fetch_attachments` DE VERDAD, no una copia. El cliente
+        // apunta a un sitio inexistente a proposito: si el retorno temprano
+        // dejara de funcionar, intentaria bajar algo y el resultado no vendria
+        // vacio, que es justo lo que se asevera.
+        let root = std::env::temp_dir().join(format!("ckan-notrace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::create_dir_all(&root).is_ok());
+
+        let cfg = crate::config::JiraConfig {
+            url: "https://invalid.invalid".into(),
+            email: "x@example.com".into(),
+            token: crate::config::Secret::new("t"),
+        };
+        let client = JiraClient::new(&cfg);
+        let out = fetch_attachments(&client, &root, &story());
+
+        assert!(out.is_empty(), "{:?}", out);
+        assert!(out.saved.is_empty());
+        assert!(out.skipped.is_empty());
+        // Ni el directorio de adjuntos ni el `.ckan` que lo contiene.
+        assert!(!root.join(ATTACHMENTS_DIR).exists(), "se creo {}", ATTACHMENTS_DIR);
+        assert!(!root.join(".ckan").exists(), "se creo .ckan");
+        // Y el worktree queda EXACTAMENTE como estaba: ni un fichero suelto.
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "quedo rastro en el worktree: {:?}", left);
+
+        // SONDA DE CONTROL: la medida tiene que distinguir. Con un adjunto de
+        // verdad el mismo camino SI deja rastro, asi que las asercion de arriba
+        // no son vacias.
+        let list = vec![att("shot.png", "image/png", 10)];
+        let probe = StoryRef {
+            key: "RM-9",
+            summary: "Arreglar el reproductor de audio",
+            status: "To Do",
+            project_key: "RM",
+            attachments: &list,
+        };
+        let _ = fetch_attachments(&client, &root, &probe);
+        assert!(
+            root.join(ATTACHMENTS_DIR).exists(),
+            "la sonda no disparo: con un adjunto tendria que haberse creado {}",
+            ATTACHMENTS_DIR
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
