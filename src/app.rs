@@ -272,8 +272,15 @@ impl App {
             // aqui tambien, y no solo al cargar, porque el pane puede morir
             // durante la sesion y la tarjeta seguiria diciendo que hay trabajo
             // en marcha cuando ya no lo hay.
+            //
+            // Se poda contra TODOS los panes vivos y NO contra `seen`, que solo
+            // lleva los que `list_claude_panes` reconoce por la marca del titulo.
+            // La diferencia no es teorica: un pane recien creado tarda en pintar
+            // la marca, asi que el primer refresco tras arrancar una story
+            // borraria su asignacion: la story volveria a "sin pane" y un
+            // segundo arranque abriria otro pane sobre el mismo worktree.
             Source::Jira(j) => {
-                if j.assignments.prune(&seen) {
+                if j.assignments.prune(&tmux::list_pane_ids()) {
                     j.assignments.save();
                 }
             }

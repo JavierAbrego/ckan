@@ -175,10 +175,12 @@ fn load_jira() -> Result<Jira, String> {
 
     // El registro se limpia contra los panes VIVOS al cargar: una asignacion a
     // un pane que el usuario cerro apuntaria a una sesion que ya no existe.
-    let live: Vec<String> = tmux::list_claude_panes()
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
+    //
+    // Vivos = TODOS los panes (`list_pane_ids`), no solo los que `list_claude_panes`
+    // reconoce por la marca del titulo. Un pane recien abierto (o uno parado en
+    // un prompt de Claude) no tiene marca todavia y la lista filtrada lo daria
+    // por muerto, borrando una asignacion perfectamente valida.
+    let live = tmux::list_pane_ids();
     Ok(Jira {
         board,
         client,

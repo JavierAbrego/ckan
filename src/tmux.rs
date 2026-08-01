@@ -270,14 +270,35 @@ pub fn split_pane(cwd: &str, cmd: &str) -> Option<String> {
     Some(id.to_string())
 }
 
+/// Los ids de TODOS los panes vivos, sean de Claude o no.
+///
+/// Esta es la lista buena para decidir si una asignacion del registro sigue
+/// viva, y `list_claude_panes` NO lo es: esa filtra por la marca del titulo, que
+/// un pane puede no tener todavia (o nunca). MEDIDO: un pane con `claude` real
+/// dentro, parado en el prompt de confianza del proyecto, mantuvo el titulo
+/// heredado del shell durante mas de 20 segundos sin pintar marca. Podar contra
+/// la lista filtrada daba ese pane por muerto y borraba su asignacion, con lo
+/// que la story perdia su pane y arrancarla de nuevo abria un segundo pane sobre
+/// el mismo worktree.
+///
+/// Dicho de otro modo: la marca del titulo responde a "que esta haciendo", no a
+/// "existe". Para lo segundo se pregunta por existencia.
+pub fn list_pane_ids() -> Vec<String> {
+    match tmux(&["list-panes", "-a", "-F", "#{pane_id}"]) {
+        Some(out) => out
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 /// Si un pane existe ahora mismo. Se pregunta por su id, no por la lista de
 /// panes de Claude: un pane recien abierto puede no tener aun el titulo por el
 /// que `list_claude_panes` lo reconoceria.
 pub fn pane_exists(pane_id: &str) -> bool {
-    match tmux(&["list-panes", "-a", "-F", "#{pane_id}"]) {
-        Some(out) => out.lines().any(|l| l.trim() == pane_id),
-        None => false,
-    }
+    list_pane_ids().iter().any(|id| id == pane_id)
 }
 
 /// Copia al portapapeles. En esta VM no hay X11, asi que la via real es OSC52

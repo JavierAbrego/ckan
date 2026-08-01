@@ -416,6 +416,33 @@ mod tests {
     }
 
     #[test]
+    fn a_live_pane_survives_pruning_even_if_it_does_not_look_like_claude() {
+        // El fallo que blinda este test: se podaba contra `list_claude_panes`,
+        // que filtra por la marca del titulo. Un pane recien abierto (o uno
+        // parado en un prompt) todavia no la tiene, asi que se daba por muerto y
+        // su asignacion desaparecia: la story volvia a "sin pane" y arrancarla
+        // otra vez abria un segundo pane sobre el mismo worktree.
+        //
+        // La lista que se le pasa a `prune` tiene que ser la de panes que
+        // EXISTEN (`tmux::list_pane_ids`), y la pertenencia se decide por id.
+        // Aqui se representa ese pane sin marca como un id mas de la lista:
+        // sigue vivo, luego su asignacion se queda.
+        let mut a = Assignments::default();
+        a.set(assignment("RM-9", "%160"));
+
+        // Solo los panes marcados como Claude: la asignacion se perderia.
+        let marked_only = vec!["%76".to_string(), "%91".to_string()];
+        let mut wrong = a.clone();
+        assert!(wrong.prune(&marked_only));
+        assert!(wrong.items.is_empty());
+
+        // Todos los panes existentes, incluido el que aun no pinta marca.
+        let all_live = vec!["%76".to_string(), "%91".to_string(), "%160".to_string()];
+        assert!(!a.prune(&all_live));
+        assert_eq!(a.for_story("RM-9").map(|x| x.pane_id.as_str()), Some("%160"));
+    }
+
+    #[test]
     fn nothing_changes_when_every_pane_is_still_alive() {
         // Importa porque el fichero solo se reescribe si hubo cambios: cargar el
         // tablero no tiene por que tocar el disco.
