@@ -80,6 +80,18 @@ const ORPHAN_TAIL: &str = " restarts";
 /// aqui indefinidamente, y "starting" estaria mintiendo todo ese rato.
 const SILENT_MARK: &str = "· session open";
 
+/// Marca de una story YA PUBLICADA: hay Pull Request abierto.
+///
+/// Vive aqui con las otras porque su longitud es el mismo supuesto fragil: tiene
+/// que caber en la seccion mas estrecha (23 columnas de texto a 80x24), y este
+/// texto mide 12 — con `⟳ ` delante son 14, que siguen cabiendo.
+///
+/// Dice "PR open" y no "published" ni "in review": lo que consta es que el Pull
+/// Request se abrio. Que la tarjeta llegara a In Review es otra cosa —puede haber
+/// fallado, y el proyecto puede no tener estado de revision— y afirmarlo aqui
+/// seria un aviso que miente.
+const PUBLISHED_MARK: &str = "⇧ PR open";
+
 /// Ancho de la seccion mas estrecha que llega a dibujarse, en columnas.
 ///
 /// A 80x24, que es el minimo que soportamos y el tamano tipico de un pane de
@@ -940,6 +952,23 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
         ));
         return out;
     }
+    // La marca de publicada va DESPUES del bloqueo y antes del estado del pane.
+    // El orden importa y es deliberado: un bloqueo es lo que te pide algo AHORA,
+    // asi que gana; pero "hay PR abierto" gana al estado del pane, porque el pane
+    // de una story publicada suele estar parado o cerrado y `✳ waiting for you`
+    // o `· no pane` taparian la unica noticia que la tarjeta tiene que dar.
+    //
+    // Se resuelve por ID contra el registro (ver `published_here`), no por la
+    // marca del titulo.
+    if published_here(app, key) {
+        out.push(Span::styled(
+            PUBLISHED_MARK,
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+        return out;
+    }
     match app.pane_for_story(key) {
         StoryPane::Marked(p) if p.state == State::Working => {
             out.push(Span::styled(
@@ -1041,6 +1070,32 @@ fn blocked_here(app: &App, key: &str) -> bool {
             Source::Tmux => false,
         },
         StoryPane::None => false,
+    }
+}
+
+/// Si la story ya tiene Pull Request abierto.
+///
+/// Misma forma que `continuous_here` y `blocked_here` —la pregunta es la misma,
+/// "que dice el registro del pane de esta story"— y la EXISTENCIA se decide POR
+/// ID contra el registro, nunca por la marca del titulo. Es la regla que ya costo
+/// cuatro fallos distintos en este goal.
+///
+/// `None` SI entra, y ahi esta la diferencia deliberada con `blocked_here`: una
+/// story publicada es justo la que MAS probable tiene el pane cerrado, porque la
+/// sesion termino su trabajo y el usuario cerro el pane. Si el badge se rindiera
+/// con `StoryPane::None`, desapareceria en el caso mas frecuente — y entonces no
+/// seria un rastro durable de nada. En `blocked_here` el criterio contrario es
+/// correcto por lo contrario: un pane que ya no existe no puede necesitarte.
+fn published_here(app: &App, key: &str) -> bool {
+    match app.pane_for_story(key) {
+        StoryPane::Marked(p) => app.store.is_published(&p.id),
+        StoryPane::Silent | StoryPane::None => match &app.source {
+            Source::Jira(j) => j
+                .assignments
+                .for_story(key)
+                .is_some_and(|a| app.store.is_published(&a.pane_id)),
+            Source::Tmux => false,
+        },
     }
 }
 
@@ -1233,6 +1288,14 @@ const JIRA_HELP: &str = "\
    card already in progress the same case reads
    'no pane · s restarts' in yellow, because there it is
    not the normal start but a session that went away.
+
+   A card whose story was published reads ⇧ PR open, and
+   keeps saying it after the pane is gone: the status bar
+   is overwritten on the next refresh, so the card is the
+   only lasting trace that the pull request exists. It says
+   'PR open' and not 'in review' because what is certain is
+   the pull request; the card may have failed to move.
+   Pressing c on that session clears the mark.
 
    The pane of a story is looked up in the registry ckan
    writes when it opens it, so it is exact. For panes you
@@ -2061,6 +2124,62 @@ mod tests {
     }
 
     #[test]
+    fn a_published_story_is_told_apart_from_one_still_in_progress() {
+        // EL DEFECTO: `pane_mark` tenia marca para `⟳`, `⚑ needs you`,
+        // `⏳ working`, `✳ waiting for you`, `· session open` y `· no pane`, y
+        // NINGUNA para publicada. Una story con su Pull Request abierto se veia
+        // exactamente igual que una en curso.
+        //
+        // Es la leccion de T11 sin aplicar: la barra de estado se sobrescribe en
+        // el siguiente refresco, asi que el badge es el unico rastro que dura.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_published("%260");
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains("PR open"),
+            "una story publicada tiene que distinguirse en el tablero:\n{}",
+            screen
+        );
+
+        // Y el caso que MAS importa: el pane ya no existe, que es lo normal
+        // cuando la sesion termino y el usuario lo cerro. Si el badge se rindiera
+        // aqui, desapareceria justo en el desenlace mas frecuente.
+        let mut dead = board_with_assigned_pane("%260", false);
+        dead.panes.clear();
+        dead.store.set_published("%260");
+        let screen = render_board(&dead, 80, 24);
+        assert!(
+            screen.contains("PR open"),
+            "el badge no puede depender de que el pane siga vivo:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn a_story_with_no_pull_request_never_shows_the_published_badge() {
+        // LA SONDA DE CONTROL: sin ella, un `published_here` que dijera que si a
+        // todo pasaria el test de arriba y marcaria como publicada cualquier
+        // story. Decir "hay PR" sin haberlo es la peor version de un aviso que
+        // miente.
+        let marked = render_board(&board_with_assigned_pane("%260", true), 80, 24);
+        assert!(!marked.contains("PR open"), "{}", marked);
+        let silent = render_board(&board_with_assigned_pane("%260", false), 80, 24);
+        assert!(!silent.contains("PR open"), "{}", silent);
+
+        // Y el flag es de ESE pane, no de cualquiera: anotando otro id, esta
+        // tarjeta sigue sin badge. Es lo que comprueba que se resuelve POR ID
+        // contra el registro y no por la marca del titulo.
+        let mut other = board_with_assigned_pane("%260", true);
+        other.store.set_published("%999");
+        let screen = render_board(&other, 80, 24);
+        assert!(
+            !screen.contains("PR open"),
+            "el badge tiene que resolverse por id, no pintarse a cualquiera:\n{}",
+            screen
+        );
+    }
+
+    #[test]
     fn a_flagged_card_whose_pane_died_asks_to_start_it_again() {
         // El pane muerto NO lleva badge: no puede necesitar nada de nadie, y lo
         // que la tarjeta tiene que decir es como re-arrancarlo. Es la unica
@@ -2528,6 +2647,28 @@ mod tests {
             "el badge mide {} columnas y solo caben {}",
             columns("⚑ needs you"),
             budget
+        );
+    }
+
+    #[test]
+    fn the_published_badge_fits_in_the_narrowest_section() {
+        // Mismo sitio de la tarjeta y mismo presupuesto que los demas. Se mide
+        // CON el prefijo `⟳ ` delante, que es el peor caso real: una story puede
+        // tener el modo continuous activo y estar publicada a la vez, y es el
+        // unico badge que convive con ese prefijo (el de bloqueo tambien, y por
+        // eso este test existe con la misma forma).
+        //
+        // La anchura la mide el RENDERIZADOR: `⇧` es de anchura ambigua y
+        // contarlo como caracter podria dar un numero distinto del que ratatui
+        // usa al dibujar.
+        let budget = NARROWEST_SECTION - 2;
+        let worst = format!("⟳ {}", PUBLISHED_MARK);
+        assert!(
+            columns(&worst) <= budget,
+            "el badge con el prefijo mide {} columnas y solo caben {}: {}",
+            columns(&worst),
+            budget,
+            worst
         );
     }
 

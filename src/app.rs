@@ -664,6 +664,15 @@ impl App {
         for fin in &finished {
             done.push(self.publish_done(fin, follow));
         }
+        // SEGUNDO `persist()`, despues de publicar. El de arriba corre ANTES de
+        // hablar por red y no puede llevarse la marca de "publicada", que solo se
+        // sabe al volver de `publish_story`. Sin esto el badge duraba hasta el
+        // siguiente arranque y desaparecia, que es justo lo contrario de un rastro
+        // durable. Solo cuando hubo algo que publicar: un refresco sin eventos no
+        // tiene por que escribir en disco.
+        if !finished.is_empty() {
+            self.persist();
+        }
         if let Some(msg) = refresh_summary(&done, &published) {
             self.status = msg;
         }
@@ -729,9 +738,21 @@ impl App {
         // fallo.
         if let Ok(p) = &out {
             self.land_card(&key, p.moved_to.as_deref(), follow);
+            // La marca DURABLE de que esta story ya tiene Pull Request. La barra
+            // de estado se sobrescribe en el siguiente refresco, asi que sin esto
+            // una story publicada se veia en el tablero igual que una en curso.
+            // Solo en el camino de exito: marcarla tambien al fallar seria pintar
+            // como publicada una que no lo esta.
+            self.store.set_published(&f.pane_id);
         }
+        // El DESENLACE viaja con el `Kind`, no se descarta. Antes esto era
+        // `Kind::Story(key)` en las dos ramas —el `Result` se miraba solo para la
+        // tarjeta— y el agregado contaba las fallidas como publicadas.
         Published {
-            kind: Kind::Story(key),
+            kind: Kind::Story {
+                key,
+                ok: out.is_ok(),
+            },
             msg,
         }
     }
@@ -842,7 +863,13 @@ impl App {
         let msg = block_summary(&key, b, &moved);
         self.land_card(&key, moved.moved_to.as_deref(), follow);
         Published {
-            kind: Kind::Story(key),
+            // `ok: true` SIEMPRE, y no es un descuido: un bloqueo publicado es un
+            // bloqueo publicado. `block_story` no devuelve `Result` porque sus
+            // desenlaces parciales —tarjeta sin mover, comentario sin escribir—
+            // no anulan la operacion y ya los cuenta `block_summary` uno por uno.
+            // El `ok` existe para los `Done`, donde publicar SI puede fallar
+            // entero y quedarse sin PR.
+            kind: Kind::Story { key, ok: true },
             msg,
         }
     }
@@ -1573,6 +1600,12 @@ impl App {
             // nada mas encenderlo.
             tmux::clear_signal(&self.state, &id);
             self.cont_armed.insert(id.clone(), true);
+            // La marca de "publicada" se retira al volver a poner la sesion a
+            // trabajar: mismo criterio que el aviso de bloqueo, porque un aviso
+            // local solo vale mientras el hecho que lo motivo siga siendo cierto.
+            // Con la sesion otra vez en marcha, "esta publicada y esperando
+            // revision" ya no describe lo que pasa.
+            self.store.clear_published(&id);
             self.status = format!("continuous ON · {} — I'll keep it going", loc);
             // Y la tarjeta vuelve al estado de trabajo. Es lo que cierra la
             // simetria: bloquear la mueve, asi que desbloquear la mueve. Solo
@@ -1965,6 +1998,14 @@ struct Finished {
 /// busca. Lo accionable —que la tarjeta no se movio, o que el comentario no se
 /// escribio— va delante y no se recorta nunca.
 ///
+/// ESA JUSTIFICACION SOLO VALE CUANDO EL COMENTARIO SE ESCRIBIO, y por eso el
+/// caso contrario esta acotado: si el POST no entro, la url NO esta en la
+/// tarjeta y la pantalla es el unico sitio donde queda el Pull Request. Ahi la
+/// clausula de apertura lleva su numero (`PR #1234`, ver `pr_number`), porque un
+/// dato que es el UNICO rastro deja de ser prescindible. La premisa de arriba
+/// seria falsa en ese desenlace, y el propio mensaje lo sabe: dice `NOT
+/// commented`.
+///
 /// El camino de ERROR es la excepcion y ahi el mensaje del fallo va entero: si
 /// no hay Pull Request no hay url que ensenar, y cada variante de `PublishError`
 /// ya dice QUE SE HIZO y QUE NO (si la rama se empujo, si la tarjeta se movio).
@@ -1993,17 +2034,27 @@ fn done_summary(key: &str, out: &Result<orchestrator::Published, orchestrator::P
     // dice la clausula siguiente, y un PR sin la rama empujada no existe. Si el
     // push falla, la publicacion no llega hasta aqui — lo cuenta `PublishError`,
     // que ahi si tiene la linea entera para el.
-    let mut msg = format!(
-        "{} · {}",
-        key,
-        if p.reused_pr {
+    // Si el comentario NO se escribio, la url no esta en la tarjeta y la pantalla
+    // es el UNICO sitio donde queda el Pull Request. Ahi la clausula de apertura
+    // lleva su NUMERO (`PR #1234`) en vez de un "PR opened" que no permite
+    // llegar a el: un dato que es el unico rastro deja de ser prescindible, y el
+    // doc-comment de arriba justificaba sacrificar la url diciendo que "tambien
+    // queda escrita en el comentario" — en este desenlace esa premisa es FALSA, y
+    // el propio mensaje lo sabe porque dice `NOT commented`.
+    //
+    // MEDIDO: la url entera no cabe (el caso `NOT commented` mide 80 columnas
+    // antes de anadirla), pero el numero si.
+    let lost = p.comment_failed.is_some();
+    let opening = match (lost, pr_number(&p.url)) {
+        (true, Some(n)) => n,
+        _ if p.reused_pr => {
             // "opened" seria falso: el PR ya estaba, y decirlo mandaria al
             // usuario a buscar uno nuevo en GitHub.
-            "PR exists"
-        } else {
-            "PR opened"
+            "PR exists".to_string()
         }
-    );
+        _ => "PR opened".to_string(),
+    };
+    let mut msg = format!("{} · {}", key, opening);
     match &p.moved_to {
         Some(to) => msg.push_str(&format!(" · card moved to {}", to)),
         // Frase corta y de tamano fijo, igual que en `block_summary`: el texto
@@ -2020,7 +2071,15 @@ fn done_summary(key: &str, out: &Result<orchestrator::Published, orchestrator::P
         // parentesis dejaban el peor caso en 79 columnas para 78 de barra — lo
         // que se caia era la ultima letra de "check token", la parte accionable.
         // Dos puntos dicen lo mismo en dos columnas menos.
+        //
+        // Cuando ADEMAS se perdio el comentario, la causa se acorta a "no review":
+        // MEDIDO, con la frase entera y el numero del PR delante el peor caso se
+        // iba a 83 columnas y se caia "check token". De las dos cosas que dice la
+        // clausula, la que el usuario necesita es que la tarjeta no se movio; el
+        // matiz de por que cabe en dos palabras.
+        None if p.no_review_state && lost => msg.push_str(" · not moved: no review"),
         None if p.no_review_state => msg.push_str(" · not moved: no review state"),
+        None if lost => msg.push_str(" · NOT moved"),
         None => msg.push_str(" · NOT moved (move failed)"),
     }
     match &p.comment_failed {
@@ -2036,6 +2095,25 @@ fn done_summary(key: &str, out: &Result<orchestrator::Published, orchestrator::P
         }
     }
     msg
+}
+
+/// El Pull Request en corto: `PR #1234`, sacado del final de su url.
+///
+/// Existe para el desenlace en que el comentario NO se escribio. Ahi la url no
+/// esta en la tarjeta —el mensaje mismo lo dice— asi que la pantalla es el UNICO
+/// sitio donde queda, y la regla de que el campo libre se sacrifica primero deja
+/// de valer: un dato que es el unico rastro que queda no es prescindible.
+///
+/// La url entera no cabe (MEDIDO: el desenlace con `NOT commented` mide 80-83
+/// columnas ANTES de anadirla), pero el NUMERO si, y con el numero se llega al
+/// Pull Request. Es el minimo que permite recuperarlo.
+///
+/// `None` si la url no acaba en un numero: inventarse un `#0` seria mandar al
+/// usuario a un PR que no existe. Ahi el mensaje se queda como estaba.
+fn pr_number(url: &str) -> Option<String> {
+    let last = url.trim_end_matches('/').rsplit('/').next()?;
+    (!last.is_empty() && last.chars().all(|c| c.is_ascii_digit()))
+        .then(|| format!("PR #{}", last))
 }
 
 /// Que contarle al usuario cuando una sesion se declara bloqueada.
@@ -2137,7 +2215,20 @@ struct Published {
 enum Kind {
     /// Habia tarjeta: se movio (o se intento) y se comento. Lleva la clave para
     /// que el agregado pueda nombrarla.
-    Story(String),
+    ///
+    /// `ok` dice si la operacion SALIO BIEN, y no es un adorno: sin el, el
+    /// agregado contaba como "published" las stories que habian FALLADO. El
+    /// `Result` de `publish_story` se descartaba para el recuento, asi que dos
+    /// sesiones —una que publico y otra que murio con el worktree sucio— se
+    /// anunciaban como `2 published`. Y lo que lo agrava es que la senal SE
+    /// CONSUME al leerla: el mensaje detallado del fallo se destruye y no vuelve
+    /// nunca, con lo que no quedaba ni un rastro de por que no habia PR.
+    ///
+    /// Contar como exito lo que fallo es la version agregada de decir "hecho" sin
+    /// haberlo hecho. En los bloqueos `ok` es siempre `true`: un bloqueo
+    /// publicado es un bloqueo publicado, y sus desenlaces parciales (tarjeta sin
+    /// mover, comentario sin escribir) ya los cuenta `block_summary`.
+    Story { key: String, ok: bool },
     /// Tablero de Jira, pane sin asignacion: no habia clave a la que comentar.
     NoStory,
     /// Tablero de tmux: no hay Jira en esta vista, asi que no hay nada que
@@ -2227,7 +2318,7 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
             let mut no_jira = 0usize;
             for p in published {
                 match &p.kind {
-                    Kind::Story(k) => keys.push(k),
+                    Kind::Story { key, .. } => keys.push(key),
                     Kind::NoStory => orphans += 1,
                     Kind::NoJira => no_jira += 1,
                 }
@@ -2243,10 +2334,18 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
             // donde ya se cuentan los panes sin story: la clausula que se escribe
             // con ellos ("no story registered", "nothing written to Jira") vale
             // palabra por palabra para un `Done` sin asignacion.
+            //
+            // Y se separan las que PUBLICARON de las que FALLARON. Contarlas
+            // juntas era el mismo defecto una capa mas arriba: `2 published` con
+            // una story que murio con el worktree sucio y sin PR ninguno. El
+            // mensaje detallado del fallo no sobrevive —la senal se consume al
+            // leerla—, asi que si esta linea no lo dice no lo dice nadie.
             let mut done_keys = 0usize;
+            let mut failed = 0usize;
             for p in finished {
                 match &p.kind {
-                    Kind::Story(_) => done_keys += 1,
+                    Kind::Story { ok: true, .. } => done_keys += 1,
+                    Kind::Story { ok: false, .. } => failed += 1,
                     Kind::NoStory => orphans += 1,
                     Kind::NoJira => no_jira += 1,
                 }
@@ -2261,6 +2360,18 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
             let mut head = String::new();
             if done_keys > 0 {
                 head.push_str(&format!("{} published", done_keys));
+            }
+            // Las que FALLARON van pegadas a las que salieron bien y son tan de
+            // tamano fijo como ellas: es la mitad de la noticia que faltaba. El
+            // verbo es "failed" y no un "not published" porque lo que hay que
+            // mirar no es la ausencia de PR sino la tarjeta, que sigue en In
+            // Progress. Sin esta clausula, `1 published` de dos stories dejaba al
+            // usuario creyendo que las dos habian llegado a GitHub.
+            if failed > 0 {
+                if !head.is_empty() {
+                    head.push_str(" · ");
+                }
+                head.push_str(&format!("{} FAILED", failed));
             }
             // Los bloqueos de tmux se cuentan como panes, sin hablar de Jira: en
             // esa vista no hay tarjetas ni comentarios que echar en falta.
@@ -3173,7 +3284,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
     fn published(key: &str) -> Published {
         Published {
-            kind: Kind::Story(key.into()),
+            kind: Kind::Story {
+                key: key.into(),
+                ok: true,
+            },
             msg: format!("{} blocked · 0:2.1 · card moved to Blocked · commented · falta algo", key),
         }
     }
@@ -3185,11 +3299,32 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// `done_summary` produce en el caso bueno.
     fn done_pub(key: &str) -> Published {
         Published {
-            kind: Kind::Story(key.into()),
+            kind: Kind::Story {
+                key: key.into(),
+                ok: true,
+            },
             msg: format!(
                 "{} · PR opened · card moved to In Review · commented · \
                  https://github.com/me/repo/pull/1",
                 key
+            ),
+        }
+    }
+
+    /// Una story cuya publicacion FALLO: hay tarjeta, pero no hay Pull Request y
+    /// la tarjeta sigue donde estaba. Su mensaje es el que `done_summary` produce
+    /// en el camino de error.
+    fn done_failed(key: &str) -> Published {
+        Published {
+            kind: Kind::Story {
+                key: key.into(),
+                ok: false,
+            },
+            msg: format!(
+                "{} · nothing published · commit your changes, then signal done · \
+                 /home/me/repo-{}",
+                key,
+                key.to_lowercase()
             ),
         }
     }
@@ -3267,7 +3402,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         {
             assert!(
                 many.iter()
-                    .any(|p| matches!(&p.kind, Kind::Story(s) if s == k)),
+                    .any(|p| matches!(&p.kind, Kind::Story { key, .. } if key == k)),
                 "clave partida: {:?} en {}",
                 k,
                 msg
@@ -3474,6 +3609,49 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         assert!(!msg.contains("2 published"), "el huerfano no publico: {}", msg);
         assert!(msg.contains("no story registered"), "{}", msg);
         assert!(msg.chars().count() <= 78, "{}: {}", msg.chars().count(), msg);
+    }
+
+    #[test]
+    fn a_done_whose_publish_failed_is_never_counted_as_published() {
+        // LA HERMANA de `a_done_with_no_story_is_never_counted_as_published`, y la
+        // que faltaba: alli se tapo la rama HUERFANA (un `Done` sin tarjeta) y se
+        // dejo desnuda la que SI tiene tarjeta y FALLA. Es el mismo patron de "la
+        // instancia, no la clase" que ya costo rondas en T11 y T18.
+        //
+        // REPRODUCIDO antes del arreglo: dos sesiones, una publica y otra muere
+        // con el worktree sucio, y el usuario leia `2 published · see the cards`.
+        // No hay PR, la tarjeta sigue en In Progress y —como la senal se consume
+        // al leerla— el mensaje detallado del fallo se destruye y no vuelve nunca.
+        // O sea que ese recuento era el UNICO rastro, y mentia.
+        let msg = refresh_summary(&[done_pub("VT-9"), done_failed("VT-8")], &[])
+            .expect("dos eventos avisan");
+        assert!(msg.contains("1 published"), "solo una publico: {}", msg);
+        assert!(
+            !msg.contains("2 published"),
+            "contar como publicada la que fallo es decir 'hecho' sin haberlo \
+             hecho, en su version agregada: {}",
+            msg
+        );
+        // Y el fallo se DICE: callarlo dejaria al usuario esperando un PR que no
+        // existe, sin nada en pantalla que lo explique.
+        assert!(
+            msg.contains("1 FAILED"),
+            "el fallo tiene que aparecer en el agregado: {}",
+            msg
+        );
+        assert!(msg.chars().count() <= STATUS_COLS, "{}: {}", msg.chars().count(), msg);
+
+        // Las DOS fallidas: no queda ninguna que publicara, asi que no puede
+        // aparecer ningun "published".
+        let both = refresh_summary(&[done_failed("VT-9"), done_failed("VT-8")], &[])
+            .expect("dos eventos avisan");
+        assert!(both.contains("2 FAILED"), "{}", both);
+        assert!(
+            !both.contains("published"),
+            "ninguna publico: {}",
+            both
+        );
+        assert!(both.chars().count() <= STATUS_COLS, "{}: {}", both.chars().count(), both);
     }
 
     #[test]
@@ -5207,6 +5385,26 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
              'pr create') echo https://github.com/me/repo/pull/8; exit 0;;\n\
              esac\nexit 0",
         ),
+        // Falla MIENTRAS exista el fichero `.gh-broken` DEL WORKTREE, y funciona
+        // en cuanto se borra. Es lo que permite medir un REINTENTO de verdad: el
+        // usuario "arregla `gh`" entre la primera senal y la segunda.
+        //
+        // El estado va en un fichero JUNTO al worktree —`gh` se ejecuta con
+        // `current_dir` puesto dentro, asi que `../.gh-broken` es estable— y no en
+        // una variable de entorno: la suite corre en HILOS del mismo proceso, asi
+        // que una variable la verian todos los tests a la vez. Y FUERA del
+        // worktree, no dentro: un fichero sin commitear lo ensuciaria y la
+        // publicacion abortaria antes de llegar a `gh`.
+        (
+            "gh-e2e-broken-then-fixed",
+            "if [ -f ../.gh-broken ]; then\n\
+             echo 'GraphQL: something went wrong' >&2; exit 1\n\
+             fi\n\
+             case \"$1 $2\" in\n\
+             'pr view') echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create') echo https://github.com/me/repo/pull/77; exit 0;;\n\
+             esac\nexit 0",
+        ),
     ];
 
     /// Un Jira que acepta la transicion a `In Review` y el comentario. Devuelve
@@ -5496,15 +5694,122 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             a.status
         );
         assert!(
-            a.status.contains("was pushed"),
+            a.status.contains("branch pushed"),
             "y que la rama si se subio: {}",
             a.status
         );
+        // Que la tarjeta no se movio ya se comprobo ARRIBA contra el tablero y
+        // contra los POST a Jira, que es medirlo por el EFECTO y no por el texto.
+        // El mensaje ya no lo enuncia: todas las variantes de `PublishError` lo
+        // garantizan y decirlo solo aqui costaba las columnas de la instruccion.
+        //
+        // Lo que si tiene que traer es COMO REINTENTAR. El fallo consume la senal
+        // y apaga el modo continuous, asi que un `done` nuevo no lo lee nadie y
+        // pulsar `c` a secas borra la senal recien escrita: sin esta frase el
+        // usuario tiene que adivinar la secuencia.
         assert!(
-            a.status.contains("card NOT moved"),
-            "y que la tarjeta no se movio: {}",
+            a.status.contains("press c, then signal done"),
+            "un fallo sin instruccion deja al usuario adivinando: {}",
             a.status
         );
+        // Y tiene que VERSE dentro de la barra, no solo estar en la cadena: el
+        // error de `gh` que va detras es el campo de longitud libre y se corta por
+        // diseno, pero la instruccion no puede irse con el.
+        let visible: String = a.status.chars().take(STATUS_COLS).collect();
+        assert!(
+            visible.contains("press c, then signal done"),
+            "la instruccion cae fuera de las {} columnas: {}",
+            STATUS_COLS,
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn following_the_retry_instruction_after_a_failure_actually_publishes() {
+        // EL DEFECTO, MEDIDO paso a paso antes del arreglo:
+        //  1. Falla el PR -> `drive_continuous` consume la senal y APAGA el modo.
+        //  2. El usuario arregla `gh` y escribe `done` otra vez -> no pasa nada,
+        //     porque nadie lee el fichero con el modo apagado.
+        //  3. Pulsa `c` creyendo re-armar -> `toggle_continuous` llama a
+        //     `clear_signal` y BORRA la senal que acaba de escribir.
+        // O sea que el gesto natural no reintenta, y el mensaje no decia nada.
+        //
+        // Esto MIDE que la secuencia que el mensaje ahora dice —`c` y DESPUES
+        // `done`— publica de verdad. No comprueba el texto: comprueba el EFECTO.
+        let Some((repo, bare)) = scratch_repo_with_remote("e2e-retry") else {
+            return;
+        };
+        // `gh` roto: el fichero que hace fallar al script vive en el worktree.
+        let broken = repo.parent().unwrap_or(&repo).join(".gh-broken");
+        std::fs::write(&broken, "x").expect("el test necesita romper gh");
+
+        let (base, seen) = a_jira_that_reviews();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-e2e-broken-then-fixed"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        // El pane de la sesion, VIVO: la tecla `c` solo actua sobre un pane que
+        // existe, y el reintento pasa por ella. Sin esto el test mediria el caso
+        // "no hay sesion", que es otro.
+        a.panes = vec![crate::tmux::Pane {
+            id: "%88001".into(),
+            loc: "0:1.0".into(),
+            window: "RM-9".into(),
+            title: "RM-9 ✳".into(),
+            state: crate::tmux::State::Waiting,
+        }];
+
+        // 1. Primera senal: falla.
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+        assert!(a.status.contains("PR NOT created"), "{}", a.status);
+        assert_eq!(
+            a.cards_in(0, Col::InProgress),
+            1,
+            "sin PR la tarjeta no se mueve: {}",
+            a.status
+        );
+        // Y el modo quedo APAGADO, que es la mitad del problema.
+        assert!(
+            !a.store.is_continuous("%88001"),
+            "el fallo apaga el modo continuous"
+        );
+
+        // 2. El usuario arregla `gh`.
+        std::fs::remove_file(&broken).expect("el test arregla gh");
+
+        // 3. Y SIGUE LA INSTRUCCION DEL MENSAJE: primero `c`, luego `done`.
+        a.select_story("RM-9");
+        a.toggle_continuous();
+        assert!(
+            a.store.is_continuous("%88001"),
+            "la tecla c tiene que re-armar el modo: {}",
+            a.status
+        );
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+
+        // 4. EL EFECTO: esta vez SI se publico. La rama llego al remoto y la
+        // tarjeta aterrizo en revision.
+        assert!(
+            commits_in_bare(&bare, "feat/rm-9").is_some(),
+            "el reintento tiene que empujar la rama: {}",
+            a.status
+        );
+        assert_eq!(
+            a.cards_in(0, Col::Waiting),
+            1,
+            "el reintento tiene que mover la tarjeta a revision: {}",
+            a.status
+        );
+        // Y el comentario con la url llego a Jira: un 2xx no prueba un efecto,
+        // asi que se LEE lo que el servidor recibio.
+        let reqs = seen.lock().expect("el registro del servidor").clone();
+        let comment = reqs
+            .iter()
+            .find(|r| r.starts_with("POST") && r.contains("/comment"))
+            .unwrap_or_else(|| panic!("el reintento tiene que comentar: {:?}", reqs));
+        assert!(comment.contains("pull/77"), "{}", comment);
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
@@ -5542,16 +5847,20 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
         assert_eq!(a.cards_in(0, Col::InProgress), 1, "{}", a.status);
         assert!(
-            a.status.contains("uncommitted changes"),
-            "el aviso tiene que nombrar el motivo: {}",
+            a.status.contains("nothing published"),
+            "el aviso tiene que dar el veredicto: {}",
             a.status
         );
         // Y decir QUE HACER. No cabe ademas un "ckan does not commit for you"
         // —MEDIDO, se iba a 86 columnas y se caia justo esta parte—, y de las
         // dos frases la que el usuario necesita es la que le dice el siguiente
         // paso: quien commitea se deduce de que se lo estan pidiendo a el.
+        //
+        // El motivo viaja DENTRO de la instruccion ("commit your changes") en vez
+        // de enunciarse aparte: con las dos cosas por separado el mensaje se iba a
+        // 85 columnas con una clave larga y se comia su propia instruccion.
         assert!(
-            a.status.contains("commit and signal done again"),
+            a.status.contains("commit your changes, then signal done"),
             "y decir que hacer a continuacion: {}",
             a.status
         );
@@ -5710,6 +6019,117 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             a.status.chars().count(),
             a.status
         );
+    }
+
+    #[test]
+    fn a_pull_request_nobody_commented_still_leaves_a_way_to_reach_it() {
+        // EL DESENLACE MEDIDO: el PR EXISTE, la tarjeta esta movida o no, y el
+        // comentario NO se escribio. La url no esta en Jira —el propio mensaje lo
+        // dice— asi que la pantalla es el UNICO sitio donde queda, y un `r` la
+        // borra. El doc-comment de `done_summary` justifica sacrificar la url
+        // diciendo que "tambien queda escrita en el comentario": en ESTE
+        // desenlace esa premisa es falsa.
+        //
+        // Antes del arreglo el mensaje media 80 columnas, se cortaba en "check
+        // toke" y no traia NI la url NI el numero: el Pull Request quedaba sin
+        // rastro en ninguna parte.
+        let msg = done_summary(
+            "PROJECT-1234",
+            &Ok(orchestrator::Published {
+                url: "https://github.com/owner/repository/pull/12345".into(),
+                reused_pr: false,
+                moved_to: None,
+                no_review_state: false,
+                move_failed: Some("boom".into()),
+                comment_failed: Some("x".into()),
+                comment_rejected: true,
+            }),
+        );
+        assert!(
+            msg.contains("PR #12345"),
+            "sin comentario, el numero del PR es el unico rastro que queda: {}",
+            msg
+        );
+        // Y tiene que VERSE: dejarlo en la columna 90 seria no dejarlo.
+        let visible: String = msg.chars().take(STATUS_COLS).collect();
+        assert!(visible.contains("PR #12345"), "{} | {}", visible, msg);
+        assert!(visible.contains("NOT commented"), "{}", msg);
+        assert!(
+            msg.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            msg.chars().count(),
+            msg
+        );
+
+        // La otra causa de no moverse (proyecto sin estado de revision) tiene el
+        // texto mas largo, asi que es el peor caso y tambien tiene que caber.
+        let worst = done_summary(
+            "PROJECT-1234",
+            &Ok(orchestrator::Published {
+                url: "https://github.com/owner/repository/pull/12345".into(),
+                reused_pr: false,
+                moved_to: None,
+                no_review_state: true,
+                move_failed: Some("boom".into()),
+                comment_failed: Some("x".into()),
+                comment_rejected: true,
+            }),
+        );
+        assert!(
+            worst.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            worst.chars().count(),
+            worst
+        );
+        let visible: String = worst.chars().take(STATUS_COLS).collect();
+        assert!(visible.contains("PR #12345"), "{}", worst);
+        assert!(visible.contains("check token"), "{}", worst);
+
+        // SONDA DE CONTROL: cuando el comentario SI se escribio, la url ESTA en
+        // la tarjeta y la linea sigue ensenandola entera al final, como siempre.
+        // Sin esto, cambiar todos los mensajes al numero corto pasaria el test.
+        let ok = done_summary(
+            "PROJECT-1234",
+            &Ok(orchestrator::Published {
+                url: "https://github.com/owner/repository/pull/12345".into(),
+                reused_pr: false,
+                moved_to: Some("In Review".into()),
+                no_review_state: false,
+                move_failed: None,
+                comment_failed: None,
+                comment_rejected: false,
+            }),
+        );
+        assert!(ok.contains("https://github.com"), "{}", ok);
+        assert!(!ok.contains("PR #"), "{}", ok);
+    }
+
+    #[test]
+    fn a_url_without_a_number_never_invents_one() {
+        // `pr_number` devuelve `None` antes que fabricar un `#0`: mandar al
+        // usuario a un Pull Request que no existe seria un aviso que miente.
+        assert_eq!(pr_number("https://github.com/me/repo/pull/12"), Some("PR #12".into()));
+        // Con barra final tambien: `gh` puede imprimirla.
+        assert_eq!(pr_number("https://github.com/me/repo/pull/12/"), Some("PR #12".into()));
+        assert_eq!(pr_number("https://github.com/me/repo/pull/abc"), None);
+        assert_eq!(pr_number("https://github.com/me/repo/pull/"), None);
+        assert_eq!(pr_number(""), None);
+        // Y si no hay numero, el mensaje se queda con la clausula de siempre en
+        // vez de perder la frase entera.
+        let msg = done_summary(
+            "PROJECT-1234",
+            &Ok(orchestrator::Published {
+                url: "https://example.invalid/no-number".into(),
+                reused_pr: false,
+                moved_to: None,
+                no_review_state: false,
+                move_failed: Some("boom".into()),
+                comment_failed: Some("x".into()),
+                comment_rejected: true,
+            }),
+        );
+        assert!(msg.contains("PR opened"), "{}", msg);
+        assert!(msg.contains("NOT commented"), "{}", msg);
     }
 
     #[test]

@@ -68,6 +68,18 @@ pub struct Store {
     /// limpia solo cuando reactivas el modo continuous en ese pane.
     #[serde(default)]
     pub blocked: Vec<String>,
+    /// Panes cuya story ya se PUBLICO: hay Pull Request abierto.
+    ///
+    /// Se guarda por la misma razon que `blocked` y no por otra: la barra de
+    /// estado se sobrescribe en el siguiente refresco, asi que el badge de la
+    /// tarjeta es el UNICO rastro que dura. Sin esto, una story con su PR abierto
+    /// se veia en el tablero exactamente igual que una en curso.
+    ///
+    /// Va por `pane_id` como las otras dos listas para que la marca se resuelva
+    /// POR ID contra el registro —igual que `continuous` y `blocked`— y no por la
+    /// marca del titulo, que dice "que hace" y no "si existe".
+    #[serde(default)]
+    pub published: Vec<String>,
 }
 
 fn default_order() -> Vec<usize> {
@@ -84,6 +96,7 @@ impl Default for Store {
             notes: HashMap::new(),
             continuous: Vec::new(),
             blocked: Vec::new(),
+            published: Vec::new(),
         }
     }
 }
@@ -276,6 +289,30 @@ impl Store {
     /// Retira el aviso de bloqueo (ya lo atendiste).
     pub fn clear_blocked(&mut self, pane_id: &str) {
         self.blocked.retain(|p| p != pane_id);
+    }
+
+    /// Si la story de ese pane ya tiene Pull Request abierto.
+    pub fn is_published(&self, pane_id: &str) -> bool {
+        self.published.iter().any(|p| p == pane_id)
+    }
+
+    /// Anota que la story de ese pane se publico. Idempotente, igual que
+    /// `set_blocked`: una senal repetida no puede duplicar la entrada.
+    pub fn set_published(&mut self, pane_id: &str) {
+        if !self.is_published(pane_id) {
+            self.published.push(pane_id.to_string());
+        }
+    }
+
+    /// Retira la marca de publicada.
+    ///
+    /// Se llama al REACTIVAR el modo continuous sobre ese pane: si el usuario
+    /// vuelve a ponerlo a trabajar, la story ya no esta simplemente "publicada y
+    /// esperando revision" — es el mismo criterio con el que se retira el aviso
+    /// de bloqueo, y por la misma regla: un aviso local solo se retira cuando el
+    /// hecho que lo motivo ha dejado de ser cierto.
+    pub fn clear_published(&mut self, pane_id: &str) {
+        self.published.retain(|p| p != pane_id);
     }
 
     /// Deja lane_order como una permutacion valida de 0..N_LANES.

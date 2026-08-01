@@ -333,12 +333,36 @@ card left in In Progress with a warning only asks you to try again. The message
 says what was done and what was not — including whether the branch made it to
 the remote.
 
+**To retry after a failure, press `c` and then signal done again, in that
+order.** Reading the signal consumes it and switches continuous mode off, so a
+fresh `done` on its own is read by nobody; and pressing `c` re-arms the mode by
+discarding any stale signal, which would throw away a `done` you just wrote.
+The failure message on the status bar says this, so you do not have to remember
+it.
+
+Two failures leave the outcome **unknown** rather than failed: `gh` exiting
+cleanly without printing a URL, and `gh` not answering within 60 seconds (it is
+killed, so a hung `gh` never freezes the board). In both cases a pull request
+may exist, so the message says `PR UNCONFIRMED · check GitHub before retrying`
+instead of claiming there is none — retrying blindly could open a second one.
+
 If your project has no review state, the pull request is created anyway and the
 comment is written; the status bar tells you the card stayed put. No state is
 ever invented, the same rule the blocked flow already follows.
 
 Signalling done twice does not open a second pull request: ckan asks GitHub
 first and reuses the one that is already there.
+
+A published story is marked **`⇧ PR open`** on its card, and stays marked once
+the pane is gone: the status bar is overwritten on the next refresh, so the card
+is the only trace that lasts. It says `PR open` rather than `in review` because
+the pull request is what is certain — the card may have failed to move. Pressing
+`c` on that session clears the mark, since the story is being worked on again.
+
+When several sessions finish in the same refresh the bar aggregates them, and it
+counts what failed apart from what was published: `1 published · 1 FAILED`, never
+`2 published`. The detailed message of a failure is destroyed when its signal is
+consumed, so that count is the only place it is reported.
 
 The base branch is the one your remote calls its default, asked repo by repo
 (`git symbolic-ref refs/remotes/origin/HEAD`). It is not assumed to be `main`.

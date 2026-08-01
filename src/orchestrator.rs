@@ -1301,10 +1301,11 @@ pub enum PublishError {
     /// No se pudo preguntarle a git si el worktree estaba limpio. Se aborta en
     /// vez de dar por bueno lo que no consta: publicar aqui abriria un PR sin
     /// saber si lleva el trabajo dentro.
-    DirtyUnknown {
-        worktree_path: String,
-        source: WorktreeError,
-    },
+    ///
+    /// NO lleva la ruta, por lo mismo que `Pr` no lleva la rama: el mensaje ya no
+    /// la nombra —era un campo de longitud libre EN MEDIO, delante del error de
+    /// git que es lo accionable— y guardarla sin usarla seria un campo que miente.
+    DirtyUnknown { source: WorktreeError },
     /// Fallo el `git push`. No se ha tocado ni GitHub ni Jira.
     Push {
         branch: String,
@@ -1312,11 +1313,11 @@ pub enum PublishError {
     },
     /// Fallo la creacion del Pull Request. La rama SI se empujo —eso ya esta
     /// hecho y se dice—, pero Jira no se ha tocado.
-    Pr {
-        branch: String,
-        pushed: bool,
-        source: GhError,
-    },
+    ///
+    /// NO lleva la rama: el mensaje ya no la nombra (era un segundo campo de
+    /// longitud libre delante del veredicto, ver el `Display`) y guardarla aqui
+    /// solo para no usarla seria un campo que miente sobre lo que se cuenta.
+    Pr { pushed: bool, source: GhError },
 }
 
 /// LO QUE PASO VA DELANTE Y LO DE LONGITUD LIBRE DETRAS, en las cuatro
@@ -1342,40 +1343,99 @@ impl std::fmt::Display for PublishError {
             //
             // La ruta va al final por ser el campo de longitud libre. Lo que se
             // pierde al recortarla es un dato que el usuario tiene delante en su
-            // pane; lo que se salva es "commit and signal done again".
+            // pane.
+            //
+            // El recorte NO es estilo: MEDIDO con las claves reales, la version
+            // anterior —"uncommitted changes · nothing published · commit and
+            // signal done again"— se salia de la barra y SE COMIA SU PROPIA
+            // INSTRUCCION. `VT-104` (la clave real del usuario) media 79 columnas
+            // y perdia la `n` final de "again"; `PROJECT-1234` media 85 y perdia
+            // "done again" entero. Solo cabia con claves de 4 caracteres, y justo
+            // en el borde.
+            //
+            // Este es el UNICO desenlace en que ckan no hizo absolutamente nada,
+            // asi que la instruccion es todo lo que el mensaje aporta: si se
+            // corta, no queda mensaje. Por eso la causa ya no se enuncia dos
+            // veces: "commit your changes" la lleva dentro, y eso libera las
+            // columnas que hacian falta para que la instruccion quepa ENTERA.
+            // MEDIDO: `PROJECT-1234` mide 72 para 78 de barra, con margen y no en
+            // el borde (ver `every_publish_error_fits_the_status_bar`).
             PublishError::Dirty { worktree_path } => write!(
                 f,
-                "uncommitted changes · nothing published · commit and signal done again · {}",
+                "nothing published · commit your changes, then signal done · {}",
                 worktree_path
             ),
-            PublishError::DirtyUnknown {
-                worktree_path,
-                source,
-            } => write!(
-                f,
-                "git did not answer · nothing published · {} · {}",
-                worktree_path, source
-            ),
+            // La RUTA no se interpola aunque la variante la lleve, y es la misma
+            // regla del segundo campo de longitud libre: aqui habia DOS —la ruta y
+            // el error de git— y la ruta iba EN MEDIO, o sea delante del unico
+            // campo que explica que fallo. MEDIDO con la clave real:
+            // `PROJECT-1234 · git did not answer · nothing published ·
+            // /home/me/revolucionmusic.com-project-1234 · …` deja 97 columnas para
+            // 78 y el error de git no se ve entero. El error de `WorktreeError`
+            // ya nombra el comando que fallo, que es lo accionable; la ruta la
+            // tiene el usuario delante en su pane, igual que en `Dirty`.
+            PublishError::DirtyUnknown { source } => {
+                write!(f, "git did not answer · nothing published · {}", source)
+            }
             PublishError::Push { branch, source } => write!(
                 f,
                 "push of {} FAILED · nothing published · {}",
                 branch, source
             ),
-            PublishError::Pr {
-                branch,
-                pushed,
-                source,
-            } => write!(
+            PublishError::Pr { pushed, source } => write!(
                 f,
                 // Se dice si la rama LLEGO o no, porque es lo unico de la
                 // publicacion que SI quedo hecho y decide si hay que volver a
                 // empujar antes de reintentar. Por eso aqui no vale el
                 // "nothing published" de las otras: no seria cierto.
-                "{} · PR NOT created · card NOT moved · {}",
-                if *pushed {
-                    format!("{} was pushed", branch)
+                //
+                // La RAMA ya no se nombra, y es una decision de ANCHO medida: era
+                // un SEGUNDO campo de longitud libre delante del veredicto, el
+                // defecto que este repo ya pago una vez. MEDIDO con las claves
+                // reales, `PROJECT-1234 · feat/project-1234 already on the remote
+                // · PR NOT created · card NOT moved` media 88 columnas para 78
+                // ANTES de anadir nada. No se pierde nada que el usuario necesite:
+                // la rama de una story es `feat/<clave>` y la clave abre la linea.
+                //
+                // "card NOT moved" tampoco se enuncia: TODAS las variantes de
+                // `PublishError` garantizan que la tarjeta no se movio —esta en el
+                // contrato del tipo, ver arriba— y las otras tres ya lo omiten.
+                // Decirlo solo aqui costaba las columnas de la instruccion.
+                //
+                // La INSTRUCCION es lo que se compro con esas columnas, y es la
+                // razon de todo el recorte. MEDIDO paso a paso: al fallar el PR se
+                // consume la senal Y SE APAGA el modo continuous, asi que un `done`
+                // nuevo no lo lee nadie; y pulsar `c` para rearmar borra la senal
+                // recien escrita (`toggle_continuous` -> `clear_signal`). O sea que
+                // el gesto natural del usuario NO reintenta. La secuencia que si
+                // funciona es `c` y DESPUES `done`, y es la que se dice: sin ella
+                // el mensaje contaba que fallo y dejaba al usuario adivinando,
+                // justo al reves que `Dirty`, que si trae instruccion.
+                //
+                // Y el VEREDICTO depende de lo que `gh` deje afirmar. Con un
+                // `PrFailed`/`NoRemote`/`Missing` consta que no hay Pull Request y
+                // se dice entero. Con `NoUrl` o `TimedOut` NO consta: puede haber
+                // un PR huerfano en GitHub, y "PR NOT created" seria una
+                // afirmacion que el propio codigo no se atreve a hacer —`NoUrl`
+                // existe justo porque un codigo de salida no prueba un efecto—.
+                // Ahi el mensaje dice que NO CONSTA y manda a mirarlo, que es lo
+                // unico cierto y ademas lo unico seguro: reintentar a ciegas
+                // podria abrir un segundo PR sobre la misma rama.
+                "{} · {}",
+                if source.pr_is_unconfirmed() {
+                    // Sin la clausula de la rama: lo que urge es no duplicar el
+                    // PR, y "check GitHub" es la instruccion que sustituye al
+                    // "press c, then signal done" de la rama cierta.
+                    "PR UNCONFIRMED · check GitHub before retrying".to_string()
                 } else {
-                    format!("{} already on the remote", branch)
+                    format!(
+                        "PR NOT created · {} · press c, then signal done",
+                        if *pushed {
+                            "branch pushed"
+                        } else {
+                            "branch unchanged"
+                        }
+                    )
                 },
                 source
             ),
@@ -1425,12 +1485,7 @@ pub fn publish_story(
         }
         // No saber si hay cambios NO es saber que no los hay. Un fallo de un
         // comando externo no es un valor de negocio.
-        Err(e) => {
-            return Err(PublishError::DirtyUnknown {
-                worktree_path: path_str,
-                source: e,
-            })
-        }
+        Err(e) => return Err(PublishError::DirtyUnknown { source: e }),
     }
 
     // 2. El push. Es git, asi que lo hace `worktree.rs`: git y GitHub son cosas
@@ -1474,11 +1529,7 @@ pub fn publish_story(
                     &title,
                     &body,
                 )
-                .map_err(|e| PublishError::Pr {
-                    branch: story.branch.to_string(),
-                    pushed,
-                    source: e,
-                })?;
+                .map_err(|e| PublishError::Pr { pushed, source: e })?;
             (url, false)
         }
     };
@@ -2467,7 +2518,7 @@ mod tests {
                 PublishError::Dirty {
                     worktree_path: "/home/me/revolucionmusic.com-vt-70".into(),
                 },
-                "commit and signal done again",
+                "commit your changes, then signal done",
             ),
             (
                 PublishError::Push {
@@ -2482,7 +2533,6 @@ mod tests {
             ),
             (
                 PublishError::Pr {
-                    branch: "feat/vt-70".into(),
                     pushed: true,
                     source: GhError::PrFailed {
                         detail: "GraphQL: Resource not accessible by integration".into(),
@@ -2507,21 +2557,200 @@ mod tests {
         }
     }
 
+    /// Las columnas de la barra de estado. Es el ancho util que `draw_status`
+    /// deja para el texto, el mismo numero que mide `app::STATUS_COLS`.
+    const BAR_COLS: usize = 78;
+
+    /// La clave mas larga con la que se mide. NO es `RM-9`: la clave real del
+    /// usuario es `VT-1xx` y una clave de 4 caracteres hace pasar mensajes que
+    /// con la suya se cortan. `PROJECT-1234` es el caso ancho razonable.
+    const LONG_KEY: &str = "PROJECT-1234";
+
+    #[test]
+    fn every_publish_error_fits_the_status_bar_with_a_long_key() {
+        // EL HUECO QUE ESTE TEST TAPA: el unico test de ancho que habia
+        // (`app::every_publish_message_fits_the_status_bar`) medi­a SOLO el camino
+        // `Ok`. Ninguna variante de `PublishError` tenia test de ancho, y son
+        // justo los mensajes mas largos — y los unicos que traen instruccion.
+        //
+        // El defecto que estaba vivo, MEDIDO: `PROJECT-1234 · uncommitted changes
+        // · nothing published · commit and signal done again` media 85 columnas
+        // para 78, o sea que el aviso del worktree sucio CORTABA SU PROPIA
+        // INSTRUCCION. Con `VT-104`, la clave real, media 79 y se perdia la `n`
+        // final. Un comentario decia que "commit and signal done again" se
+        // salvaba al recortar: no se salvaba, y por eso este test MIDE.
+        //
+        // Se mide la CABECERA: todo lo que va delante del ultimo campo, que es el
+        // de longitud libre (la ruta del worktree, el error de git, el de `gh`) y
+        // puede cortarse por diseno. Lo que NO puede cortarse es el veredicto y la
+        // instruccion, y eso es lo que se comprueba.
+        let cases: Vec<(PublishError, &str)> = vec![
+            (
+                PublishError::Dirty {
+                    worktree_path: "/home/me/revolucionmusic.com-project-1234".into(),
+                },
+                "commit your changes, then signal done",
+            ),
+            (
+                PublishError::DirtyUnknown {
+                    source: WorktreeError::Git {
+                        what: "status --porcelain".into(),
+                        status: Some(128),
+                        stderr: "fatal: not a git repository".into(),
+                    },
+                },
+                "nothing published",
+            ),
+            (
+                PublishError::Push {
+                    branch: "feat/project-1234".into(),
+                    source: WorktreeError::Git {
+                        what: "push origin feat/project-1234:feat/project-1234".into(),
+                        status: Some(1),
+                        stderr: "! [rejected] (fetch first)".into(),
+                    },
+                },
+                "nothing published",
+            ),
+            // Las DOS ramas de `Pr`, porque son dos textos distintos y el largo es
+            // el que dice que la rama no se movio.
+            (
+                PublishError::Pr {
+                    pushed: true,
+                    source: GhError::PrFailed {
+                        detail: "GraphQL: Resource not accessible by integration".into(),
+                    },
+                },
+                "press c, then signal done",
+            ),
+            (
+                PublishError::Pr {
+                    pushed: false,
+                    source: GhError::PrFailed {
+                        detail: "GraphQL: Resource not accessible by integration".into(),
+                    },
+                },
+                "press c, then signal done",
+            ),
+            // Los DOS desenlaces AMBIGUOS. Aqui lo esencial no es "no hay PR"
+            // —que no consta— sino que hay que MIRARLO en GitHub: es el unico
+            // sitio donde el usuario se entera de que puede haber un PR huerfano.
+            // MEDIDO antes del arreglo: el texto de `NoUrl` media 235 columnas y
+            // se perdia entero justo la frase que lo decia.
+            (
+                PublishError::Pr {
+                    pushed: true,
+                    source: GhError::NoUrl {
+                        what: "pr create".into(),
+                        output: "Creating pull request for feat/project-1234 into main".into(),
+                    },
+                },
+                "check GitHub before retrying",
+            ),
+            (
+                PublishError::Pr {
+                    pushed: true,
+                    source: GhError::TimedOut {
+                        what: "pr create --base main --head feat/project-1234".into(),
+                        secs: 60,
+                    },
+                },
+                "check GitHub before retrying",
+            ),
+        ];
+        for (e, must_say) in cases {
+            // La clave delante, que es como lo compone `app::done_summary`.
+            let msg = format!("{} · {}", LONG_KEY, e);
+            assert!(msg.contains(must_say), "falta lo accionable: {}", msg);
+            // La cabecera es todo menos el ultimo campo libre.
+            let head = msg.rsplit_once(" · ").map(|(h, _)| h).unwrap_or(&msg);
+            assert!(
+                head.chars().count() <= BAR_COLS,
+                "{} columnas para {} de barra, se corta lo accionable: {}",
+                head.chars().count(),
+                BAR_COLS,
+                msg
+            );
+            // Y lo accionable tiene que caber DENTRO de esas 78 columnas, no solo
+            // estar en la cadena: un `contains` sobre el mensaje entero pasaria
+            // aunque la instruccion cayera en la columna 90.
+            let visible: String = msg.chars().take(BAR_COLS).collect();
+            assert!(
+                visible.contains(must_say),
+                "lo accionable no se VE en las primeras {} columnas: {}",
+                BAR_COLS,
+                msg
+            );
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_pull_request_is_never_announced_as_not_created() {
+        // `NoUrl` y `TimedOut` son los dos desenlaces en que el estado real es
+        // AMBIGUO: puede haber un Pull Request huerfano en GitHub. Decir "PR NOT
+        // created" ahi es una afirmacion que el propio codigo no se atreve a
+        // hacer —`NoUrl` existe justo porque un codigo de salida no prueba un
+        // efecto—, y un aviso que miente es peor que ningun aviso.
+        for source in [
+            GhError::NoUrl {
+                what: "pr create".into(),
+                output: "Creating pull request".into(),
+            },
+            GhError::TimedOut {
+                what: "pr create".into(),
+                secs: 60,
+            },
+        ] {
+            let msg = PublishError::Pr {
+                pushed: true,
+                source,
+            }
+            .to_string();
+            assert!(
+                !msg.contains("PR NOT created"),
+                "no consta que no exista: {}",
+                msg
+            );
+            assert!(msg.contains("UNCONFIRMED"), "{}", msg);
+            assert!(msg.contains("check GitHub"), "{}", msg);
+            // Y NO manda a reintentar: con un PR que puede existir, un reintento
+            // a ciegas abriria un segundo sobre la misma rama.
+            assert!(
+                !msg.contains("press c, then signal done"),
+                "reintentar a ciegas puede duplicar el PR: {}",
+                msg
+            );
+        }
+
+        // SONDA DE CONTROL: cuando `gh` SI dijo que fallo, el mensaje afirma que
+        // no hay PR y manda a reintentar. Sin esto, una version que dijera
+        // "UNCONFIRMED" a todo pasaria el bucle de arriba.
+        let msg = PublishError::Pr {
+            pushed: true,
+            source: GhError::PrFailed {
+                detail: "GraphQL: something went wrong".into(),
+            },
+        }
+        .to_string();
+        assert!(msg.contains("PR NOT created"), "{}", msg);
+        assert!(msg.contains("press c, then signal done"), "{}", msg);
+        assert!(!msg.contains("UNCONFIRMED"), "{}", msg);
+    }
+
     #[test]
     fn a_publish_failure_never_claims_the_branch_reached_the_remote() {
         // Lo que SI quedo hecho tiene que ser cierto: si el push no llevo nada,
         // decir "was pushed" mandaria al usuario a reintentar el PR sobre una
         // rama que quiza no esta entera en el remoto.
         let e = PublishError::Pr {
-            branch: "feat/vt-70".into(),
             pushed: false,
             source: GhError::PrFailed {
                 detail: "boom".into(),
             },
         };
         let msg = e.to_string();
-        assert!(msg.contains("already on the remote"), "{}", msg);
-        assert!(!msg.contains("was pushed"), "{}", msg);
+        assert!(msg.contains("branch unchanged"), "{}", msg);
+        assert!(!msg.contains("branch pushed"), "{}", msg);
     }
 
     #[test]

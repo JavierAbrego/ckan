@@ -18,11 +18,31 @@
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// El binario de GitHub. Aislado aqui porque es el supuesto sobre el entorno
 /// del usuario: si algun dia se invoca de otra forma, esta es la linea.
 const GH_BIN: &str = "gh";
+
+/// Tope de tiempo para UNA invocacion de `gh`. Es la misma leccion que los
+/// timeouts de `jira.rs` ("Sin esto `ureq` espera indefinidamente"), aplicada a
+/// los procesos: `gh` habla por red y puede quedarse esperando para siempre.
+///
+/// MEDIDO antes de esto: con un `gh pr create` que tardaba 25 s, `drive_continuous`
+/// se bloqueaba 25,02 s con la TUI CONGELADA — ni `q` respondia, porque el bucle
+/// de eventos no vuelve hasta que el refresco termina. Una llamada a un proceso
+/// externo sin timeout cuelga la interfaz.
+///
+/// 60 s y no menos: abrir un Pull Request sube la rama y habla con GitHub, y en
+/// una red lenta puede tardar de verdad. Lo que se corta es el cuelgue
+/// indefinido, no la espera legitima.
+const GH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Cada cuanto se mira si el proceso ya termino. La stdlib no trae
+/// `wait_timeout`, asi que se sondea: 50 ms no se notan al usuario (el refresco
+/// del tablero son 2 s) y no queman CPU esperando.
+const POLL: Duration = Duration::from_millis(50);
 
 /// Como empieza una url de PR que damos por buena.
 ///
@@ -51,6 +71,28 @@ pub enum GhError {
     /// arreglo tampoco es el mismo — aqui no hay un error de GitHub que leer,
     /// hay una salida que no trae lo que deberia traer.
     NoUrl { what: String, output: String },
+    /// `gh` no contesto a tiempo y se le mato. Es su propia variante porque su
+    /// desenlace es AMBIGUO —igual que `NoUrl`— y su arreglo es otro: aqui no
+    /// hay salida que leer ni error de GitHub, hay una operacion que quiza se
+    /// completo en el servidor despues de que dejaramos de esperar.
+    TimedOut { what: String, secs: u64 },
+}
+
+impl GhError {
+    /// Si tras este error NO CONSTA si el Pull Request existe.
+    ///
+    /// Se decide con el error TIPADO y no mirando su texto, que es la regla de
+    /// este repo. Son los dos casos en que `gh` no dejo una respuesta que
+    /// interpretar: salio con 0 sin imprimir url (`NoUrl`) o no contesto a tiempo
+    /// (`TimedOut`). En los demas consta que no hay PR —`gh` fallo y lo explico—,
+    /// y afirmarlo es correcto.
+    ///
+    /// Existe porque quien redacta el aviso necesita saber QUE PUEDE AFIRMAR: en
+    /// estos dos desenlaces puede haber un PR huerfano en GitHub, y decir "PR NOT
+    /// created" seria afirmar lo que el codigo no sabe.
+    pub fn pr_is_unconfirmed(&self) -> bool {
+        matches!(self, GhError::NoUrl { .. } | GhError::TimedOut { .. })
+    }
 }
 
 impl std::fmt::Display for GhError {
@@ -74,15 +116,32 @@ impl std::fmt::Display for GhError {
             GhError::PrFailed { detail } => {
                 write!(f, "gh could not create the pull request: {}", detail)
             }
+            // LO ESENCIAL VA DELANTE y la salida de `gh` —el campo de longitud
+            // libre— detras. MEDIDO antes de esto: el mensaje entero media 235
+            // columnas para 78 de barra, asi que se perdia "Nothing proves the
+            // pull request exists, so check it on GitHub before retrying" ENTERO
+            // — y este es el unico desenlace en que el estado real es AMBIGUO, o
+            // sea que esa frase era todo lo que el mensaje aportaba. Con la
+            // salida delante, el usuario leia "PR NOT created" y ni una palabra
+            // de que podia haber un PR huerfano.
             GhError::NoUrl { what, output } => write!(
                 f,
-                "gh {} exited fine but printed no pull request URL: {}. Nothing proves the pull request exists, so check it on GitHub before retrying.",
+                "no URL from gh {}, so no proof the PR exists: {}",
                 what,
                 if output.trim().is_empty() {
                     "no output at all"
                 } else {
                     output.trim()
                 }
+            ),
+            // Mismo reparto: lo que se hizo y lo que no, delante. Que la
+            // operacion PUDO completarse en el servidor es lo que distingue este
+            // caso de un fallo normal, y es lo que decide que hacer (mirarlo, no
+            // reintentar a ciegas).
+            GhError::TimedOut { what, secs } => write!(
+                f,
+                "gh {} did not answer in {}s and was stopped; it may have opened the PR anyway",
+                what, secs
             ),
         }
     }
@@ -109,6 +168,15 @@ pub struct Gh {
     /// mentira, y una ruta no tiene por que ser UTF-8 valido. Convertirla con
     /// `to_string_lossy` la corromperia en silencio.
     program: std::ffi::OsString,
+    /// El tope de tiempo de UNA invocacion. Solo los tests lo bajan: esperar los
+    /// `GH_TIMEOUT` de verdad haria una suite de minutos, y un test que tarda un
+    /// minuto no se ejecuta.
+    ///
+    /// Va detras de `cfg(test)` —igual que `at()` y `unusable()`— para que
+    /// produccion no pueda ni escribirlo: un tope configurable que fuera de los
+    /// tests SIEMPRE vale `GH_TIMEOUT` seria una costura de test filtrada.
+    #[cfg(test)]
+    timeout: Duration,
 }
 
 impl Default for Gh {
@@ -122,6 +190,8 @@ impl Gh {
     pub fn new() -> Gh {
         Gh {
             program: std::ffi::OsString::from(GH_BIN),
+            #[cfg(test)]
+            timeout: GH_TIMEOUT,
         }
     }
 
@@ -132,6 +202,28 @@ impl Gh {
     pub fn at(program: impl Into<std::ffi::OsString>) -> Gh {
         Gh {
             program: program.into(),
+            timeout: GH_TIMEOUT,
+        }
+    }
+
+    /// El mismo `gh` con un tope de tiempo mas corto, para MEDIR el timeout sin
+    /// esperar un minuto. Solo tests.
+    #[cfg(test)]
+    pub fn with_timeout(mut self, timeout: Duration) -> Gh {
+        self.timeout = timeout;
+        self
+    }
+
+    /// El tope que rige esta invocacion. En produccion es SIEMPRE `GH_TIMEOUT`:
+    /// no hay forma de construir un `Gh` con otro.
+    fn timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.timeout
+        }
+        #[cfg(not(test))]
+        {
+            GH_TIMEOUT
         }
     }
 
@@ -148,6 +240,7 @@ impl Gh {
     pub fn unusable() -> Gh {
         Gh {
             program: std::ffi::OsString::from("/nonexistent/ckan-tests-never-call-real-gh"),
+            timeout: GH_TIMEOUT,
         }
     }
 
@@ -258,8 +351,21 @@ impl Gh {
     ///
     /// Lo unico que si es error aqui es no poder LANZAR el proceso: eso no
     /// depende del contexto, es que `gh` no esta.
+    /// Con TOPE DE TIEMPO (`GH_TIMEOUT`): `gh` habla por red y un cuelgue suyo
+    /// congela la TUI entera, porque el bucle de eventos no vuelve hasta que el
+    /// refresco termina. Es la regla de `jira.rs` para HTTP, aplicada a procesos.
+    ///
+    /// No se usa `output()`, que espera SIN LIMITE. Se lanza el proceso, se sondea
+    /// hasta la fecha limite y, si se pasa, se le MATA y se recoge (`wait`) para
+    /// no dejar un zombi. La stdlib no trae `wait_timeout` y no se anaden
+    /// dependencias, asi que el sondeo es a mano.
+    ///
+    /// Las salidas se recogen con `wait_with_output` SOLO cuando el proceso ya
+    /// termino. Leerlas antes no haria falta y esperar a leerlas de un proceso
+    /// vivo puede bloquear si llena el buffer de la tuberia; con `gh`, que escribe
+    /// una url y poco mas, ese buffer no se llena.
     fn run(&self, dir: &Path, args: &[&str]) -> Result<Output, GhError> {
-        let out = Command::new::<&OsStr>(self.program.as_ref())
+        let mut child = Command::new::<&OsStr>(self.program.as_ref())
             .current_dir(dir)
             .args(args)
             // `gh` colorea y pagina si cree que habla con una terminal. Estas
@@ -267,15 +373,53 @@ impl Gh {
             // con secuencias de escape pegadas.
             .env("NO_COLOR", "1")
             .env("GH_PAGER", "cat")
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| GhError::Missing {
                 source: e.to_string(),
             })?;
-        Ok(Output {
-            ok: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        let limit = self.timeout();
+        let deadline = Instant::now() + limit;
+        loop {
+            match child.try_wait() {
+                // Termino: ya se pueden leer las tuberias sin riesgo de bloqueo.
+                Ok(Some(status)) => {
+                    let out = child.wait_with_output().map_err(|e| GhError::Missing {
+                        source: e.to_string(),
+                    })?;
+                    return Ok(Output {
+                        ok: status.success(),
+                        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                    });
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        // Se le mata y se recoge: un `kill` sin `wait` deja un
+                        // zombi hasta que ckan termine.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(GhError::TimedOut {
+                            what: args.join(" "),
+                            secs: limit.as_secs(),
+                        });
+                    }
+                    std::thread::sleep(POLL);
+                }
+                // No se puede ni preguntar por el hijo. Degradar con sentido:
+                // se trata como un fallo de lanzamiento, que es lo que mas se le
+                // parece, en vez de entrar en panico dentro del refresco.
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(GhError::Missing {
+                        source: e.to_string(),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -426,7 +570,79 @@ mod tests {
         ("gh-view", "echo https://github.com/me/repo/pull/3\nexit 0"),
         ("gh-view-none", "echo 'no pull requests found' >&2\nexit 1"),
         ("gh-view-empty", "exit 0"),
+        // Un `gh` que se cuelga: el caso que congelaba la TUI. `sleep 30` es de
+        // sobra para cualquier tope que los tests usen (milisegundos).
+        ("gh-hangs", "sleep 30\nexit 0"),
     ];
+
+    #[test]
+    fn a_gh_that_hangs_is_stopped_instead_of_freezing_the_interface() {
+        // EL DEFECTO, MEDIDO antes de esto: con un `gh pr create` de 25 s,
+        // `drive_continuous` se bloqueaba 25,02 s con la TUI congelada — ni `q`
+        // respondia, porque el bucle de eventos no vuelve hasta que el refresco
+        // termina. `jira.rs` ya puso timeouts explicitos para HTTP ("Sin esto
+        // `ureq` espera indefinidamente"); esta es la misma leccion en procesos.
+        //
+        // Se mide con un tope corto —esperar los 60 s de verdad haria un test que
+        // nadie ejecuta— y se comprueba que VUELVE, y que vuelve PRONTO.
+        let gh = Gh::at(fake_gh("gh-hangs")).with_timeout(Duration::from_millis(300));
+        let t0 = Instant::now();
+        let e = gh
+            .create_pr(Path::new("."), "main", "feat/rm-9", "RM-9: x", "body")
+            .expect_err("un gh colgado tiene que cortarse");
+        let waited = t0.elapsed();
+        assert!(matches!(e, GhError::TimedOut { .. }), "{:?}", e);
+        // El margen es generoso a proposito: lo que se mide es que NO espera los
+        // 30 s del script, no el valor exacto del sondeo. Un test que apretara
+        // este numero seria flaky en una maquina cargada.
+        assert!(
+            waited < Duration::from_secs(5),
+            "no puede seguir esperando al proceso: {:?}",
+            waited
+        );
+        // Y el aviso dice QUE PASO y que el efecto NO CONSTA: puede haber un PR
+        // abierto en GitHub, asi que reintentar a ciegas duplicaria el Pull
+        // Request. Decir "PR NOT created" aqui seria afirmar lo que no se sabe.
+        let s = e.to_string();
+        assert!(s.contains("did not answer"), "{}", s);
+        assert!(s.contains("may have opened the PR"), "{}", s);
+        assert!(
+            e.pr_is_unconfirmed(),
+            "un timeout deja el desenlace ambiguo: {}",
+            s
+        );
+    }
+
+    #[test]
+    fn only_the_ambiguous_failures_are_unconfirmed() {
+        // SONDA DE CONTROL de `pr_is_unconfirmed`: sin ella, una version que
+        // dijera que si a todo pasaria el test de arriba igual — y entonces
+        // NINGUN fallo diria ya "PR NOT created", que es lo correcto en los casos
+        // en que `gh` SI explico que fallo.
+        assert!(GhError::NoUrl {
+            what: "pr create".into(),
+            output: String::new()
+        }
+        .pr_is_unconfirmed());
+        assert!(GhError::TimedOut {
+            what: "pr create".into(),
+            secs: 60
+        }
+        .pr_is_unconfirmed());
+        // Estos tres SI constan: `gh` fallo y dijo por que.
+        assert!(!GhError::PrFailed {
+            detail: "boom".into()
+        }
+        .pr_is_unconfirmed());
+        assert!(!GhError::NoRemote {
+            detail: "no remotes".into()
+        }
+        .pr_is_unconfirmed());
+        assert!(!GhError::Missing {
+            source: "not found".into()
+        }
+        .pr_is_unconfirmed());
+    }
 
     #[test]
     fn a_missing_binary_is_its_own_error_and_says_what_to_install() {
@@ -469,7 +685,7 @@ mod tests {
             .expect_err("sin url no hay PR");
         assert!(matches!(e, GhError::NoUrl { .. }), "{:?}", e);
         let s = e.to_string();
-        assert!(s.contains("no pull request URL"), "{}", s);
+        assert!(s.contains("no proof the PR exists"), "{}", s);
 
         // Y algo que no es una url tampoco cuenta: leer "Creating pull
         // request..." como si fuera la url la meteria en el comentario de Jira.
