@@ -391,6 +391,22 @@ pub struct App {
     /// mantener cierto es la RELACION entre los dos —el ciclo no puede tardar mas
     /// que su periodo—, y esa relacion es la que el test comprueba a escala.
     review_budget: Duration,
+    /// Hasta cuando el camino de escritura de Jira puede EMPEZAR peticiones
+    /// nuevas, por story, dentro del ciclo. Es `jira::poll_write_deadline()`
+    /// SIEMPRE en produccion, con la misma costura que `review_budget` y por lo
+    /// mismo: un test que esperase los segundos de verdad por story no se
+    /// ejecutaria.
+    ///
+    /// Es el DEADLINE y no la cota: lo que el camino acaba costando es
+    /// `jira::POLL_WRITE_BUDGET`, que le suma la peticion en vuelo. Aqui va el
+    /// deadline porque es lo que se le pasa a `JiraClient::within`; la cota es lo
+    /// que se suma contra el periodo.
+    ///
+    /// Es un tope DISTINTO del de `review_budget` y no una fraccion suya: aquel se
+    /// mira ENTRE stories —decide si merece la pena empezar otra— y este acota lo
+    /// que cuesta UNA por dentro. Sin el segundo, el primero no acota nada cuando
+    /// una sola story se pasa del periodo entero, que es lo que estaba MEDIDO.
+    jira_write_deadline: Duration,
     /// Corta el ciclo POR NUMERO de stories en vez de por reloj. SOLO tests, y
     /// `None` siempre en produccion —no hay forma de ponerlo desde fuera del
     /// modulo—: quien decide el corte de verdad es el presupuesto de tiempo, que
@@ -440,11 +456,11 @@ const REVIEW_POLL: Duration = Duration::from_secs(60);
 ///
 /// # Por que hace falta un tope del CICLO y no bastan los de cada paso
 ///
-/// Porque hay DOS topes en serie por story y ninguno de los dos mira el periodo:
-/// `worktree::is_usable` (1 s) y `github::GH_REVIEWS_TIMEOUT` (8 s). Cada uno
-/// razona su propia multiplicacion —los dos comentarios lo dicen— pero nadie
-/// habia sumado el TOTAL contra `REVIEW_POLL`. La aritmetica, con los valores del
-/// codigo:
+/// Porque hay TRES topes en serie por story y ninguno de los tres mira el
+/// periodo: `worktree::is_usable` (1 s), `github::GH_REVIEWS_TIMEOUT` (8 s) y
+/// `jira::POLL_WRITE_BUDGET` (6 s). Cada uno razona su propia multiplicacion
+/// —sus comentarios lo dicen— pero nadie habia sumado el TOTAL contra
+/// `REVIEW_POLL`. La aritmetica, con los valores del codigo:
 ///
 ///   6 stories · (8 + 1) = 54 s  contra 60 s  -> cabe, por 6 segundos
 ///   7 stories · (8 + 1) = 63 s  contra 60 s  -> NO CABE
@@ -453,6 +469,15 @@ const REVIEW_POLL: Duration = Duration::from_secs(60);
 /// (T17) con los dos proyectos del usuario. Basta un proyecto mas —o subir el
 /// limite— para que el ciclo tarde mas que su propio periodo, o sea para que el
 /// polling se solape consigo mismo y la TUI no vuelva a responder entre ciclos.
+///
+/// EL TERCER TOPE ES EL QUE MAS COSTO VER, porque esta detras de una rama que el
+/// test feliz no anda: la story que trae `CHANGES_REQUESTED` —el caso normal de
+/// un review— escribe en Jira DENTRO de este bucle. Con los topes generales de
+/// `jira.rs` (10 s de conexion + 30 s de lectura, hasta cuatro peticiones), UNA
+/// sola story contra un Jira que acepta y no contesta se comia el periodo entero:
+/// MEDIDO, 60,46 s con UNA lectura de `gh` en todo el ciclo. Este presupuesto no
+/// cortaba nada porque se mira ANTES de empezar cada story y la primera ya se lo
+/// habia gastado. Quien lo acota es `jira::POLL_WRITE_BUDGET`; aqui solo se suma.
 ///
 /// # El mecanismo: se CORTA el ciclo y se DICE
 ///
@@ -470,8 +495,12 @@ const REVIEW_POLL: Duration = Duration::from_secs(60);
 /// lectura ya empezada es lo que ya hacen los topes de dentro, y aqui lo que se
 /// decide es si merece la pena EMPEZAR otra.
 ///
-/// MEDIDO con un `gh` colgado y 7 stories: ver
-/// `the_review_cycle_never_runs_longer_than_its_own_period`.
+/// MEDIDO con un `gh` colgado y 7 stories en
+/// `the_review_cycle_never_runs_longer_than_its_own_period`, y con `gh` RAPIDO
+/// —que es lo unico que llega a Jira— contra un Jira colgado en
+/// `a_hung_jira_does_not_blow_the_review_cycle_past_its_period`. Hacen falta los
+/// dos: el primero cuelga el tope de delante y por eso nunca alcanza al de
+/// detras.
 const REVIEW_BUDGET: Duration = Duration::from_secs(45);
 
 /// Cuantas stories YA APROBADAS se miran COMO MUCHO por ciclo.
@@ -507,11 +536,17 @@ const REVIEW_BUDGET: Duration = Duration::from_secs(45);
 ///
 /// # Por que 1
 ///
-/// Porque el presupuesto real da 5 lecturas por ciclo (45 s / 9 s del peor caso
-/// por story) y el cupo tiene que ser lo bastante pequeño para que un pico de
-/// aprobadas no se coma el turno de las que esperan: con 1, las que esperan se
-/// llevan 4 de cada 5 lecturas, y con 2 esperando —el escenario medido— entran
-/// LAS DOS en dos ciclos. El coste es el retardo de un `DISMISSED`: con N
+/// Porque el presupuesto real da 3 stories por ciclo (45 s / 15 s del peor caso
+/// por story, ver `QUOTA_SHARE_DIVISOR`) y el cupo tiene que ser lo
+/// bastante pequeño para que un pico de aprobadas no se coma el turno de las que
+/// esperan: con 1, las que esperan se llevan 2 de cada 3, y con 2 esperando —el
+/// escenario medido— entran LAS DOS en dos ciclos.
+///
+/// Y una aprobada cuesta MENOS que ese peor caso: por su camino no se escribe en
+/// Jira (ver `ReviewOutcome::Approved`), asi que paga la lectura y no la
+/// escritura. El cupo se dimensiona contra el peor caso igualmente porque lo que
+/// no puede pasar es que el ciclo se pase de su periodo, y para eso hay que contar
+/// por lo caro. El coste es el retardo de un `DISMISSED`: con N
 /// aprobadas se mira una por ciclo, o sea como mucho N ciclos = N minutos. MEDIDO
 /// con 19 aprobadas y la que pierde la aprobacion EN EL PEOR SITIO del orden: 19
 /// ciclos, o sea la cota exacta. Ver
@@ -531,27 +566,36 @@ const REVIEW_BUDGET: Duration = Duration::from_secs(45);
 /// `the_background_queue_keeps_its_turn_when_the_waiting_queue_is_full`.
 ///
 /// El cupo se cuenta ADEMAS contra el presupuesto de tiempo, no en vez de el: es
-/// el tope del CICLO el que garantiza que no se pase de su periodo, y dos topes
-/// en serie tienen que sumarse contra el periodo (5 lecturas · 9 s = 45 s, con
-/// la aprobada dentro y no encima).
+/// el tope del CICLO el que garantiza que no se pase de su periodo, y los topes
+/// en serie tienen que sumarse contra el periodo (3 stories · 15 s = 45 s, con la
+/// aprobada dentro y no encima).
 const APPROVED_QUOTA: usize = 1;
 
 /// EN CUANTAS PARTES se divide el presupuesto del ciclo para reservarle al
 /// segundo plano la suya.
 ///
-/// Es el numero de lecturas que caben en un ciclo con el presupuesto real: 45 s
-/// de `REVIEW_BUDGET` entre los 9 s del peor caso por story (1 s de `is_usable`
-/// mas los 8 s del tope de `gh`). O sea que `APPROVED_QUOTA / 5` del tiempo es lo
+/// Es el numero de stories que caben en un ciclo con el presupuesto real: 45 s de
+/// `REVIEW_BUDGET` entre los 15 s del peor caso por story, que son TRES topes en
+/// serie y no dos —1 s de `is_usable`, 8 s del tope de `gh` y 6 s de
+/// `jira::POLL_WRITE_BUDGET`—. O sea que `APPROVED_QUOTA / 3` del tiempo es lo
 /// que se le aparta a las aprobadas, y las que esperan corren contra el resto.
+///
+/// EL TERCER TOPE ES EL QUE FALTABA, y no es un detalle: por el camino
+/// `CHANGES_REQUESTED` —el caso normal de un review, aquel para el que la feature
+/// existe— `review_one` escribe en Jira DENTRO del bucle presupuestado. Mientras
+/// esa pata no se sumaba, el divisor decia 5 lecturas por ciclo contando solo lo
+/// que cuesta LEER; las que ademas escriben cuestan mas y entran menos. Ver
+/// `jira::POLL_WRITE_BUDGET` para la medicion.
 ///
 /// Esa aritmetica esta ATADA POR UN TEST
 /// (`the_quota_share_divisor_is_the_reads_that_fit_in_a_cycle`) y no solo escrita
-/// aqui: dos de los tres operandos viven en OTROS modulos —el tope de reviews de
-/// `github.rs` y el de `is_usable` de `worktree.rs`— asi que quien los cambie no
-/// pasa por este fichero, y sin el test el divisor mentiria en silencio. Leerlos
-/// desde produccion para calcularlo se descarto: `github.rs` es el unico que
-/// habla de `gh`, y cruzar esa frontera por una division es peor que duplicar el
-/// numero cuando la duplicacion queda atada.
+/// aqui: los tres operandos del peor caso viven en OTROS modulos —el tope de
+/// reviews de `github.rs`, el de `is_usable` de `worktree.rs` y el de las
+/// escrituras de `jira.rs`— asi que quien los cambie no pasa por este fichero, y
+/// sin el test el divisor mentiria en silencio. Leerlos desde produccion para
+/// calcularlo se descarto: `github.rs` es el unico que habla de `gh`, y cruzar
+/// esa frontera por una division es peor que duplicar el numero cuando la
+/// duplicacion queda atada.
 ///
 /// Se reserva TIEMPO y no un numero de lecturas porque el tiempo es la moneda en
 /// la que el corte real esta escrito: asi la reserva vale igual con el
@@ -561,7 +605,11 @@ const APPROVED_QUOTA: usize = 1;
 /// Es `f64` porque lo que se reparte es una FRACCION del presupuesto, y con
 /// enteros el reparto de un presupuesto pequeño se iria entero a uno de los dos
 /// lados. Ver `the_background_queue_keeps_its_turn_when_the_waiting_queue_is_full`.
-const QUOTA_SHARE_DIVISOR: f64 = 5.0;
+///
+/// 45 / 15 = 3 exactas. Sale redondo por casualidad y no por diseno: si alguien
+/// mueve cualquiera de los cuatro topes deja de serlo, y el test que ata la
+/// division es quien tiene que decirlo — no la vista de que aqui hay un entero.
+const QUOTA_SHARE_DIVISOR: f64 = 3.0;
 
 impl App {
     pub fn new(state: StateDir) -> App {
@@ -636,6 +684,7 @@ impl App {
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
             review_budget: REVIEW_BUDGET,
+            jira_write_deadline: crate::jira::poll_write_deadline(),
             #[cfg(test)]
             review_cut: None,
         }
@@ -657,6 +706,25 @@ impl App {
     #[cfg(test)]
     pub(crate) fn review_budget_of(&mut self, budget: Duration) {
         self.review_budget = budget;
+    }
+
+    /// Baja el deadline del camino de Jira del ciclo. SOLO tests, por lo mismo
+    /// que `review_budget_of`: lo que se mide es que ese coste queda ACOTADO —y
+    /// por tanto que el ciclo no se pasa de su periodo—, no el valor de la
+    /// constante. Ese se comprueba aparte, con la aritmetica contra `REVIEW_POLL`
+    /// en `the_cycle_budget_fits_inside_the_polling_period`.
+    ///
+    /// Baja el DEADLINE, no la cota: la cota es el deadline mas la peticion en
+    /// vuelo, y en un test la peticion en vuelo la sigue acotando
+    /// `jira::POLL_READ_TIMEOUT`, que no se baja. Por eso el techo que estos tests
+    /// comprueban deja holgura para una peticion, igual que en produccion.
+    ///
+    /// Hace falta un seam propio porque este tope NO es el del bucle: el del
+    /// bucle se mira ENTRE stories y este acota lo que cuesta UNA. Un test que
+    /// solo bajara el del bucle mediria justo lo que el defecto ya hacia bien.
+    #[cfg(test)]
+    pub(crate) fn jira_write_deadline_of(&mut self, deadline: Duration) {
+        self.jira_write_deadline = deadline;
     }
 
     /// Corta el ciclo tras `max` stories, sin mirar el reloj. SOLO tests: ver
@@ -1784,7 +1852,15 @@ impl App {
                 let Source::Jira(j) = &self.source else {
                     return (None, true);
                 };
-                let out = orchestrator::apply_changes_requested(&j.client, key, &pr_url);
+                // EL CLIENTE ACOTADO, y no el de siempre. Este camino corre
+                // DENTRO del presupuesto del ciclo y sin que el usuario haya
+                // pedido nada, asi que sus peticiones tienen que sumarse contra
+                // `REVIEW_POLL` como ya lo hacen las de `gh`: con los topes
+                // generales de `jira.rs` (10 s + 30 s por peticion), UNA sola
+                // story contra un Jira colgado se comia el periodo entero. Ver
+                // `jira::POLL_WRITE_BUDGET`.
+                let client = j.client.within(self.jira_write_deadline);
+                let out = orchestrator::apply_changes_requested(&client, key, &pr_url);
                 let msg = changes_summary(key, &out);
                 // La tarjeta aterriza en su columna nueva sin volver a la red: el
                 // estado lo acabamos de escribir nosotros. `follow` es `false`
@@ -7959,6 +8035,32 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
              'pr create'*) echo https://github.com/me/repo/pull/52; exit 0;;\n\
              esac\nexit 0",
         ),
+        // EL PEOR CASO DE UNA STORY ENTERA por el camino que de verdad trabaja:
+        // `gh` TARDA —casi su tope entero— y ADEMAS contesta `CHANGES_REQUESTED`,
+        // que es lo que manda a ckan a escribir en Jira. Un `gh` que se cuelga
+        // sale por el brazo de error y NUNCA llega a Jira: mide el ciclo con la
+        // mitad cara fuera del camino, que es justo el defecto que costo una
+        // ronda. Aqui las dos mitades se pagan seguidas, que es lo que hay que
+        // sumar contra `REVIEW_POLL`.
+        //
+        // El retardo lo lee de un FICHERO junto al worktree (`../.gh-slow`) y no
+        // de una variable de entorno, por lo mismo que `.gh-broken`: la suite
+        // corre en HILOS del mismo proceso, asi que una variable la verian todos
+        // los tests a la vez —y ponerla desde Rust es ademas `unsafe`—. Sin el
+        // fichero no duerme, asi que el script sigue siendo utilizable tal cual.
+        (
+            "gh-review-slow-changes",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*)\n\
+             [ -f ../.gh-slow ] && sleep \"$(cat ../.gh-slow)\"\n\
+             echo '{\"url\":\"https://github.com/me/repo/pull/53\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"CHANGES_REQUESTED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'\n\
+             exit 0;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/53; exit 0;;\n\
+             esac\nexit 0",
+        ),
         // El CASO MIXTO del corte: las ramas `feat/news-*` contestan un review de
         // verdad AL INSTANTE y todas las demas se cuelgan. Es lo que hace falta
         // para medir el recuento de las que no se preguntaron CUANDO COMPITE con
@@ -11426,15 +11528,25 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     fn the_review_cycle_never_runs_longer_than_its_own_period() {
         // EL MAYOR M2, MEDIDO con `gh` colgado y SIETE stories.
         //
-        // Hay DOS topes en serie por story —`is_usable` (1 s) y el de `gh` (8 s)—
-        // y cada uno razona SU multiplicacion, pero nadie sumaba el total contra
-        // `REVIEW_POLL`. Con los valores del codigo:
+        // Hay topes en serie por story y cada uno razona SU multiplicacion, pero
+        // nadie sumaba el total contra `REVIEW_POLL`. Los que este test mide son
+        // los DOS DE LA LECTURA —`is_usable` (1 s) y el de `gh` (8 s)—, que es lo
+        // que paga TODA story:
         //
         //   6 stories · 9 s = 54 s  contra 60 s  -> cabe por 6 segundos
         //   7 stories · 9 s = 63 s  contra 60 s  -> NO CABE
         //
         // Y 6 es EXACTAMENTE el limite de 3 tareas × 2 proyectos: el borde, no un
         // margen. Un ciclo que tarda mas que su periodo se solapa consigo mismo.
+        //
+        // HAY UN TERCERO Y NO SE MIDE AQUI, a proposito: la story que trae
+        // `CHANGES_REQUESTED` ademas ESCRIBE en Jira dentro del bucle. Con `gh`
+        // colgado —lo de este test— se sale por el brazo de error y a Jira no se
+        // llega nunca, asi que esto mediria el ciclo con esa pata FUERA del
+        // camino. La suma de las tres esta en
+        // `the_cycle_budget_fits_inside_the_polling_period`, y el ciclo con Jira
+        // colgado se mide en `a_hung_jira_does_not_blow_the_review_cycle_past_its_
+        // period`. Un test que cuelga el PRIMER tope nunca llega al segundo.
         //
         // Aqui se mide A ESCALA —el tope de `gh` y el presupuesto bajados en la
         // misma proporcion— porque medir los 45 s reales haria un test que nadie
@@ -11515,6 +11627,309 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_hung_jira_does_not_blow_the_review_cycle_past_its_period() {
+        // EL TERCER TOPE EN SERIE, el que faltaba por sumar.
+        //
+        // El test de arriba mide el ciclo con `gh` COLGADO, y por eso NO mide
+        // esto: al colgarse `gh`, `review_one` sale por el brazo de error y NUNCA
+        // llega a Jira. Mide el ciclo con la mitad cara del camino FUERA del
+        // camino. Aqui `gh` contesta RAPIDO y devuelve `CHANGES_REQUESTED` —el
+        // caso normal de un review, aquel para el que la feature existe—, que es
+        // lo unico que hace a ckan ESCRIBIR en Jira dentro del bucle
+        // presupuestado.
+        //
+        // MEDIDO con los numeros REALES de produccion, sin escalar, contra un Jira
+        // que ACEPTA la conexion y no contesta:
+        //
+        //   ANTES: UNA sola story tardaba 60,46 s de un periodo de 60 s, con UNA
+        //          lectura de `gh` en todo el ciclo. El presupuesto de 45 s no
+        //          cortaba nada: se mira ANTES de empezar cada story y la primera
+        //          ya se lo habia gastado entero.
+        //   AHORA: 20 stories, 49,09 s; y con `gh` tardando ademas 7,5 s de sus
+        //          8 s, 54,69 s. Las dos caben en el periodo.
+        //
+        // Aqui se mide A ESCALA —los dos topes bajados— porque un test que
+        // esperase los 45 s de verdad no se ejecutaria, y un test que no se
+        // ejecuta no mide. Lo que se comprueba es la RELACION: el ciclo se corta
+        // al presupuesto aunque CADA story escriba en un Jira que no contesta, en
+        // vez de que la primera se lo lleve todo.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-jira-hang-budget") else {
+            return;
+        };
+        // JIRA COLGADO: acepta y no contesta. Es la degradacion, no la averia —un
+        // puerto cerrado da error al instante y no cuesta tiempo—, y es justo el
+        // escenario que los tres topes existen para acotar.
+        let base = a_jira_that_never_answers();
+        // `gh` RAPIDO Y CON VEREDICTO: sin esto no se llega a Jira.
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-changes"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+        let path = repo.to_string_lossy().into_owned();
+        let stories = 7usize;
+        for i in 0..stories {
+            a.store
+                .set_published(&format!("RM-{}", 100 + i), &path, "feat/rm-9");
+        }
+        // LOS TOPES A ESCALA, hasta donde se puede. El del ciclo y el DEADLINE de
+        // Jira se bajan; lo que NO se puede bajar desde aqui es
+        // `jira::POLL_READ_TIMEOUT`, que vive en el agente de `ureq` y es lo que
+        // cuesta la peticion EN VUELO cuando el deadline vence. O sea que este
+        // test escala la misma relacion que produccion —un deadline pequeño frente
+        // a una peticion cara— y su techo tiene que sumar esa peticion igual que
+        // la cota real la suma: es la MISMA aritmetica de `POLL_WRITE_BUDGET`, no
+        // una holgura inventada para que pase.
+        // El deadline, pequeño pero NO CERO: a cero vence antes de la primera
+        // peticion y ninguna llega a salir, con lo que el test correria sin tocar
+        // la red y mediria el caso mas vacio en vez del real. Con un margen corto
+        // la PRIMERA sale, se cuelga y paga la peticion en vuelo —que es el coste
+        // que de verdad hay que acotar— y las siguientes ya lo encuentran vencido.
+        let deadline = Duration::from_millis(50);
+        // Y el del ciclo en la proporcion de produccion: ~3 veces lo que cuesta
+        // una story (45 s contra 15 s), que es lo que hace que entren VARIAS y el
+        // resto se corte. Con menos, la primera se lo llevaria todo y el test no
+        // distinguiria el arreglo del defecto.
+        let per_story = deadline + crate::jira::poll_read_timeout();
+        let budget = per_story * 3;
+        a.jira_write_deadline_of(deadline);
+        a.review_budget_of(budget);
+
+        let started = Instant::now();
+        assert!(a.poll_reviews(), "el ciclo corre");
+        let took = started.elapsed();
+
+        // 1. EL CICLO NO SE PASA DE SU COTA, y la cota es la de produccion escrita
+        //    con los numeros de este test: el presupuesto del bucle mas UNA story
+        //    entera —el presupuesto se mira ANTES de empezar otra—, y una story
+        //    entera es su deadline de Jira mas la peticion en vuelo.
+        let ceiling = budget + per_story;
+        assert!(
+            took <= ceiling,
+            "el ciclo tardo {:?}, por encima de su cota {:?} (presupuesto {:?} + \
+             una story {:?}); sin acotar el camino de Jira serian {:?}",
+            took,
+            ceiling,
+            budget,
+            per_story,
+            per_story * stories as u32
+        );
+        // 2. SONDA DE CONTROL, y es la que caza el defecto de verdad: LA PRIMERA
+        //    STORY NO SE LO COME TODO. Sin el tope del camino de Jira, el ciclo
+        //    entero se iba en una sola —MEDIDO: 1 lectura de `gh` en 60,46 s— y el
+        //    assert del reloj de arriba podria pasar por un presupuesto grande en
+        //    vez de por el corte. Lo que prueba que Jira dejo de mandar es que se
+        //    llegara a preguntar a VARIAS.
+        let reads = review_reads(&repo);
+        assert!(
+            reads > 1,
+            "una sola story se comio el ciclo entero: {} lecturas de {} stories, \
+             el camino de Jira no esta acotado: {:?}",
+            reads,
+            stories,
+            gh_log(&repo)
+        );
+        // 3. Y SE CORTO: no se preguntaron todas, que es lo que dice que el
+        //    presupuesto del ciclo sigue mandando por encima del de cada story.
+        assert!(
+            reads < stories,
+            "no se corto nada: {} lecturas de {} stories",
+            reads,
+            stories
+        );
+        // 4. LA MARCA LOCAL SE ESCRIBIO IGUAL. Lo local va PRIMERO y por eso no
+        //    depende de que Jira conteste: el usuario tiene que ver que le han
+        //    pedido cambios aunque la tarjeta no se haya podido mover. Si esto se
+        //    perdiera, acotar el camino habria roto lo que la feature promete.
+        assert!(
+            a.store.wants_changes("RM-100"),
+            "la marca de cambios pedidos no puede depender de que Jira conteste: {}",
+            a.status
+        );
+        assert!(
+            Store::load(a.state()).wants_changes("RM-100"),
+            "y tiene que estar en DISCO, no solo en memoria"
+        );
+
+        // ---- LAS DOS MITADES CARAS, SEGUIDAS ----
+        //
+        // Arriba `gh` contesta al instante, asi que lo que se acota es solo la
+        // pata de Jira. Pero el peor caso de UNA story las paga LAS DOS: `gh`
+        // tardando casi su tope y ADEMAS un veredicto que manda a escribir. Es la
+        // suma que hay que meter contra el periodo, y ningun test la andaba — el
+        // de `gh` colgado sale por el error antes de Jira, y este de aqui arriba
+        // no hace esperar a `gh`.
+        //
+        // MEDIDO con los numeros REALES, `gh` durmiendo 7,5 s de sus 8 y Jira
+        // colgado: 54,69 s de un periodo de 60. Aqui se reproduce a escala.
+        {
+            let Some((repo2, _bare2)) = scratch_repo_with_remote("e2e-jira-hang-slow-gh") else {
+                return;
+            };
+            let base2 = a_jira_that_never_answers();
+            // `gh` LENTO Y CON VEREDICTO: duerme lo que se le diga y luego pide
+            // cambios, que es lo que encadena las dos mitades.
+            let slow = Duration::from_millis(300);
+            // El retardo, en el fichero que el script mira. Va JUNTO al worktree y
+            // no dentro: uno sin commitear lo ensuciaria y la publicacion abortaria
+            // antes de llegar a `gh`.
+            let slow_flag = repo2.parent().unwrap_or(&repo2).join(".gh-slow");
+            std::fs::write(&slow_flag, "0.3\n").expect("el test necesita su fichero de retardo");
+            let gh2 =
+                crate::github::Gh::at(fake_gh_script("gh-review-slow-changes")).with_timeout(slow * 4);
+            let mut b = publishing_app(&base2, &repo2, "feat/rm-9", gh2);
+            b.poll_reviews_every(Duration::from_millis(0));
+            let path2 = repo2.to_string_lossy().into_owned();
+            for i in 0..stories {
+                b.store
+                    .set_published(&format!("RM-{}", 100 + i), &path2, "feat/rm-9");
+            }
+            b.jira_write_deadline_of(deadline);
+            b.review_budget_of(budget);
+
+            let t0 = Instant::now();
+            assert!(b.poll_reviews(), "el ciclo con las dos mitades corre");
+            let took2 = t0.elapsed();
+            // SONDA DE CONTROL DEL FIXTURE: `gh` TIENE que haber dormido, y se
+            // comprueba CRONOMETRANDO UNA INVOCACION SUELTA, no el ciclo entero
+            // —ese tarda de sobra por el Jira colgado, asi que compararlo con la
+            // siesta pasaria siempre y no mediria el fixture—. Un fixture mal
+            // escrito que parece un fallo del codigo ya ha caido OCHO veces: se
+            // comprueba, no se supone.
+            let t_probe = Instant::now();
+            let _ = std::process::Command::new(fake_gh_script("gh-review-slow-changes"))
+                .args(["pr", "view", "feat/rm-9", "--json", "reviews,url"])
+                .current_dir(&repo2)
+                .output();
+            let slept = t_probe.elapsed();
+            assert!(
+                slept >= slow,
+                "sonda: `gh` no durmio ({:?} < {:?}), este brazo no esta midiendo \
+                 las dos mitades sino solo la de Jira",
+                slept,
+                slow
+            );
+            // El retardo se retira DESPUES de la sonda: quitarlo antes la dejaria
+            // midiendo un `gh` que ya no duerme, o sea siempre en verde.
+            let _ = std::fs::remove_file(&slow_flag);
+
+            // LA COTA, con las DOS mitades dentro de una story: el presupuesto del
+            // bucle mas `gh` mas el camino de Jira. Es la misma aritmetica de
+            // `the_cycle_budget_fits_inside_the_polling_period`, con estos numeros.
+            let per_story2 = slow + deadline + crate::jira::poll_read_timeout();
+            assert!(
+                took2 <= budget + per_story2,
+                "con `gh` lento Y Jira colgado el ciclo tardo {:?}, por encima de \
+                 {:?} (presupuesto {:?} + una story {:?})",
+                took2,
+                budget + per_story2,
+                budget,
+                per_story2
+            );
+            // SONDA: se pregunto a varias y se corto, igual que arriba. Sin esto,
+            // un ciclo que no llegara a Jira pasaria la cota por no hacer nada.
+            let r2 = review_reads(&repo2);
+            assert!(
+                r2 > 1 && r2 < stories,
+                "ni una sola ni todas: {} lecturas de {} — {:?}",
+                r2,
+                stories,
+                gh_log(&repo2)
+            );
+            let _ = std::fs::remove_dir_all(repo2.parent().unwrap_or(&repo2));
+        }
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_healthy_jira_still_gets_all_its_stories_polled_in_one_cycle() {
+        // LA SONDA DE CONTROL del test de arriba, y es obligatoria: una prueba
+        // negativa sin ella no distingue "se acota el Jira colgado" de "se corta
+        // el camino de Jira SIEMPRE". Acotar la degradacion no puede pagarse
+        // rompiendo el caso sano, que es el frecuente.
+        //
+        // MEDIDO con los numeros REALES de produccion, sin escalar y con el
+        // servidor contestando: las 6 stories del limite (3 tareas × 2 proyectos)
+        // en 462 ms, las 6 preguntadas y las 6 movidas. El tope de 5 s por story
+        // ni se roza.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-jira-healthy-budget") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-changes"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+        let path = repo.to_string_lossy().into_owned();
+        // LAS 6 DEL LIMITE, que es la poblacion que el doc de `REVIEW_POLL` dice
+        // que cabe. Y se elige por NUMERO, no por reloj.
+        let stories = 6usize;
+        for i in 0..stories {
+            a.store
+                .set_published(&format!("RM-{}", 100 + i), &path, "feat/rm-9");
+        }
+        // EL PRESUPUESTO REAL, sin bajarlo: lo que se mide es que con Jira sano no
+        // hace falta ningun corte.
+        assert!(a.poll_reviews(), "el ciclo corre");
+
+        // 1. LAS SEIS SE PREGUNTARON. Ninguna se quedo fuera por el tope nuevo.
+        assert_eq!(
+            review_reads(&repo),
+            stories,
+            "con Jira sano tienen que caber las 6: {:?}",
+            gh_log(&repo)
+        );
+        // 2. Y NO SE ANUNCIA NINGUN CORTE: decir "not checked" aqui seria afirmar
+        //    algo que no ocurrio.
+        assert!(
+            !a.status.contains("not checked"),
+            "no se corto nada, asi que no hay nada que decir: {}",
+            a.status
+        );
+        // 3. LAS TARJETAS SE MOVIERON DE VERDAD. Un tope que dejara pasar la
+        //    peticion pero cortara la respuesta daria las 6 lecturas de arriba con
+        //    CERO efecto en Jira, y el test no lo notaria. Un 2xx no prueba un
+        //    efecto: lo que se mira es lo que se ESCRIBIO.
+        assert_eq!(
+            transitions_posted(&seen),
+            stories,
+            "las 6 tarjetas tienen que volver a desarrollo"
+        );
+        assert_eq!(
+            comments(&seen).len(),
+            stories,
+            "y las 6 tienen que llevar su comentario con el enlace al PR"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    /// Un Jira que ACEPTA la conexion y NO CONTESTA NUNCA.
+    ///
+    /// Es la degradacion que los timeouts existen para acotar, y NO es lo mismo
+    /// que un puerto cerrado: aquel falla al instante y no cuesta tiempo, asi que
+    /// mediria un ciclo rapido por el motivo equivocado. Aqui `CONNECT_TIMEOUT` no
+    /// llega a saltar —el socket se acepta— y lo que corre es el tope de LECTURA
+    /// entero, por peticion.
+    fn a_jira_that_never_answers() -> String {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("el test necesita un puerto local");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("el socket tiene direccion")
+        );
+        std::thread::spawn(move || {
+            // Los sockets aceptados se GUARDAN vivos: soltarlos cerraria la
+            // conexion y `ureq` veria un EOF —o sea un error inmediato— en vez del
+            // colgado que se quiere medir. Es el fixture que decide si este test
+            // mide algo, asi que su sonda de control es el test de Jira sano.
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept() {
+                held.push(sock);
+            }
+        });
+        base
     }
 
     #[test]
@@ -12762,10 +13177,20 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             REVIEW_BUDGET,
             REVIEW_POLL
         );
-        // El peor caso de UNA story son los dos topes en serie. El presupuesto se
-        // mira ANTES de empezar otra, asi que el ciclo puede llegar a
-        // `REVIEW_BUDGET` mas una story entera: eso es lo que tiene que caber.
-        let per_story = crate::github::reviews_timeout() + crate::worktree::usable_timeout();
+        // El peor caso de UNA story son los TRES topes en serie, no dos: leer los
+        // reviews es lo que hace TODA story, pero la que trae `CHANGES_REQUESTED`
+        // —el caso normal de un review— ademas ESCRIBE en Jira, y esa escritura
+        // corre dentro del mismo bucle presupuestado. Sumar solo `gh` +
+        // `is_usable` era declarar una cota que el producto no cumplia: MEDIDO
+        // contra un Jira que acepta y no contesta, UNA story se comia 60,46 s de
+        // un periodo de 60 s. Ver `jira::POLL_WRITE_BUDGET`.
+        //
+        // El presupuesto se mira ANTES de empezar otra, asi que el ciclo puede
+        // llegar a `REVIEW_BUDGET` mas una story entera: eso es lo que tiene que
+        // caber.
+        let per_story = crate::github::reviews_timeout()
+            + crate::worktree::usable_timeout()
+            + crate::jira::POLL_WRITE_BUDGET;
         assert!(
             REVIEW_BUDGET + per_story <= REVIEW_POLL,
             "peor caso {:?} + {:?} = {:?} contra un periodo de {:?}",
@@ -12774,31 +13199,55 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             REVIEW_BUDGET + per_story,
             REVIEW_POLL
         );
-        // Y LA SUMA QUE FALTABA, dicha: sin tope, 7 stories se pasan del periodo.
-        // Es el numero que hace falta que quede escrito, porque es el que nadie
-        // habia sumado.
+        // Y LA SUMA QUE FALTABA, dicha: sin tope del ciclo, con 15 s por story se
+        // pasan del periodo a partir de la QUINTA. Es el numero que hace falta que
+        // quede escrito, porque es el que nadie habia sumado.
         assert!(
-            per_story * 7 > REVIEW_POLL,
-            "sonda: con {:?} por story, 7 tienen que pasarse de {:?}",
+            per_story * 5 > REVIEW_POLL,
+            "sonda: con {:?} por story, 5 tienen que pasarse de {:?}",
             per_story,
             REVIEW_POLL
         );
         assert!(
-            per_story * 6 <= REVIEW_POLL,
-            "y 6 —el limite de 3 tareas × 2 proyectos— tiene que caber: {:?}",
-            per_story * 6
+            per_story * 4 <= REVIEW_POLL,
+            "y 4 tienen que caber: {:?}",
+            per_story * 4
+        );
+        // LA COTA VA JUSTA, y eso hay que decirlo aqui y no solo en un doc: 45 + 15
+        // son exactamente los 60 del periodo. Si alguien sube cualquiera de los
+        // cuatro topes, este test es quien lo para — y por eso el assert de arriba
+        // es `<=` y no `<`.
+        assert_eq!(
+            REVIEW_BUDGET + per_story,
+            REVIEW_POLL,
+            "la cota del ciclo va JUSTA contra su periodo: si esto deja de \
+             cuadrar, decide a proposito cual de los cuatro topes baja"
+        );
+        // LA PATA DE JIRA CUENTA DE VERDAD EN ESTA SUMA. Sin esto, poner
+        // `POLL_WRITE_BUDGET` a cero dejaria pasar los asserts de arriba y la cota
+        // volveria a estar declarada sobre dos topes de tres — que es exactamente
+        // el defecto que este test viene a cerrar.
+        assert!(
+            !crate::jira::POLL_WRITE_BUDGET.is_zero(),
+            "el camino de escritura de Jira corre DENTRO del ciclo: su tope tiene \
+             que entrar en la suma, no valer cero"
         );
     }
 
     #[test]
     fn the_quota_share_divisor_is_the_reads_that_fit_in_a_cycle() {
-        // `QUOTA_SHARE_DIVISOR` CODIFICA A MANO una aritmetica de otras tres
+        // `QUOTA_SHARE_DIVISOR` CODIFICA A MANO una aritmetica de otras CUATRO
         // constantes —`REVIEW_BUDGET` entre el peor caso por story, que son
-        // `usable_timeout` mas `reviews_timeout`— y DOS DE ELLAS VIVEN EN OTROS
-        // MODULOS. Sin esto, subir el tope de `gh` a 14 s o bajar el presupuesto a
-        // 30 s dejaria el divisor MINTIENDO EN SILENCIO: la reserva del segundo
-        // plano seguiria calculandose como si cupieran 5 lecturas por ciclo cuando
-        // ya no caben, y el reparto se desviaria sin que fallara nada.
+        // `usable_timeout` mas `reviews_timeout` mas `POLL_WRITE_BUDGET`— y TRES
+        // DE ELLAS VIVEN EN OTROS MODULOS. Sin esto, subir el tope de `gh` a 14 s
+        // o bajar el presupuesto a 30 s dejaria el divisor MINTIENDO EN SILENCIO:
+        // la reserva del segundo plano seguiria calculandose como si cupieran 5
+        // lecturas por ciclo cuando ya no caben, y el reparto se desviaria sin que
+        // fallara nada.
+        //
+        // La pata de Jira entro en esta suma cuando se MIDIO que el camino
+        // `CHANGES_REQUESTED` escribe dentro del bucle presupuestado: un tope en
+        // serie que nadie sumaba. Ver `jira::POLL_WRITE_BUDGET`.
         //
         // Se ata con un test —y no leyendo los topes desde `app.rs` en
         // produccion— porque `github.rs` es el UNICO modulo que habla de `gh`:
@@ -12807,17 +13256,37 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // test que YA existian, que no es lo mismo que abrirlos en produccion.
         // Y esto falla DONDE ESTA EL ERROR —en la constante— y no tres capas mas
         // abajo, en un reparto que sale torcido.
-        let per_story = crate::worktree::usable_timeout() + crate::github::reviews_timeout();
+        let per_story = crate::worktree::usable_timeout()
+            + crate::github::reviews_timeout()
+            + crate::jira::POLL_WRITE_BUDGET;
         // La division se hace en la MISMA moneda que la reserva de `poll_reviews`:
         // tiempo en `f64`, no lecturas enteras.
         let reads = REVIEW_BUDGET.as_secs_f64() / per_story.as_secs_f64();
         assert_eq!(
             QUOTA_SHARE_DIVISOR, reads,
-            "el divisor ({}) tiene que ser las lecturas que caben en un ciclo: \
-             {:?} / {:?} = {}. Si has cambiado REVIEW_BUDGET, GH_REVIEWS_TIMEOUT \
-             o USABLE_TIMEOUT, actualiza el divisor Y su doc",
+            "el divisor ({}) tiene que ser las stories que caben en un ciclo: \
+             {:?} / {:?} = {}. Si has cambiado REVIEW_BUDGET, GH_REVIEWS_TIMEOUT, \
+             USABLE_TIMEOUT o POLL_WRITE_BUDGET, actualiza el divisor Y su doc",
             QUOTA_SHARE_DIVISOR, REVIEW_BUDGET, per_story, reads
         );
+        // CADA OPERANDO CUENTA, uno por uno. El `assert_eq!` de arriba ata la
+        // division entera, pero un operando a cero —o dos que se compensaran— la
+        // dejaria pasar mientras el divisor deja de significar lo que su doc dice.
+        // Si un test ata varios operandos, hay que poder mutarlos TODOS.
+        for (name, tope) in [
+            ("USABLE_TIMEOUT", crate::worktree::usable_timeout()),
+            ("GH_REVIEWS_TIMEOUT", crate::github::reviews_timeout()),
+            ("jira::POLL_WRITE_BUDGET", crate::jira::POLL_WRITE_BUDGET),
+        ] {
+            assert!(
+                !tope.is_zero() && tope < per_story,
+                "{} tiene que ser una parte PROPIA del peor caso por story ({:?} \
+                 de {:?}): a cero desaparece de la suma sin que nada falle",
+                name,
+                tope,
+                per_story
+            );
+        }
         // Y LA COTA QUE HACE FALTA PARA QUE LA RESERVA SIGNIFIQUE ALGO: con un
         // divisor por debajo del cupo, la reserva se llevaria el presupuesto
         // ENTERO y la exclusion cambiaria de lado —las que esperan veredicto sin

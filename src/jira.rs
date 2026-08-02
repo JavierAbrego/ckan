@@ -28,7 +28,7 @@ use crate::config::{JiraConfig, Secret};
 use serde::Deserialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// SUPUESTO FRAGIL: la version de la API de Jira Cloud va incrustada en la
 /// ruta. Atlassian ya ha roto compatibilidad entre la 2 y la 3 (el campo
@@ -185,6 +185,122 @@ const MAX_PAGES: usize = 50;
 /// pero finitos: siempre se acaba devolviendo un error accionable.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tope de tiempo del camino que corre DENTRO del ciclo de reviews, mas corto
+/// que el general y por el mismo motivo que `github::GH_REVIEWS_TIMEOUT`.
+///
+/// # El defecto: un tope en serie que nadie sumo
+///
+/// Los de arriba son los de una accion que el usuario PIDIO —arrancar una story,
+/// bloquearla— y ahi esperar es correcto: hay alguien delante mirando, y cortar
+/// pronto una escritura que quiza se aplico es peor que tardar. El ciclo de
+/// reviews es lo contrario: corre SOLO cada `app::REVIEW_POLL` (60 s), sin que
+/// el usuario haya pedido nada, y su coste se multiplica por las stories
+/// publicadas.
+///
+/// Y por ese camino se escribe en Jira: cuando el revisor pide cambios,
+/// `orchestrator::apply_changes_requested` mueve la tarjeta y comenta, o sea
+/// hasta CUATRO peticiones (el GET de transiciones y su POST, mas el POST del
+/// comentario) DENTRO del bucle presupuestado. Con los topes generales, UNA sola
+/// story contra un Jira que acepta la conexion y no contesta se comia el periodo
+/// entero: MEDIDO, 60,46 s con `REVIEW_BUDGET` de 45 s y `REVIEW_POLL` de 60 s,
+/// UNA lectura de `gh` en todo el ciclo. El presupuesto de 45 s no cortaba nada
+/// porque se mira ANTES de empezar cada story y la primera ya se lo habia
+/// gastado todo. Ver `the_review_cycle_never_runs_longer_than_its_own_period`.
+///
+/// # Por que 3 s
+///
+/// Porque el margen del ciclo es `REVIEW_POLL - REVIEW_BUDGET` = 15 s, y ahi
+/// tiene que caber el PEOR CASO DE UNA story entera: 1 s de `worktree::is_usable`
+/// mas 8 s de `github::GH_REVIEWS_TIMEOUT` mas lo que cueste Jira. O sea que a
+/// Jira le quedan 6 s, y ESE es el numero que `POLL_WRITE_BUDGET` tiene que
+/// respetar de verdad — no el que sea comodo escribir.
+///
+/// 3 s y no menos por lo mismo que los 8 s de `gh`: Jira Cloud contesta en
+/// cientos de milisegundos y una red lenta puede tardar segundos de verdad. Lo
+/// que se corta es el cuelgue, no la espera legitima. Y cortarla no pierde nada
+/// que no se recupere: la marca local ya esta escrita —lo local va primero— y lo
+/// que falla se DICE, con su motivo, en el aviso de la barra.
+const POLL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const POLL_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Lo que el deadline del camino deja EMPEZAR peticiones nuevas.
+///
+/// NO es lo que el camino cuesta: se mira ANTES de cada peticion, asi que la
+/// ultima que entra puede empezar un instante antes de vencer y pagar su tope
+/// entero. La cota real es esto MAS `POLL_READ_TIMEOUT`, y es la que se publica
+/// en `POLL_WRITE_BUDGET` — un tope que se comprueba antes de un paso acota en
+/// `tope + un paso`, que es exactamente la clase de defecto que este arreglo
+/// viene a cerrar. Escribir aqui el numero bonito y sumar el otro seria repetirla.
+const POLL_WRITE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// LO QUE EL CAMINO DE JIRA DEL CICLO DE REVIEWS CUESTA COMO MUCHO, POR STORY,
+/// sumando TODAS sus peticiones. Es la cota REAL, la que hay que sumar contra el
+/// periodo del ciclo.
+///
+/// Un tope POR PETICION no acota un camino de varias: `apply_changes_requested`
+/// hace hasta cuatro, y multiplicarlas por `POLL_READ_TIMEOUT` se sale del margen
+/// del ciclo. Lo que se acota es el CONJUNTO, con un deadline
+/// (`POLL_WRITE_DEADLINE`) que se mira antes de cada peticion: la primera que lo
+/// encuentre vencido falla sin salir a la red, y el resto del camino se entera
+/// por el error tipado como de cualquier otro fallo de escritura.
+///
+/// # Por que es una SUMA y no el deadline a secas
+///
+/// Porque el deadline se comprueba ANTES de cada peticion y no corta la que ya
+/// esta en vuelo: la ultima que entra puede arrancar un instante antes de vencer
+/// y pagar `POLL_READ_TIMEOUT` entero. O sea que la cota es `deadline + un tope`,
+/// no el deadline. MEDIDO con los topes reales y un Jira que acepta y no
+/// contesta: UNA story tardo 6,09 s — un deadline de 3 s mas una lectura de 3 s.
+/// Escribir 5 s aqui porque suena redondo, con 6 medidos, seria declarar una cota
+/// que el producto no cumple, que es el defecto que este arreglo cierra.
+///
+/// Se deriva de sus dos operandos en vez de escribirse a mano por lo mismo: si
+/// alguien sube uno, esto sube solo y `app` lo suma bien. Lo que NO se puede
+/// derivar —el reparto de `app::QUOTA_SHARE_DIVISOR`— queda atado por su test.
+///
+/// # La suma, contra el periodo
+///
+/// El presupuesto del ciclo se comprueba ANTES de empezar cada story, asi que la
+/// cota real del ciclo es `REVIEW_BUDGET` + el peor caso de UNA story:
+///
+///   45 s + (1 s de `is_usable` + 8 s de `gh` + 6 s de Jira) = 60 s  <=  60 s
+///
+/// que es lo que `app::the_cycle_budget_fits_inside_the_polling_period` comprueba,
+/// y lo que `app::QUOTA_SHARE_DIVISOR` divide para repartir el turno del segundo
+/// plano. Va JUSTO, sin margen: un segundo mas en cualquiera de los cuatro y el
+/// ciclo se solapa consigo mismo. Por eso los cuatro estan atados por ese test.
+///
+/// Se cuenta desde que arranca el camino de Jira de ESA story y no desde el
+/// principio del ciclo: lo que acota es el coste de una story, que es la unidad
+/// que el presupuesto del bucle no puede partir.
+///
+/// # Por que solo tests
+///
+/// Porque produccion no la usa para decidir nada —quien corta es el deadline— y
+/// quien la necesita es `app.rs`, para SUMARLA contra el periodo del ciclo. Es la
+/// misma costura que `github::reviews_timeout` y por lo mismo: cruzar la frontera
+/// del modulo por una suma es peor que exponerle el numero a quien tiene que
+/// sumarlo.
+#[cfg(test)]
+pub const POLL_WRITE_BUDGET: Duration =
+    Duration::from_secs(POLL_WRITE_DEADLINE.as_secs() + POLL_READ_TIMEOUT.as_secs());
+
+/// El deadline de produccion para el camino del ciclo de reviews. Lo expone
+/// `jira.rs` porque el numero es suyo: `app.rs` lo pasa a `JiraClient::within` y
+/// solo lo baja en tests.
+pub fn poll_write_deadline() -> Duration {
+    POLL_WRITE_DEADLINE
+}
+
+/// Lo que cuesta la peticion EN VUELO cuando el deadline vence. Solo tests, por
+/// lo mismo que `POLL_WRITE_BUDGET`: un test que baja el deadline no puede bajar
+/// esto —vive en el agente de `ureq`— y necesita sumarlo para escribir su techo
+/// con la MISMA aritmetica que la cota real, en vez de una holgura a ojo.
+#[cfg(test)]
+pub fn poll_read_timeout() -> Duration {
+    POLL_READ_TIMEOUT
+}
 
 /// Una story tal y como la usamos. Deliberadamente plana y minima.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -983,6 +1099,24 @@ pub struct JiraClient {
     /// token: base64 no es cifrado.
     auth: Secret,
     agent: ureq::Agent,
+    /// El agente del camino del POLLING, con los topes cortos
+    /// (`POLL_CONNECT_TIMEOUT` / `POLL_READ_TIMEOUT`).
+    ///
+    /// Es un agente APARTE y no una configuracion que se cambie sobre la marcha
+    /// porque los topes de `ureq` viven en el agente: mutarlos por peticion seria
+    /// un estado compartido que la siguiente llamada del OTRO camino heredaria,
+    /// y el camino que el usuario pidio acabaria cortandose a los 3 s sin que
+    /// nadie lo hubiera decidido.
+    poll_agent: ureq::Agent,
+    /// Hasta cuando puede seguir hablando el camino del ciclo de reviews. `None`
+    /// —lo normal— es el camino que el usuario pidio, sin deadline de conjunto.
+    ///
+    /// Va en el cliente y no en cada firma porque lo que acota es un CAMINO
+    /// entero (`apply_changes_requested` y todo lo que llame), y pasarlo por
+    /// parametro obligaria a que cada funcion intermedia se acordara de
+    /// reenviarlo — la que se olvidara dejaria su peticion sin acotar y el tope
+    /// volveria a no sumarse, que es el defecto entero por la puerta de atras.
+    deadline: Option<Instant>,
 }
 
 impl JiraClient {
@@ -1006,10 +1140,87 @@ impl JiraClient {
             .build()
             .into();
 
+        // El del ciclo de reviews: mismos ajustes, otros topes. Ver
+        // `POLL_CONNECT_TIMEOUT`.
+        let poll_agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(POLL_CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(POLL_READ_TIMEOUT))
+            .timeout_recv_body(Some(POLL_READ_TIMEOUT))
+            .http_status_as_error(false)
+            .build()
+            .into();
+
         JiraClient {
             base: cfg.url.clone(),
             auth: Secret::new(auth),
             agent,
+            poll_agent,
+            deadline: None,
+        }
+    }
+
+    /// El MISMO cliente, acotado al camino del ciclo de reviews: sus peticiones
+    /// usan los topes cortos del polling y ademas comparten un deadline
+    /// (`POLL_WRITE_DEADLINE`) para TODO el camino.
+    ///
+    /// Lo que el camino acaba costando NO es ese deadline sino
+    /// `POLL_WRITE_BUDGET`, que le suma la peticion en vuelo: ver alli.
+    ///
+    /// Devuelve un cliente nuevo y no muta este porque el acotado es una
+    /// propiedad DEL CAMINO, no del cliente: el ciclo de reviews lo pide para una
+    /// story y lo suelta al acabarla, mientras el cliente de siempre —el de las
+    /// acciones que el usuario pide— sigue con sus topes generosos. Con un `mut`
+    /// sobre el compartido, una story que se colgara dejaria al arranque de la
+    /// siguiente heredando un deadline ya vencido.
+    ///
+    /// `deadline` es cuanto se deja EMPEZAR peticiones nuevas, o sea
+    /// `POLL_WRITE_DEADLINE` en produccion; entra por parametro y no se lee de la
+    /// constante para que los tests puedan bajarlo sin esperar los segundos de
+    /// verdad, con la misma costura que `app::review_budget_of`.
+    ///
+    /// No clona el agente ni las credenciales de nuevo: `ureq::Agent` es un
+    /// puntero contado y `Secret` se copia una vez por story, que es el coste de
+    /// no cruzar la frontera de este modulo con un parametro por firma.
+    pub fn within(&self, deadline: Duration) -> JiraClient {
+        JiraClient {
+            base: self.base.clone(),
+            auth: self.auth.clone(),
+            agent: self.agent.clone(),
+            poll_agent: self.poll_agent.clone(),
+            deadline: Some(Instant::now() + deadline),
+        }
+    }
+
+    /// El agente que toca: el corto cuando el camino esta acotado, el general
+    /// cuando lo pidio el usuario. Ver `within`.
+    fn agent(&self) -> &ureq::Agent {
+        match self.deadline {
+            Some(_) => &self.poll_agent,
+            None => &self.agent,
+        }
+    }
+
+    /// Falla si el deadline del camino ya vencio, ANTES de salir a la red.
+    ///
+    /// Es lo que convierte un tope POR PETICION en un tope DEL CAMINO: sin esto,
+    /// cuatro peticiones cortas suman cuatro veces su tope y el conjunto se sale
+    /// igual del margen del ciclo.
+    ///
+    /// El error es `Network` y no uno nuevo a proposito: para quien llama esto es
+    /// lo mismo que un Jira que no contesta —no se sabe si la escritura se
+    /// aplico— y ya hay un camino que lo trata bien, con su aviso. Un error nuevo
+    /// obligaria a decidir otra vez en cada sitio que lo mira, y alguno se
+    /// olvidaria.
+    fn check_deadline(&self, url: &str) -> Result<(), JiraError> {
+        match self.deadline {
+            Some(d) if Instant::now() >= d => Err(JiraError::Network {
+                url: url.to_string(),
+                source: format!(
+                    "the review cycle's {} s budget for Jira ran out",
+                    POLL_WRITE_DEADLINE.as_secs()
+                ),
+            }),
+            _ => Ok(()),
         }
     }
 
@@ -1022,7 +1233,7 @@ impl JiraClient {
     pub fn verify_credentials(&self) -> Result<Account, JiraError> {
         let url = format!("{}{}{}", self.base, API_BASE, MYSELF_PATH);
         let req = self
-            .agent
+            .agent()
             .get(&url)
             .header("Authorization", self.auth.expose())
             .header("Accept", "application/json");
@@ -1048,7 +1259,7 @@ impl JiraClient {
     pub fn resolve_project(&self, project_key: &str) -> Result<Project, JiraError> {
         let url = format!("{}{}{}", self.base, API_BASE, PROJECT_SEARCH_PATH);
         let req = self
-            .agent
+            .agent()
             .get(&url)
             .header("Authorization", self.auth.expose())
             .header("Accept", "application/json")
@@ -1133,7 +1344,7 @@ impl JiraClient {
     /// nombre remoto (ver `orchestrator::safe_filename`).
     pub fn download_attachment(&self, url: &str, dest: &Path) -> Result<u64, JiraError> {
         let req = self
-            .agent
+            .agent()
             .get(url)
             .header("Authorization", self.auth.expose())
             // El contenido es binario: pedir `application/json` haria que Jira
@@ -1187,8 +1398,11 @@ impl JiraClient {
     /// que cambia segun donde este la story.
     pub fn available_transitions(&self, key: &str) -> Result<Vec<Transition>, JiraError> {
         let url = self.transitions_url(key);
+        // Ver `check_deadline`: en el camino del ciclo de reviews, lo que acota es
+        // el conjunto y no cada peticion.
+        self.check_deadline(&url).map_err(|e| issue_404(e, key))?;
         let req = self
-            .agent
+            .agent()
             .get(&url)
             .header("Authorization", self.auth.expose())
             .header("Accept", "application/json");
@@ -1240,8 +1454,22 @@ impl JiraClient {
         let url = self.transitions_url(key);
         let body = serde_json::json!({ "transition": { "id": chosen.id } });
 
+        // Ver `check_deadline`. Aqui el error se reetiqueta como `WriteNetwork`
+        // por lo mismo que el fallo de transporte de abajo: quedarse sin
+        // presupuesto ANTES de mandar el POST y que se corte a mitad son el mismo
+        // caso para quien lo lee —no se sabe si la tarjeta se movio— y llamarlos
+        // distinto obligaria a decidirlo otra vez mas arriba.
+        if let Err(e) = self.check_deadline(&url) {
+            return Err(JiraError::WriteNetwork {
+                key: key.to_string(),
+                target: target.to_string(),
+                url,
+                source: e.to_string(),
+            });
+        }
+
         let resp = self
-            .agent
+            .agent()
             .post(&url)
             .header("Authorization", self.auth.expose())
             .header("Accept", "application/json")
@@ -1343,8 +1571,18 @@ impl JiraClient {
         let url = self.comment_url(key);
         let body = serde_json::json!({ "body": comment_doc(text) });
 
+        // Ver `check_deadline`, y `transition_to` para por que `WriteNetwork`.
+        if let Err(e) = self.check_deadline(&url) {
+            return Err(JiraError::WriteNetwork {
+                key: key.to_string(),
+                target: "comment".to_string(),
+                url,
+                source: e.to_string(),
+            });
+        }
+
         let resp = self
-            .agent
+            .agent()
             .post(&url)
             .header("Authorization", self.auth.expose())
             .header("Accept", "application/json")
@@ -1469,7 +1707,7 @@ impl JiraClient {
         project_key: &str,
     ) -> Result<SearchPage, JiraError> {
         let mut req = self
-            .agent
+            .agent()
             .get(url)
             .header("Authorization", self.auth.expose())
             .header("Accept", "application/json")
