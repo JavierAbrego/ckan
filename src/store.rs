@@ -215,6 +215,30 @@ pub struct Store {
     /// story.
     #[serde(default)]
     pub review_cursor: usize,
+    /// POR DONDE EMPIEZA el cupo de SEGUNDO PLANO, el de las stories ya
+    /// aprobadas.
+    ///
+    /// Va aparte de `review_cursor` y no comparte con el porque son DOS COLAS
+    /// distintas con DOS tamaños distintos: las que esperan veredicto se llevan el
+    /// presupuesto entero y las aprobadas solo un cupo pequeño (ver
+    /// `app::APPROVED_QUOTA`). Un unico cursor sobre dos listas de longitudes
+    /// distintas rota mal las dos —el modulo de una no dice nada de la otra— y lo
+    /// que se pierde es justo lo que el cursor existe para dar: que la cola de un
+    /// ciclo sea la cabeza del siguiente. MEDIDO con 3 esperando y 5 aprobadas,
+    /// 12 ciclos: compartido `[4,4,4,0,0]` —dos a CERO—, propio `[3,3,2,2,2]`.
+    ///
+    /// Llega al disco por lo mismo que el otro: es un estado que decide el
+    /// REPARTO, y con el en memoria cada arranque volveria a mirar a las mismas
+    /// aprobadas y un `DISMISSED` sobre la cola no llegaria nunca. MEDIDO por
+    /// SONDA INVERTIDA con arranques REALES de `App` sobre el mismo `StateDir`
+    /// —seis arranques, cinco aprobadas—: sin persistirlo, `[(0,6),(1,0),(2,0),
+    /// (3,0),(4,0)]`, o sea LA MISMA las seis veces y cuatro a cero. Ver
+    /// `app::tests::restarting_ckan_does_not_starve_the_background_queue_either`.
+    ///
+    /// `#[serde(default)]` por la misma razon de las DOS DIRECCIONES del formato,
+    /// y un valor fuera de rango lo mete en rango el modulo del total.
+    #[serde(default)]
+    pub approved_cursor: usize,
 }
 
 fn default_order() -> Vec<usize> {
@@ -392,6 +416,7 @@ impl Default for Store {
             // Por el principio: es lo que hacia antes de persistirse, y sigue
             // siendo lo correcto para un board que nunca ha corrido un ciclo.
             review_cursor: 0,
+            approved_cursor: 0,
         }
     }
 }
@@ -1608,7 +1633,7 @@ mod tests {
     }
 
     #[test]
-    fn the_review_cursor_survives_the_disk_in_both_directions() {
+    fn both_review_cursors_survive_the_disk_in_both_directions() {
         // UN FORMATO TIENE DOS DIRECCIONES, y el cursor del reparto es un campo
         // NUEVO: hay que medir las dos, porque un board escrito por esta version lo
         // puede leer una anterior.
@@ -1626,9 +1651,18 @@ mod tests {
         let mut s = Store::default();
         s.lane_names[0] = "ONE".into();
         s.review_cursor = 5;
+        // LOS DOS CURSORES, y con valores DISTINTOS: son dos colas de longitudes
+        // distintas y comparten codigo de reparto, asi que dos campos que
+        // guardaran lo mismo se leerian igual de bien aunque uno pisara al otro.
+        // Con valores distintos, cruzarlos se ve.
+        s.approved_cursor = 3;
         s.save_without_pruning(&state);
         let back = Store::load(&state);
         assert_eq!(back.review_cursor, 5, "el cursor no volvio del disco");
+        assert_eq!(
+            back.approved_cursor, 3,
+            "el cursor del segundo plano no volvio del disco"
+        );
 
         // DIRECCION 2: UNA VERSION VIEJA LEYENDO UN BOARD NUEVO. Se simula con la
         // forma que el board tenia ANTES —sin el campo— comprobando que lo que la
@@ -1642,6 +1676,11 @@ mod tests {
             "el campo tiene que llegar al fichero: {}",
             raw
         );
+        assert!(
+            raw.contains("approved_cursor"),
+            "el cursor del segundo plano tiene que llegar al fichero: {}",
+            raw
+        );
         // El board SIN el campo —lo que escribiria una version vieja— lo lee esta
         // sin perder nada mas.
         // El board se guarda con sangrado, asi que se quita LA LINEA del campo. Y
@@ -1651,7 +1690,7 @@ mod tests {
         let stripped = {
             let kept: Vec<&str> = raw
                 .lines()
-                .filter(|l| !l.contains("review_cursor"))
+                .filter(|l| !l.contains("review_cursor") && !l.contains("approved_cursor"))
                 .collect();
             let mut out = kept.join("\n");
             if let Some(i) = out.rfind(',') {
@@ -1662,8 +1701,8 @@ mod tests {
             out
         };
         assert!(
-            !stripped.contains("review_cursor"),
-            "la sonda no quito el campo: {}",
+            !stripped.contains("review_cursor") && !stripped.contains("approved_cursor"),
+            "la sonda no quito los campos: {}",
             stripped
         );
         std::fs::write(state.file("board.json"), &stripped)
@@ -1671,6 +1710,10 @@ mod tests {
         let old = Store::load(&state);
         assert_eq!(old.lane_names[0], "ONE", "el resto del board tiene que sobrevivir");
         assert_eq!(old.review_cursor, 0, "sin el campo, se arranca por el principio");
+        assert_eq!(
+            old.approved_cursor, 0,
+            "sin el campo, el segundo plano arranca por el principio"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

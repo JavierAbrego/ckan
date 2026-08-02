@@ -277,8 +277,15 @@ pub enum PrEffect {
 /// y el agregado de la barra es uno solo para todos los eventos del ciclo.
 #[derive(Default)]
 struct AwaitingReview {
-    /// A las que hay que preguntarle a `gh`: clave, worktree y rama.
+    /// Las que ESPERAN VEREDICTO: clave, worktree y rama. Estas son el trabajo
+    /// UTIL del ciclo y se llevan el presupuesto entero.
     waiting: Vec<(String, PathBuf, String)>,
+    /// Las que YA ESTAN APROBADAS, en la misma forma. Van aparte porque su
+    /// lectura casi siempre no dice nada nuevo —el veredicto ya llego— y por
+    /// tanto no puede competir DE IGUAL A IGUAL por el presupuesto con las que
+    /// todavia no lo tienen. Se siguen mirando, pero por un cupo aparte: ver
+    /// `APPROVED_QUOTA`.
+    approved: Vec<(String, PathBuf, String)>,
     /// Las que ACABAN de perder el worktree y todavia no se han anunciado.
     stopped: Vec<String>,
     /// Si se toco el store —una marca puesta o retirada— y hay que persistir.
@@ -405,6 +412,12 @@ pub struct App {
     /// es que el test NO use el reloj para elegir la poblacion. El presupuesto de
     /// TIEMPO se sigue midiendo donde lo que se mide es el tiempo
     /// (`the_review_cycle_never_runs_longer_than_its_own_period`), que es su sitio.
+    ///
+    /// Cuenta las lecturas DEL CICLO ENTERO y no las de cada cola, igual que el
+    /// presupuesto de tiempo al que sustituye: desde que hay dos colas —las que
+    /// esperan veredicto y el segundo plano de `APPROVED_QUOTA`—, contarlo por
+    /// cola le daria a cada una su propio corte y el test mediria un reparto que
+    /// produccion no hace.
     #[cfg(test)]
     review_cut: Option<usize>,
 }
@@ -460,6 +473,55 @@ const REVIEW_POLL: Duration = Duration::from_secs(60);
 /// MEDIDO con un `gh` colgado y 7 stories: ver
 /// `the_review_cycle_never_runs_longer_than_its_own_period`.
 const REVIEW_BUDGET: Duration = Duration::from_secs(45);
+
+/// Cuantas stories YA APROBADAS se miran COMO MUCHO por ciclo.
+///
+/// # El defecto: el trabajo inutil competia de igual a igual con el util
+///
+/// El ciclo preguntaba por TODAS las publicadas con worktree usable, aprobadas
+/// incluidas, en un solo orden. Y una story aprobada NO se retira de `published`
+/// —es el disparador de T14: aprobacion → merge a main— asi que se QUEDA en la
+/// cola para siempre. MEDIDO por SONDA INVERTIDA —quitando solo esta separacion,
+/// con 18 aprobadas y 2 esperando veredicto, una lectura util por ciclo—:
+///
+///   con la separacion:  2 ciclos, 2 lecturas, 0 gastadas en aprobadas
+///   SIN la separacion: 20 ciclos, y `poll_pending` decia
+///                      "checking reviews · 20 stories…" preguntando por 20
+///
+/// Ver `the_stories_that_still_wait_for_a_verdict_go_first` y
+/// `the_polling_notice_counts_the_stories_it_is_going_to_ask`.
+///
+/// Y DEGRADA CON EL USO: cuanto mas lleva el usuario con ckan, mas aprobadas
+/// acumula y mas tarda en enterarse de un review NUEVO — lo contrario de lo que
+/// la herramienta promete. Un recurso escaso se gasta primero en lo que tiene
+/// algo que decir.
+///
+/// # Por que no se dejan de mirar del todo
+///
+/// Porque un `DISMISSED` RETIRA la aprobacion (ver `ReviewOutcome::Dismissed` en
+/// `orchestrator`), asi que una aprobada todavia puede traer noticia. Lo que no
+/// puede es gastar el presupuesto que necesita la que aun espera veredicto. Por
+/// eso van por un CUPO propio y con SU PROPIO CURSOR (`store.approved_cursor`),
+/// que es lo que hace que la cola de las aprobadas rote y ninguna se quede sin
+/// mirar nunca.
+///
+/// # Por que 1
+///
+/// Porque el presupuesto real da 5 lecturas por ciclo (45 s / 9 s del peor caso
+/// por story) y el cupo tiene que ser lo bastante pequeño para que un pico de
+/// aprobadas no se coma el turno de las que esperan: con 1, las que esperan se
+/// llevan 4 de cada 5 lecturas en el peor caso, y con 2 esperando —el escenario
+/// medido— entran LAS DOS en dos ciclos. El coste es el retardo de un
+/// `DISMISSED`: con N aprobadas se mira una por ciclo, o sea como mucho N ciclos
+/// = N minutos. MEDIDO con 19 aprobadas y la que pierde la aprobacion EN EL PEOR
+/// SITIO del orden: 19 ciclos, o sea la cota exacta. Ver
+/// `an_approved_story_still_gets_looked_at_in_the_background`.
+///
+/// El cupo se cuenta ADEMAS contra el presupuesto de tiempo, no en vez de el: es
+/// el tope del CICLO el que garantiza que no se pase de su periodo, y dos topes
+/// en serie tienen que sumarse contra el periodo (5 lecturas · 9 s = 45 s, con
+/// la aprobada dentro y no encima).
+const APPROVED_QUOTA: usize = 1;
 
 impl App {
     pub fn new(state: StateDir) -> App {
@@ -1040,12 +1102,17 @@ impl App {
             return None;
         }
         // Cuenta a las que se les VA A PREGUNTAR, con el mismo criterio que
-        // `stories_awaiting_review` —el worktree tiene que estar usable— pero SIN
-        // tocar el store: esto solo mira. Anunciar "checking reviews · 2 stories"
-        // y preguntar por una sola seria afirmar algo que no ocurre, y las que no
-        // se pueden pollear no gastan proceso ni espera, que es lo unico que este
-        // aviso existe para explicar.
-        let n = self.published_with_usable_worktree();
+        // `stories_awaiting_review` —el worktree tiene que estar usable, y las ya
+        // aprobadas solo entran por su cupo— pero SIN tocar el store: esto solo
+        // mira. Anunciar "checking reviews · 2 stories" y preguntar por una sola
+        // seria afirmar algo que no ocurre, y las que no se pueden pollear no
+        // gastan proceso ni espera, que es lo unico que este aviso existe para
+        // explicar.
+        //
+        // MEDIDO antes del cupo, con 18 aprobadas y 2 esperando veredicto: decia
+        // `checking reviews · 20 stories…` y preguntaba por UNA. El numero tiene
+        // que describir el trabajo REAL, no la poblacion del store.
+        let n = self.stories_to_ask();
         if n == 0 {
             return None;
         }
@@ -1144,58 +1211,61 @@ impl App {
         // de ANTES del arreglo. El `HashMap` de entonces al menos variaba entre
         // ejecuciones. Un estado que decide el REPARTO tiene que llegar al disco.
         // MEDIDO en `restarting_ckan_does_not_starve_the_tail_of_the_board`.
-        let mut waiting = scan.waiting;
-        waiting.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
-        let total = waiting.len();
-        if total > 0 {
-            waiting.rotate_left(self.store.review_cursor % total);
-        }
-        let mut done = 0usize;
-        for (key, worktree_path, branch) in waiting {
-            // Se mira ANTES de empezar otra: lo que se decide aqui es si merece la
-            // pena gastar los 9 s del peor caso de esta story, no cortar una que ya
-            // esta a medias.
-            if started.elapsed() >= self.review_budget {
-                break;
-            }
-            // EL MISMO CORTE, PERO CONTADO. Solo tests: ver `review_cut_after`.
-            #[cfg(test)]
-            if self.review_cut.is_some_and(|max| done >= max) {
-                break;
-            }
-            done += 1;
-            let (event, touched) = self.review_one(&key, &worktree_path, &branch);
-            wrote |= touched;
-            if let Some(e) = event {
-                events.push(e);
-            }
-        }
-        // El cursor avanza LO QUE SE PREGUNTO, para que el ciclo siguiente empiece
-        // justo donde este lo dejo. Se cuenta sobre el total para que no crezca sin
-        // limite, y da igual si `total` cambia entre ciclos: el modulo de arriba lo
-        // vuelve a meter en rango y lo unico que se pierde es un punto de partida,
-        // no una story.
         //
-        // Y MOVERLO CUENTA COMO ESCRITURA: si solo se persistiera cuando ademas
-        // hubo un veredicto, un arranque que lea reviews sin novedad dejaria el
-        // cursor donde estaba y el reinicio volveria a empezar por la cabeza — que
-        // es el defecto entero, por la puerta de atras.
+        // # Y ESTO SE HACE DOS VECES, con DOS COLAS
         //
-        // HUECO DE TEST ANOTADO (deuda, NO se arregla aqui): la mutacion `+ 1` en
-        // lugar de `+ done` SOBREVIVE a la suite. Es deliberado dejarla escrita en
-        // vez de inventar un test que la mate: MEDIDO, el dano real es leve — el
-        // solape avanza mas despacio pero el orden sigue ROTANDO, asi que ninguna
-        // story se queda sin turno y no hay inanicion, que es la propiedad que
-        // estos tests protegen. Un test que la matara estaria fijando el mecanismo
-        // (cuanto avanza el cursor) y no el efecto (que todas pasen), y un test
-        // escrito desde lo que se va a arreglar confirma el arreglo en vez de medir
-        // la clase.
-        if total > 0 {
-            let next = (self.store.review_cursor + done) % total;
-            if next != self.store.review_cursor {
-                self.store.review_cursor = next;
-                wrote = true;
-            }
+        // Las que esperan veredicto van PRIMERO y con el presupuesto entero; las
+        // ya aprobadas, DESPUES y por un cupo pequeño (`APPROVED_QUOTA`) con su
+        // propio cursor. El trabajo INUTIL no puede competir de igual a igual con
+        // el util: ver `APPROVED_QUOTA` para la medida del defecto.
+        //
+        // El reparto de dentro de cada cola es EL MISMO —ordenar, rotar por el
+        // cursor, avanzarlo lo que se hizo— y por eso es UNA funcion
+        // (`poll_queue`) y no dos bucles copiados: dos copias de un reparto
+        // divergen, y la que se olvidara de rotar reintroduciria la inanicion en
+        // su mitad sin que ningun test de la otra lo notara.
+        //
+        // `spent` cuenta las lecturas DEL CICLO ENTERO y viaja entre las dos
+        // colas: lo que corta es un tope del ciclo, no de cada cola.
+        let mut spent = 0usize;
+        let mut cursor = self.store.review_cursor;
+        let (total, done) = self.poll_queue(
+            scan.waiting,
+            &mut cursor,
+            usize::MAX,
+            started,
+            &mut spent,
+            &mut events,
+            &mut wrote,
+        );
+        if cursor != self.store.review_cursor {
+            self.store.review_cursor = cursor;
+            wrote = true;
+        }
+        // EL SEGUNDO PLANO. Se hace DESPUES a proposito: lo que quede de
+        // presupuesto es de las que esperan veredicto, y solo si sobra se gasta en
+        // mirar si a alguna aprobada le retiraron la aprobacion. Con el cupo
+        // delante, un pico de aprobadas volveria a robar el turno.
+        //
+        // Su corte NO se anuncia: las aprobadas que no entran en el cupo no son
+        // "sin preguntar este minuto" sino "miradas por turnos, en segundo plano",
+        // y meterlas en el recuento del corte etiquetaria una poblacion con el
+        // vocabulario de otra — ademas de decir un numero enorme y permanente que
+        // el ciclo siguiente no va a reducir. Lo que el usuario tiene que saber es
+        // cuantas de las que ESPERAN se quedaron fuera.
+        let mut approved_cursor = self.store.approved_cursor;
+        self.poll_queue(
+            scan.approved,
+            &mut approved_cursor,
+            APPROVED_QUOTA,
+            started,
+            &mut spent,
+            &mut events,
+            &mut wrote,
+        );
+        if approved_cursor != self.store.approved_cursor {
+            self.store.approved_cursor = approved_cursor;
+            wrote = true;
         }
         // LO QUE NO SE PREGUNTO SE DICE. Un ciclo que se queda a medias en silencio
         // es un descarte silencioso: el usuario veria `checking reviews · 7
@@ -1231,6 +1301,98 @@ impl App {
         if let Some(msg) = refresh_summary(&[], &events) {
             self.status = msg;
         }
+    }
+
+    /// Recorre UNA cola de stories con el reparto justo: ordena por clave, rota
+    /// por el cursor, pregunta hasta agotar el presupuesto —o el cupo— y AVANZA el
+    /// cursor lo que se hizo. Devuelve `(cuantas habia, cuantas se preguntaron)`.
+    ///
+    /// Es una funcion y no dos bucles copiados porque el reparto es el MISMO para
+    /// las dos colas y solo cambia el cupo: dos copias de un reparto divergen, y
+    /// la copia que se olvidara de rotar reintroduciria la inanicion en su mitad
+    /// —justo el defecto que costo dos rondas— sin que ningun test de la otra
+    /// mitad lo notara. Si arreglas algo en un sitio, arreglalo en TODOS: aqui hay
+    /// UN sitio.
+    ///
+    /// El cursor entra por `&mut` y NO se escribe en el store desde dentro: quien
+    /// llama sabe cual de los dos es y si hay que marcar escritura. Meter aqui el
+    /// `self.store.…` obligaria a pasar cual, que es adivinar desde dentro algo
+    /// que fuera se sabe.
+    ///
+    /// `started` viene de fuera y no se toma aqui: el presupuesto es DEL CICLO
+    /// ENTERO y no de cada cola. Si cada una arrancara su reloj, dos colas
+    /// gastarian dos presupuestos y el ciclo doblaria su periodo — que es
+    /// exactamente el defecto de varios topes en serie que nadie suma. Por lo
+    /// mismo `spent` cuenta las lecturas DEL CICLO y no las de esta cola.
+    fn poll_queue(
+        &mut self,
+        mut queue: Vec<(String, PathBuf, String)>,
+        cursor: &mut usize,
+        quota: usize,
+        started: Instant,
+        spent: &mut usize,
+        events: &mut Vec<Published>,
+        wrote: &mut bool,
+    ) -> (usize, usize) {
+        queue.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
+        let total = queue.len();
+        if total == 0 {
+            return (0, 0);
+        }
+        queue.rotate_left(*cursor % total);
+        let mut done = 0usize;
+        for (key, worktree_path, branch) in queue {
+            // El CUPO se mira igual que el presupuesto —antes de empezar otra— y
+            // por lo mismo: lo que se decide es si merece la pena gastar los 9 s
+            // del peor caso de esta story.
+            if done >= quota {
+                break;
+            }
+            // Se mira ANTES de empezar otra: lo que se decide aqui es si merece la
+            // pena gastar los 9 s del peor caso de esta story, no cortar una que ya
+            // esta a medias.
+            if started.elapsed() >= self.review_budget {
+                break;
+            }
+            // EL MISMO CORTE, PERO CONTADO. Solo tests: ver `review_cut_after`.
+            // Cuenta sobre `spent`, que es el gasto DEL CICLO: el presupuesto que
+            // sustituye tambien es del ciclo entero, y contarlo por cola daria a
+            // cada una su propio corte — o sea mediria un reparto que produccion
+            // no hace.
+            #[cfg(test)]
+            if self.review_cut.is_some_and(|max| *spent >= max) {
+                break;
+            }
+            done += 1;
+            *spent += 1;
+            let (event, touched) = self.review_one(&key, &worktree_path, &branch);
+            *wrote |= touched;
+            if let Some(e) = event {
+                events.push(e);
+            }
+        }
+        // El cursor avanza LO QUE SE PREGUNTO, para que el ciclo siguiente empiece
+        // justo donde este lo dejo. Se cuenta sobre el total para que no crezca sin
+        // limite, y da igual si `total` cambia entre ciclos: el modulo de arriba lo
+        // vuelve a meter en rango y lo unico que se pierde es un punto de partida,
+        // no una story.
+        //
+        // Y MOVERLO CUENTA COMO ESCRITURA —lo marca quien llama—: si solo se
+        // persistiera cuando ademas hubo un veredicto, un arranque que lea reviews
+        // sin novedad dejaria el cursor donde estaba y el reinicio volveria a
+        // empezar por la cabeza, que es el defecto entero por la puerta de atras.
+        //
+        // HUECO DE TEST ANOTADO (deuda, NO se arregla aqui): la mutacion `+ 1` en
+        // lugar de `+ done` SOBREVIVE a la suite. Es deliberado dejarla escrita en
+        // vez de inventar un test que la mate: MEDIDO, el dano real es leve — el
+        // solape avanza mas despacio pero el orden sigue ROTANDO, asi que ninguna
+        // story se queda sin turno y no hay inanicion, que es la propiedad que
+        // estos tests protegen. Un test que la matara estaria fijando el mecanismo
+        // (cuanto avanza el cursor) y no el efecto (que todas pasen), y un test
+        // escrito desde lo que se va a arreglar confirma el arreglo en vez de medir
+        // la clase.
+        *cursor = (*cursor + done) % total;
+        (total, done)
     }
 
     /// Las stories que tienen Pull Request y estan esperando revision, con el
@@ -1327,26 +1489,54 @@ impl App {
             if self.store.clear_polling_stopped(&key) {
                 out.wrote = true;
             }
-            out.waiting.push((key, path, pr.branch));
+            // LAS DOS POBLACIONES SE SEPARAN AQUI, que es donde se sabe quien es
+            // quien. Una story YA APROBADA no espera veredicto: el suyo llego, y
+            // sigue en `published` porque la aprobacion es el disparador de T14
+            // —no porque quede algo que leer—. Meterla en la misma cola que las
+            // que aun esperan la hace competir de igual a igual por el
+            // presupuesto, y como una aprobada no deja de estarlo, la cola crece
+            // sin parar y el ciclo se va gastando entero en lecturas que no dicen
+            // nada. Ver `APPROVED_QUOTA`.
+            if self.store.is_approved(&key) {
+                out.approved.push((key, path, pr.branch));
+            } else {
+                out.waiting.push((key, path, pr.branch));
+            }
         }
         out
     }
 
-    /// Cuantas stories publicadas tienen HOY un worktree usable, sin tocar nada.
+    /// Por CUANTAS stories va a preguntar el ciclo que viene, sin tocar nada.
     ///
     /// Es la mitad que se puede preguntar desde `&self`: `stories_awaiting_review`
     /// escribe —pone y retira la marca— y por eso no sirve para un aviso que solo
-    /// mira. Comparte el criterio con ella (`worktree::is_usable`) y no lo
-    /// reinventa: dos formas de contar lo mismo acabarian dando dos numeros.
-    fn published_with_usable_worktree(&self) -> usize {
+    /// mira. Comparte los DOS criterios con ella y no los reinventa: el worktree
+    /// tiene que estar usable (`worktree::is_usable`) y las ya aprobadas solo
+    /// entran por el cupo de segundo plano (`APPROVED_QUOTA`). Dos formas de
+    /// contar lo mismo acabarian dando dos numeros, y el numero de este aviso es
+    /// justo el que no puede mentir.
+    ///
+    /// NO descuenta el corte del presupuesto, y es deliberado: cuantas caben lo
+    /// decide el reloj MIENTRAS el ciclo corre, y esto se dibuja ANTES. Las que se
+    /// queden fuera se dicen luego, con su numero, en `review_budget_summary`.
+    fn stories_to_ask(&self) -> usize {
         let Source::Jira(_) = &self.source else {
             return 0;
         };
-        self.store
-            .published_stories()
-            .into_iter()
-            .filter(|(_, pr)| crate::worktree::is_usable(Path::new(&pr.worktree_path)))
-            .count()
+        let mut waiting = 0usize;
+        let mut approved = 0usize;
+        for (key, pr) in self.store.published_stories() {
+            if !crate::worktree::is_usable(Path::new(&pr.worktree_path)) {
+                continue;
+            }
+            if self.store.is_approved(&key) {
+                approved += 1;
+            } else {
+                waiting += 1;
+            }
+        }
+        // Las que esperan veredicto, ENTERAS; las aprobadas, como mucho el cupo.
+        waiting + approved.min(APPROVED_QUOTA)
     }
 
     /// Lee los reviews de UNA story y actua. Devuelve QUE CONTAR —`None` si no
@@ -7712,6 +7902,56 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
              'pr create'*) echo https://github.com/me/repo/pull/45; exit 0;;\n\
              esac\nexit 0",
         ),
+        // EL ESCENARIO DEL AUDITOR: una poblacion YA APROBADA que no deja de
+        // estarlo, y unas pocas que TODAVIA ESPERAN VEREDICTO.
+        //
+        // Las ramas `feat/settled-*` contestan siempre el MISMO `APPROVED` (`r1`):
+        // es lo que hace una story ya aprobada en la vida real —el veredicto llego
+        // y no cambia—, asi que cada lectura suya es una lectura DESPERDICIADA. Las
+        // `feat/verdict-*` traen la noticia que el usuario espera.
+        //
+        // Todas contestan AL INSTANTE y ninguna se cuelga a proposito: asi lo que
+        // el test mide es A QUIEN se le pregunto y en cuantos ciclos llegaron los
+        // veredictos, sin que el reloj de pared elija la poblacion.
+        (
+            "gh-review-settled-or-verdict",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*)\n\
+             case \"$3\" in\n\
+             *verdict-changes*) echo '{\"url\":\"https://github.com/me/repo/pull/71\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"CHANGES_REQUESTED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             *verdict-approved*) echo '{\"url\":\"https://github.com/me/repo/pull/72\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             *) echo '{\"url\":\"https://github.com/me/repo/pull/70\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-01T00:00:00Z\"}]}'; exit 0;;\n\
+             esac;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/70; exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // LA MISMA POBLACION APROBADA, pero a UNA de ellas —la rama
+        // `feat/settled-dismissed`— le RETIRAN la aprobacion: `r2` = DISMISSED.
+        //
+        // Es lo que hace falta para medir cuanto tarda el segundo plano en
+        // enterarse: la noticia esta ahi desde el primer ciclo y lo unico que la
+        // retrasa es el turno del cupo.
+        (
+            "gh-review-settled-one-dismissed",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*)\n\
+             case \"$3\" in\n\
+             *settled-dismissed*) echo '{\"url\":\"https://github.com/me/repo/pull/73\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-01T00:00:00Z\"},\
+             {\"id\":\"r2\",\"state\":\"DISMISSED\",\"submittedAt\":\"2026-01-03T00:00:00Z\"}]}'; exit 0;;\n\
+             *) echo '{\"url\":\"https://github.com/me/repo/pull/70\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-01T00:00:00Z\"}]}'; exit 0;;\n\
+             esac;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/73; exit 0;;\n\
+             esac\nexit 0",
+        ),
     ];
 
     /// Las invocaciones que el `gh` de mentira dejo registradas junto al
@@ -11358,6 +11598,543 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
         // Por RUTA EXACTA y solo lo que este test creo.
         let _ = std::fs::remove_dir_all(state.root());
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_stories_that_still_wait_for_a_verdict_go_first() {
+        // EL MAYOR: LAS YA APROBADAS SE COMIAN EL PRESUPUESTO.
+        //
+        // Una story aprobada NO se retira de `published` —es el disparador de T14:
+        // aprobacion → merge a main— asi que se queda en la cola de polling para
+        // siempre. Y el filtro solo miraba `worktree::is_usable`, nunca
+        // `is_approved`: cada aprobada gastaba una lectura por ciclo para volver a
+        // leer el mismo `APPROVED` que ya estaba en disco.
+        //
+        // MEDIDO con el producto real ANTES del arreglo, 18 aprobadas + 2
+        // esperando veredicto y presupuesto para 1 lectura por ciclo:
+        //
+        //   ciclos hasta enterarse de LOS DOS = 19   (= 19 MINUTOS)
+        //   lecturas 20, de ellas 18 DESPERDICIADAS en aprobadas (90%)
+        //
+        // Y DEGRADA CON EL USO: cuantas mas aprobadas acumula el usuario, mas
+        // tarda en enterarse de un review nuevo.
+        //
+        // LO QUE SE MIDE: en cuantos CICLOS llegan los dos veredictos, contando
+        // las lecturas desde el log del `gh` falso —la unica fuente que no viene
+        // del propio ckan—.
+        //
+        // El corte se decide POR NUMERO (`review_cut_after`) y no con un
+        // presupuesto pequeño: con el reloj, quien entra en el corte lo decide la
+        // maquina y el test se vuelve flaky, que es lo que costo la ronda 8.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-approved-budget") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let path = repo.to_string_lossy().into_owned();
+
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-settled-or-verdict"))
+            .with_timeout(Duration::from_millis(2000));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+
+        // 18 YA APROBADAS. Sus claves van DELANTE en el orden por clave
+        // (`RM-100`..`RM-117`) a proposito: asi, si compitieran de igual a igual,
+        // se llevarian el turno entero y las dos que esperan no entrarian nunca —
+        // que es exactamente el defecto que se mide.
+        let settled = 18usize;
+        for i in 0..settled {
+            let key = format!("RM-{}", 100 + i);
+            a.store
+                .set_published(&key, &path, &format!("feat/settled-{}", i));
+            // La marca de aprobada la pone el propio ciclo de review; aqui se
+            // siembra porque lo que se mide es el reparto DESDE ese estado, que es
+            // el que el usuario tiene tras semanas de uso.
+            a.store.set_approved(&key);
+        }
+        // 2 ESPERANDO VEREDICTO, con las claves MAS ALTAS.
+        a.store
+            .set_published("RM-900", &path, "feat/verdict-changes");
+        a.store
+            .set_published("RM-901", &path, "feat/verdict-approved");
+
+        // UNA LECTURA UTIL POR CICLO. Es el caso duro: con el presupuesto real
+        // caben cinco, y con una sola el defecto se ve sin ambiguedad —cada ciclo
+        // desperdiciado es un ciclo entero—.
+        a.review_cut_after(1);
+
+        // SONDA: el aviso previo dice el numero REAL, no la poblacion del store.
+        // Con 18 aprobadas y 2 esperando son 2 + el cupo = 3, y NO 20.
+        let pending = a.poll_pending().unwrap_or_default();
+        assert!(
+            pending.contains("3 stories"),
+            "el aviso no describe el trabajo real: {}",
+            pending
+        );
+
+        // CUANTOS CICLOS hasta que llegan LOS DOS veredictos. Se cuenta hasta un
+        // tope generoso para que el test no dependa de acertar el numero: lo que
+        // se afirma abajo es que son POCOS, no cual exactamente.
+        let mut cycles_to_both = None;
+        let max_cycles = 25usize;
+        for c in 1..=max_cycles {
+            assert!(a.poll_reviews(), "el ciclo {} corre", c);
+            if a.store.wants_changes("RM-900") && a.store.is_approved("RM-901") {
+                cycles_to_both = Some(c);
+                break;
+            }
+        }
+        let cycles = cycles_to_both.unwrap_or_else(|| {
+            panic!(
+                "los dos veredictos no llegaron en {} ciclos: changes={} approved={}",
+                max_cycles,
+                a.store.wants_changes("RM-900"),
+                a.store.is_approved("RM-901")
+            )
+        });
+        // POCOS CICLOS, no 19. Con UNA lectura util por ciclo —el caso duro que
+        // este test monta— el minimo posible es 2, y eso es lo MEDIDO; se deja
+        // margen hasta 4 para no fijar el mecanismo. Con el presupuesto REAL
+        // (5 lecturas por ciclo) MEDIDO 1 ciclo, o sea UN minuto contra 19.
+        // Y la sonda invertida —devolver las aprobadas a la misma cola— MEDIDA
+        // aqui mismo: 20 ciclos.
+        assert!(
+            cycles <= 4,
+            "los dos veredictos tardaron {} ciclos (antes del arreglo: 19)",
+            cycles
+        );
+
+        // Y EL REPARTO DE LAS LECTURAS, contado desde el log del `gh` falso. La
+        // inmensa mayoria tiene que haberse gastado en las que esperaban, no en
+        // las aprobadas: antes eran 18 de 20 desperdiciadas (90%).
+        let log = gh_log(&repo);
+        let reads = |needle: &str| {
+            log.iter()
+                .filter(|l| l.contains("reviews") && l.contains(needle))
+                .count()
+        };
+        let on_verdict = reads("feat/verdict-");
+        let on_settled = reads("feat/settled-");
+        assert!(
+            on_verdict >= 2,
+            "sonda: no se llego a preguntar por las dos que esperaban: {} lecturas",
+            on_verdict
+        );
+        assert!(
+            on_settled < on_verdict,
+            "las aprobadas siguen comiendose el presupuesto: {} lecturas en aprobadas contra {} en las que esperaban",
+            on_settled,
+            on_verdict
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn an_approved_story_still_gets_looked_at_in_the_background() {
+        // LAS APROBADAS NO SE DEJAN DE MIRAR DEL TODO.
+        //
+        // Un `DISMISSED` RETIRA la aprobacion, asi que una story aprobada todavia
+        // puede traer noticia. Bajarlas de prioridad no puede convertirse en
+        // dejarlas de mirar: eso seria cambiar un defecto por otro peor —la
+        // aprobacion se quedaria pegada para siempre—.
+        //
+        // LO QUE SE MIDE: que la retirada LLEGA, y EN CUANTOS CICLOS. Con el cupo
+        // de una por ciclo y 18 aprobadas, el peor caso es 18 ciclos = 18 minutos;
+        // aqui la que trae la noticia esta al final del orden por clave, o sea EN
+        // EL PEOR SITIO, y la rotacion del cursor es lo unico que la alcanza.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-approved-dismissed") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let path = repo.to_string_lossy().into_owned();
+
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-settled-one-dismissed"))
+            .with_timeout(Duration::from_millis(2000));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+
+        let settled = 18usize;
+        for i in 0..settled {
+            let key = format!("RM-{}", 100 + i);
+            a.store
+                .set_published(&key, &path, &format!("feat/settled-{}", i));
+            a.store.set_approved(&key);
+        }
+        // LA QUE PIERDE LA APROBACION, con la clave MAS ALTA: le toca la ultima
+        // del orden, que es el peor caso del cupo.
+        a.store
+            .set_published("RM-900", &path, "feat/settled-dismissed");
+        a.store.set_approved("RM-900");
+
+        // Sin cupo NO habria nada que medir: el corte por numero se deja en 1 para
+        // que ni siquiera el presupuesto de tiempo pueda regalar lecturas de mas.
+        a.review_cut_after(1);
+
+        let total = settled + 1;
+        let mut cycles = None;
+        // Un tope holgado: lo que se afirma es que llega, y el numero se imprime.
+        for c in 1..=(total * 3) {
+            assert!(a.poll_reviews(), "el ciclo {} corre", c);
+            if !a.store.is_approved("RM-900") {
+                cycles = Some(c);
+                break;
+            }
+        }
+        let cycles = cycles.unwrap_or_else(|| {
+            panic!(
+                "la retirada de la aprobacion NUNCA llego en {} ciclos: el segundo plano no mira",
+                total * 3
+            )
+        });
+        // EL NUMERO, y su cota: con el cupo de una por ciclo y 19 aprobadas, el
+        // peor caso es 19 ciclos. Se afirma la COTA —no el valor exacto— porque lo
+        // que hay que garantizar es que la noticia llega en tiempo acotado, no en
+        // que turno concreto cae.
+        assert!(
+            cycles <= total,
+            "el DISMISSED tardo {} ciclos con {} aprobadas: la cola de segundo plano no rota",
+            cycles,
+            total
+        );
+        // SONDA DE CONTROL: se le pregunto de verdad A ELLA, y por el log del `gh`
+        // falso. Sin esto, un test que solo mira el store podria pasar porque
+        // alguien limpio la marca por otro camino.
+        let asked = gh_log(&repo)
+            .iter()
+            .filter(|l| l.contains("reviews") && l.contains("feat/settled-dismissed"))
+            .count();
+        assert!(
+            asked >= 1,
+            "sonda: nunca se le pregunto a la que traia el DISMISSED"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_background_queue_has_its_own_cursor_and_none_of_it_starves() {
+        // EL SEGUNDO PLANO TAMBIEN TIENE QUE ROTAR — Y CON SU PROPIO CURSOR.
+        //
+        // Las dos colas tienen LONGITUDES DISTINTAS, y un cursor unico se mete en
+        // rango con el modulo de la cola que lo escribio: el `% 3` de las que
+        // esperan no dice nada de una cola de 5 aprobadas. El resultado es que el
+        // punto de partida del segundo plano solo toma los valores que la OTRA
+        // cola le deja, y las aprobadas de mas alla de ese rango NO SE MIRAN
+        // NUNCA — o sea la inanicion de la ronda 6, otra vez, en la mitad nueva.
+        //
+        // MEDIDO con esta misma poblacion (3 esperando, 5 aprobadas, 4 lecturas
+        // por ciclo, 12 ciclos):
+        //
+        //   cursor COMPARTIDO -> [4, 4, 4, 0, 0]   dos aprobadas a CERO
+        //   cursor PROPIO     -> [3, 3, 2, 2, 2]   ninguna a cero
+        //
+        // Lo que se mide es el EFECTO —que ninguna se quede sin mirar— y no el
+        // mecanismo: cualquier reparto que las alcance a todas deja este test en
+        // verde.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-background-cursor") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let path = repo.to_string_lossy().into_owned();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-settled-or-verdict"))
+            .with_timeout(Duration::from_millis(2000));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+
+        // CINCO APROBADAS. Una rama distinta por story: es lo unico que permite
+        // saber A QUIEN se pregunto desde el log del `gh` falso.
+        let approved = 5usize;
+        for i in 0..approved {
+            let key = format!("RM-{}", 100 + i);
+            a.store
+                .set_published(&key, &path, &format!("feat/settled-{}", i));
+            a.store.set_approved(&key);
+        }
+        // TRES ESPERANDO VEREDICTO, y que NO se lo den: `feat/quiet-*` cae en la
+        // rama por defecto del `gh` falso, que contesta un `APPROVED` con id `r1`…
+        // asi que hay que impedir que se aprueben o la poblacion cambiaria a mitad
+        // del test y estariamos midiendo otra cosa. Se usan ramas que contestan lo
+        // mismo SIEMPRE y se comprueba abajo que siguen siendo tres.
+        //
+        // Lo que hace falta es solo que la cola de las que esperan tenga OTRA
+        // LONGITUD que la de las aprobadas, que es lo que hace divergir los dos
+        // modulos.
+        let waiting = 3usize;
+        for i in 0..waiting {
+            a.store.set_published(
+                &format!("RM-{}", 900 + i),
+                &path,
+                &format!("feat/verdict-changes-{}", i),
+            );
+        }
+
+        // CUATRO LECTURAS POR CICLO: las tres que esperan y UNA aprobada, que es
+        // el reparto que produccion hace con el presupuesto real. Por numero y no
+        // por reloj: el reloj de pared elegiria la poblacion y volveria el test
+        // flaky.
+        a.review_cut_after(4);
+
+        let cycles = 12usize;
+        for c in 1..=cycles {
+            assert!(a.poll_reviews(), "el ciclo {} corre", c);
+        }
+
+        // A QUIEN SE MIRO, desde el log del `gh` falso.
+        let log = gh_log(&repo);
+        let per_settled: Vec<(usize, usize)> = (0..approved)
+            .map(|i| {
+                let b = format!("feat/settled-{}", i);
+                (
+                    i,
+                    log.iter()
+                        .filter(|l| l.contains("reviews") && l.contains(&b))
+                        .count(),
+                )
+            })
+            .collect();
+        // SONDA DE CONTROL: el cupo MORDIO. Sin corte no hay cola que morirse de
+        // hambre y el test mediria el montaje.
+        let total_settled: usize = per_settled.iter().map(|(_, n)| n).sum();
+        assert!(
+            total_settled < approved * cycles,
+            "sonda: no se corto nada, el cupo no esta mordiendo: {:?}",
+            per_settled
+        );
+        // SONDA DE CONTROL 2: la poblacion no cambio a mitad del test. Si una de
+        // las que esperaban se hubiera aprobado, las dos colas cambiarian de
+        // tamaño y el reparto medido seria el de otro escenario.
+        let still_waiting = (0..waiting)
+            .filter(|i| !a.store.is_approved(&format!("RM-{}", 900 + i)))
+            .count();
+        assert_eq!(
+            still_waiting, waiting,
+            "sonda: la poblacion cambio a mitad del test"
+        );
+        // LO QUE SE MIDE: NINGUNA APROBADA A CERO. Con el cursor compartido,
+        // dos de las cinco no se miraban en 12 ciclos.
+        let starved: Vec<usize> = per_settled
+            .iter()
+            .filter(|(_, n)| *n == 0)
+            .map(|(i, _)| *i)
+            .collect();
+        assert!(
+            starved.is_empty(),
+            "aprobadas que NO se miraron en {} ciclos: {:?} — reparto {:?}",
+            cycles,
+            starved,
+            per_settled
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn restarting_ckan_does_not_starve_the_background_queue_either() {
+        // LA INANICION POR REINICIO, EN LA MITAD NUEVA.
+        //
+        // El cupo de segundo plano tiene su propio cursor, y ese cursor decide EL
+        // REPARTO: si se queda en memoria, cada arranque vuelve a mirar a la misma
+        // cabeza y las aprobadas del final NO SE MIRAN NUNCA — o sea que un
+        // `DISMISSED` sobre ellas no llega jamas. Es exactamente el defecto que la
+        // ronda 6 cerro para la otra cola, y una cola nueva lo reintroduce si
+        // nadie mide su mitad.
+        //
+        // SE MIDE CON ARRANQUES REALES y no con una simulacion: se construyen
+        // varios `App` distintos sobre EL MISMO `StateDir`, con un ciclo cada uno,
+        // que es lo que hace un usuario que abre y cierra ckan.
+        //
+        // MEDIDO con el cursor del segundo plano en memoria, 5 aprobadas y 5
+        // arranques: solo la PRIMERA se miro, las otras cuatro a cero.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-restart-background") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let path = repo.to_string_lossy().into_owned();
+        let approved = 5usize;
+
+        // EL MISMO `StateDir` para todos los arranques: es lo que convierte esto
+        // en reinicios del producto. No se usa `scratch_app` porque su guarda
+        // borra el directorio al soltarse, y aqui tiene que sobrevivir. Se recoge
+        // por RUTA EXACTA al final.
+        let state = StateDir::at(std::env::temp_dir().join(format!(
+            "ckan-restart-background-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+
+        {
+            let mut seed = Store::load(&state);
+            for i in 0..approved {
+                let key = format!("RM-{}", 100 + i);
+                seed.set_published(&key, &path, &format!("feat/settled-{}", i));
+                // `set_published` limpia las marcas de review, asi que la
+                // aprobacion va DESPUES: al reves quedaria una poblacion de
+                // "esperando veredicto" y el test mediria la otra cola.
+                seed.set_approved(&key);
+            }
+            seed.save_without_pruning(&state);
+        }
+
+        // UN ARRANQUE MAS QUE APROBADAS: con exactamente `approved` el cursor da
+        // la vuelta entera y vuelve a 0, que es indistinguible de no haberse
+        // movido. Con uno mas, la sonda del disco de abajo mide algo.
+        let restarts = approved + 1;
+        for _ in 0..restarts {
+            let gh = crate::github::Gh::at(fake_gh_script("gh-review-settled-or-verdict"))
+                .with_timeout(Duration::from_millis(2000));
+            let mut a = App::empty(
+                state.clone(),
+                Source::Jira(Jira {
+                    board: board_with("In Progress"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: base.clone(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments::default(),
+                    gh,
+                }),
+            );
+            a.tmux_answered = true;
+            a.poll_reviews_every(Duration::from_millis(0));
+            assert!(a.poll_reviews(), "el ciclo del arranque corre");
+        }
+
+        // A QUIEN SE MIRO, desde el log del `gh` falso.
+        let log = gh_log(&repo);
+        let per_settled: Vec<(usize, usize)> = (0..approved)
+            .map(|i| {
+                let b = format!("feat/settled-{}", i);
+                (
+                    i,
+                    log.iter()
+                        .filter(|l| l.contains("reviews") && l.contains(&b))
+                        .count(),
+                )
+            })
+            .collect();
+        // SONDA DE CONTROL: el cupo MORDIO. Sin corte no hay cola que morirse de
+        // hambre y el test mediria el montaje.
+        let total: usize = per_settled.iter().map(|(_, n)| n).sum();
+        assert!(
+            total < approved * restarts,
+            "sonda: no se corto nada, el cupo no esta mordiendo: {:?}",
+            per_settled
+        );
+        // LO QUE SE MIDE: NINGUNA A CERO en `restarts` arranques.
+        let starved: Vec<usize> = per_settled
+            .iter()
+            .filter(|(_, n)| *n == 0)
+            .map(|(i, _)| *i)
+            .collect();
+        assert!(
+            starved.is_empty(),
+            "aprobadas que NO se miraron en {} arranques: {:?} — reparto {:?}",
+            restarts,
+            starved,
+            per_settled
+        );
+        // Y EL CURSOR DEL SEGUNDO PLANO LLEGO AL DISCO: es el estado que decide su
+        // reparto, y sin el en el board el arreglo dependeria de que el proceso
+        // siga vivo.
+        let on_disk = Store::load(&state);
+        assert!(
+            on_disk.approved_cursor > 0,
+            "el cursor del segundo plano no se persistio: {}",
+            on_disk.approved_cursor
+        );
+
+        // Por RUTA EXACTA y solo lo que este test creo.
+        let _ = std::fs::remove_dir_all(state.root());
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_polling_notice_counts_the_stories_it_is_going_to_ask() {
+        // ANUNCIAR UN NUMERO Y TRABAJAR SOBRE OTRO ES AFIRMAR ALGO QUE NO OCURRE.
+        //
+        // El propio comentario de `poll_pending` lo dice, y aun asi contaba TODAS
+        // las publicadas con worktree usable — aprobadas incluidas, que no tienen
+        // nada que decir. MEDIDO con 18 aprobadas + 2 esperando: decia `checking
+        // reviews · 20 stories…` y el ciclo preguntaba por 1.
+        //
+        // Este test NO construye el mensaje a mano: sale de `poll_pending` con un
+        // store real y un worktree real en disco, que es el camino que lo produce.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-pending-number") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let path = repo.to_string_lossy().into_owned();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-settled-or-verdict"))
+            .with_timeout(Duration::from_millis(2000));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+
+        // SONDA DE CONTROL: sin ninguna publicada no hay aviso. Es lo que
+        // distingue "no toca decir nada" de "el numero es cero".
+        assert!(
+            a.poll_pending().is_none(),
+            "sin publicadas no hay nada que anunciar: {:?}",
+            a.poll_pending()
+        );
+
+        // DOS QUE ESPERAN VEREDICTO: el aviso dice DOS.
+        a.store
+            .set_published("RM-900", &path, "feat/verdict-changes");
+        a.store
+            .set_published("RM-901", &path, "feat/verdict-approved");
+        let two = a.poll_pending().unwrap_or_default();
+        assert!(
+            two.contains("2 stories"),
+            "con dos esperando veredicto tiene que decir 2: {}",
+            two
+        );
+
+        // Y AHORA 18 APROBADAS ENCIMA. El trabajo real no crece en 18: crece en el
+        // CUPO, o sea en una. El aviso tiene que decir 3, NO 20.
+        for i in 0..18 {
+            let key = format!("RM-{}", 100 + i);
+            a.store
+                .set_published(&key, &path, &format!("feat/settled-{}", i));
+            a.store.set_approved(&key);
+        }
+        let with_settled = a.poll_pending().unwrap_or_default();
+        assert!(
+            !with_settled.contains("20 stories"),
+            "el aviso sigue contando la poblacion del store y no el trabajo: {}",
+            with_settled
+        );
+        assert!(
+            with_settled.contains("3 stories"),
+            "el aviso tiene que decir 2 esperando + 1 de cupo = 3: {}",
+            with_settled
+        );
+        // Y CABE: la barra no hace wrap y lo que no cabe se descarta.
+        assert!(
+            with_settled.chars().count() <= STATUS_COLS,
+            "{} columnas para {}: {}",
+            with_settled.chars().count(),
+            STATUS_COLS,
+            with_settled
+        );
+
+        // LA OTRA MITAD DEL NUMERO: el ciclo pregunta por LAS QUE SE ANUNCIARON.
+        // Un aviso veraz que luego se desmintiera por el log seria el mismo
+        // defecto por el otro lado.
+        let announced = 3usize;
+        assert!(a.poll_reviews(), "el ciclo corre");
+        let asked = review_reads(&repo);
+        assert_eq!(
+            asked, announced,
+            "se anuncio {} y se pregunto por {}: {:?}",
+            announced,
+            asked,
+            gh_log(&repo)
+        );
+
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
 
