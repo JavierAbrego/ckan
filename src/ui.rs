@@ -2289,7 +2289,10 @@ mod tests {
     /// funcion dejaba un `ckan-ui-tests/ckan/` en el temporal en cada pasada
     /// justo debajo del comentario que afirmaba que aqui nadie escribe.
     fn scratch_state() -> crate::store::StateDir {
-        crate::store::StateDir::at(std::env::temp_dir().join("ckan-ui-tests"))
+        // Bajo la raiz del proceso. Sigue siendo COMPARTIDO y sin pid —el nombre
+        // no lleva contador— porque estos tests no escriben dentro; lo que cambia
+        // es que ahora cuelga de algo que el arranque siguiente barre.
+        crate::store::StateDir::at(crate::testtmp::root().join("ui-tests"))
     }
 
     /// Un repo git DE VERDAD y con la ruta LARGA, para los tests que atraviesan
@@ -2302,13 +2305,18 @@ mod tests {
     /// pinte la fila `(existing worktree, not ...)`, que es una de las que el peor
     /// caso real necesita. Sin ella el cuadro sale una fila mas corto y el test
     /// mediria un caso mas facil que el que el usuario tiene.
-    fn a_deep_scratch_repo(name: &str, slug: &str) -> Option<std::path::PathBuf> {
-        let root = std::env::temp_dir()
-            .join(format!("ckan-ui-repos-{}", std::process::id()))
+    /// Devuelve el guarda ADEMAS de la ruta: el worktree hermano cuelga del
+    /// mismo directorio, asi que soltarlo aqui borraria el fixture antes de que
+    /// el test lo mire. El llamante solo tiene que mantenerlo vivo.
+    fn a_deep_scratch_repo(
+        name: &str,
+        slug: &str,
+    ) -> Option<(std::path::PathBuf, crate::testtmp::Scratch)> {
+        let scratch = crate::testtmp::Scratch::new("ui-repos");
+        let root = scratch
             .join(name)
             .join("work/proyectos/muy/larga")
             .join("revolucionmusic.com");
-        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).ok()?;
         let git = |dir: &std::path::Path, args: &[&str]| {
             std::process::Command::new("git")
@@ -2345,7 +2353,7 @@ mod tests {
         ) {
             return None;
         }
-        Some(root)
+        Some((root, scratch))
     }
 
     /// Lo que la pista ocupa EN COLUMNAS de terminal, que es la unidad en la que
@@ -2705,7 +2713,7 @@ mod tests {
         // un directorio inventado corta el camino antes de la confirmacion — que
         // es justo la trampa del fixture que ya ha caido seis veces. Con la ruta
         // LARGA, que es la que hace que el valor se recorte.
-        let Some(repo) = a_deep_scratch_repo("m1-real-path", "project-1234") else {
+        let Some((repo, _scratch)) = a_deep_scratch_repo("m1-real-path", "project-1234") else {
             return;
         };
         if let Source::Jira(j) = &mut a.source {

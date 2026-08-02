@@ -1004,7 +1004,13 @@ mod tests {
     fn fake_gh(name: &str) -> PathBuf {
         static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let dir = DIR.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("ckan-gh-tests-{}", std::process::id()));
+            // Los scripts viven mientras dure el proceso —los ejecutan tests que
+            // corren en cualquier momento—, asi que este `Scratch` se filtra a
+            // proposito con `into_kept`: recogerlo aqui borraria los scripts en
+            // cuanto saliera el `get_or_init`. Lo que impide que se acumule NO es
+            // su `Drop` sino que cuelga de la raiz del proceso, que el arranque
+            // siguiente barre entera.
+            let dir = crate::testtmp::Scratch::new("gh-tests").into_kept();
             let _ = std::fs::create_dir_all(&dir);
             for (n, body) in FAKE_GH {
                 let path = dir.join(n);
@@ -1122,14 +1128,27 @@ mod tests {
     /// invocaciones en `../.gh-log` —relativo al directorio de ejecucion, que es
     /// lo unico estable: la suite corre en HILOS del mismo proceso, asi que una
     /// variable de entorno la verian todos los tests a la vez.
-    fn scratch_cwd(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("ckan-gh-cwd-{}", std::process::id()))
-            .join(name)
-            .join("wt");
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
-        let _ = std::fs::create_dir_all(&dir);
-        dir
+    /// Devuelve el GUARDA, no la ruta: el `.gh-log` que el `gh` de mentira
+    /// escribe es HERMANO del directorio de ejecucion, asi que el guarda tiene
+    /// que abarcar al padre de los dos. Con la ruta pelada el log sobrevivia al
+    /// test y se iba acumulando —905 directorios medidos en disco.
+    struct ScratchCwd {
+        _dir: crate::testtmp::Scratch,
+        cwd: PathBuf,
+    }
+
+    impl std::ops::Deref for ScratchCwd {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.cwd
+        }
+    }
+
+    fn scratch_cwd(name: &str) -> ScratchCwd {
+        let dir = crate::testtmp::Scratch::new("gh-cwd");
+        let cwd = dir.join(name).join("wt");
+        let _ = std::fs::create_dir_all(&cwd);
+        ScratchCwd { _dir: dir, cwd }
     }
 
     /// Las invocaciones que el `gh` de mentira dejo registradas.

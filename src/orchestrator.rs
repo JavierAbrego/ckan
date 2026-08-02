@@ -2285,9 +2285,9 @@ mod tests {
         // SONDA DE CONTROL incluida: primero se escribe SIN sanear para
         // demostrar que la medida detecta el escape. Sin esa mitad, un "no
         // escapo" no probaria nada, porque no sabriamos si la prueba mira.
-        let root = std::env::temp_dir().join(format!("ckan-traversal-{}", std::process::id()));
+        let scratch = crate::testtmp::Scratch::new("traversal");
+        let root = scratch.path();
         let dir = root.join("worktree/.ckan/attachments");
-        let _ = std::fs::remove_dir_all(&root);
         let mk = || std::fs::create_dir_all(&dir).is_ok();
         assert!(mk(), "no se pudo preparar el directorio de la prueba");
 
@@ -2350,9 +2350,8 @@ mod tests {
         //
         // Esta prueba ESCRIBE en disco de verdad, porque el limite lo pone el
         // sistema de ficheros y no hay forma de comprobarlo razonando.
-        let root = std::env::temp_dir().join(format!("ckan-longname-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(std::fs::create_dir_all(&root).is_ok());
+        let scratch = crate::testtmp::Scratch::new("longname");
+        let root = scratch.path();
 
         // SONDA DE CONTROL: el nombre SIN recortar tiene que fallar. Sin esta
         // mitad, un "se escribio" no probaria que el recorte sirve de algo.
@@ -2627,9 +2626,8 @@ mod tests {
         // apunta a un sitio inexistente a proposito: si el retorno temprano
         // dejara de funcionar, intentaria bajar algo y el resultado no vendria
         // vacio, que es justo lo que se asevera.
-        let root = std::env::temp_dir().join(format!("ckan-notrace-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(std::fs::create_dir_all(&root).is_ok());
+        let scratch = crate::testtmp::Scratch::new("notrace");
+        let root = scratch.path();
 
         let cfg = crate::config::JiraConfig {
             url: "https://invalid.invalid".into(),
@@ -3245,11 +3243,12 @@ mod tests {
     }
 
     /// Un worktree de mentira para las pruebas que tocan disco.
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("ckan-{}-{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(std::fs::create_dir_all(&root).is_ok());
-        root
+    ///
+    /// Devuelve el GUARDA, no la ruta: es lo que hace que el directorio se recoja
+    /// tambien cuando el test panica. Se usa como una ruta (`Scratch` implementa
+    /// `Deref`), asi que los llamantes no cambian.
+    fn scratch(name: &str) -> crate::testtmp::Scratch {
+        crate::testtmp::Scratch::new(name)
     }
 
     #[test]
@@ -3588,7 +3587,9 @@ mod tests {
         static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
         let dir = DIR.get_or_init(|| {
             let dir =
-                std::env::temp_dir().join(format!("ckan-orch-reviews-{}", std::process::id()));
+                // Vida de PROCESO como los otros `gh` falsos: los ejecutan tests
+                // que corren en cualquier momento. Ver `github::fake_gh`.
+                crate::testtmp::Scratch::new("orch-reviews").into_kept();
             let _ = std::fs::create_dir_all(&dir);
             for (n, body) in REVIEWS_GH {
                 let path = dir.join(n);

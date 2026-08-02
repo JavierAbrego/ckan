@@ -1058,13 +1058,18 @@ mod tests {
     fn probe_root(name: &str) -> ProbeRoot {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "ckan-store-tests-{}-{}-{}",
-            name,
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&p);
+        // El contador se queda ademas del que da `Scratch`: este nombre lo leen
+        // los mensajes de fallo de estos tests.
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        // `into_kept` porque el guarda de esta ruta es `ProbeRoot`, que ya la
+        // borra en su propio `Drop`. Dos guardas sobre el mismo directorio
+        // borrarian dos veces, y el primero en morir se lo llevaria antes de
+        // tiempo.
+        // `reserved` y no `new`: varios de estos tests miden que componer o leer
+        // una ruta NO crea nada en disco, y para eso el directorio tiene que no
+        // existir todavia. Ver `Scratch::reserved`.
+        let p = crate::testtmp::Scratch::reserved(&format!("store-tests-{}-{}", name, n))
+            .into_kept();
         ProbeRoot(p)
     }
 
@@ -1298,13 +1303,9 @@ mod tests {
         //
         // Se mide contra `save`, que es lo que produccion llama, y LEYENDO EL
         // DISCO: un test que assertara sobre la memoria no probaria la poda.
-        let dir = std::env::temp_dir().join(format!(
-            "ckan-store-reviews-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = StateDir::at(&dir);
+        let scratch = crate::testtmp::Scratch::new("store-reviews");
+        let dir = scratch.path();
+        let state = StateDir::at(dir);
 
         let mut s = Store::default();
         s.set_blocked("%17");
@@ -1606,13 +1607,9 @@ mod tests {
         // la deserializacion fallaria entera y `Store::load` degradaria a un board
         // por defecto: el usuario perderia sus lanes, sus notas y sus prompts al
         // actualizar ckan.
-        let dir = std::env::temp_dir().join(format!(
-            "ckan-store-old-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = StateDir::at(&dir);
+        let scratch = crate::testtmp::Scratch::new("store-old");
+        let dir = scratch.path();
+        let state = StateDir::at(dir);
         let _ = std::fs::create_dir_all(state.file("x").parent().expect("tiene padre"));
         std::fs::write(
             state.file("board.json"),
@@ -1637,13 +1634,9 @@ mod tests {
         // UN FORMATO TIENE DOS DIRECCIONES, y el cursor del reparto es un campo
         // NUEVO: hay que medir las dos, porque un board escrito por esta version lo
         // puede leer una anterior.
-        let dir = std::env::temp_dir().join(format!(
-            "ckan-store-cursor-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = StateDir::at(&dir);
+        let scratch = crate::testtmp::Scratch::new("store-cursor");
+        let dir = scratch.path();
+        let state = StateDir::at(dir);
 
         // DIRECCION 1: lo que se escribe se vuelve a leer. Sin esto, el arreglo de
         // la inanicion entre arranques no existiria — el cursor volveria a cero en

@@ -6,6 +6,11 @@ mod jira_board;
 mod jira_check;
 mod orchestrator;
 mod store;
+// Solo existe para la suite: es la raiz unica de los temporales de los tests, y
+// en el binario de release no tiene nada que hacer. Sin el `cfg` seria codigo
+// muerto y `cargo build --release` avisaria.
+#[cfg(test)]
+mod testtmp;
 mod tmux;
 mod ui;
 mod worktree;

@@ -506,7 +506,10 @@ mod tests {
     /// `StateDir::ensure_dir`). Mientras esto valia solo como intencion, esta
     /// raiz se creaba sola en el temporal en cada `cargo test`.
     fn a_state() -> StateDir {
-        StateDir::at("/tmp/ckan-tmux-tests")
+        // Bajo la raiz del proceso como todo lo demas, aunque aqui no se escriba:
+        // un `/tmp` a pelo escrito a mano es como empezaron las 16 familias que
+        // esta ronda recoge, y dejar el patron a la vista invita a repetirlo.
+        StateDir::at(crate::testtmp::root().join("tmux-tests"))
     }
 
     #[test]

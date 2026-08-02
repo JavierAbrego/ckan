@@ -934,25 +934,40 @@ mod tests {
         assert_eq!(branch_for_slug("rm-9"), "feat/rm-9");
     }
 
-    /// Repo desechable con un commit, en un temporal y NUNCA en un repo del
-    /// usuario. El nombre lo da el llamante, y va bajo un directorio propio del
-    /// proceso para que dos ejecuciones simultaneas no se pisen.
-    fn scratch_repo(name: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("ckan-wt-tests-{}", std::process::id()));
-        let root = base.join(name);
-        let _ = std::fs::remove_dir_all(&root);
-        // Los worktrees son hermanos del repo, asi que tambien hay que barrer lo
-        // que quedara al lado de una ejecucion anterior.
-        if let Some(parent) = root.parent() {
-            if let Ok(entries) = std::fs::read_dir(parent) {
-                let prefix = format!("{}-", name);
-                for e in entries.flatten() {
-                    if e.file_name().to_string_lossy().starts_with(&prefix) {
-                        let _ = std::fs::remove_dir_all(e.path());
-                    }
-                }
-            }
+    /// Un repo desechable QUE SE RECOGE SOLO.
+    ///
+    /// Lleva dentro el `Scratch` —o sea el directorio PADRE— y no solo la ruta
+    /// del repo, porque los worktrees son HERMANOS de este: recoger unicamente el
+    /// repo dejaria los worktrees al lado. Con el padre dentro del guarda se van
+    /// los dos de una vez.
+    ///
+    /// Se comporta como la ruta del repo (`Deref`) para que los tests sigan
+    /// escribiendose igual; lo que cambia es que ahora hay ALGUIEN que lo borra.
+    struct ScratchRepo {
+        _dir: crate::testtmp::Scratch,
+        repo: PathBuf,
+    }
+
+    impl std::ops::Deref for ScratchRepo {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.repo
         }
+    }
+
+    impl AsRef<std::path::Path> for ScratchRepo {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.repo
+        }
+    }
+
+    /// Repo desechable con un commit, en un temporal y NUNCA en un repo del
+    /// usuario. El nombre lo da el llamante, y cuelga de la raiz UNICA del
+    /// proceso (ver `testtmp`), asi que dos `cargo test` simultaneos no se pisan
+    /// y lo que quede tras un panic se recoge en el arranque siguiente.
+    fn scratch_repo(name: &str) -> ScratchRepo {
+        let dir = crate::testtmp::Scratch::new("wt-tests");
+        let root = dir.join(name);
         let _ = std::fs::create_dir_all(&root);
         for args in [
             vec!["init", "-q", "-b", "main"],
@@ -962,7 +977,10 @@ mod tests {
         ] {
             let _ = Command::new("git").arg("-C").arg(&root).args(&args).output();
         }
-        root
+        ScratchRepo {
+            _dir: dir,
+            repo: root,
+        }
     }
 
     #[test]
@@ -1246,7 +1264,7 @@ mod tests {
         };
         let out = Command::new("git")
             .arg("-C")
-            .arg(&repo)
+            .arg(&*repo)
             .args([
                 "worktree",
                 "add",
@@ -1372,7 +1390,12 @@ mod tests {
 
     /// Un repo desechable con su remoto BARE al lado. Nunca se empuja a un
     /// remoto de verdad: todo vive en un temporal del proceso.
-    fn scratch_repo_with_bare(name: &str) -> Option<(PathBuf, PathBuf)> {
+    ///
+    /// Devuelve el GUARDA del repo, no su ruta: el bare es hermano suyo, asi que
+    /// los dos cuelgan del mismo `Scratch` y se recogen juntos. Si aqui se
+    /// devolviera la ruta pelada, el guarda moriria al salir de esta funcion y el
+    /// test trabajaria sobre un directorio ya borrado.
+    fn scratch_repo_with_bare(name: &str) -> Option<(ScratchRepo, PathBuf)> {
         let repo = scratch_repo(name);
         let bare = repo.with_extension("git");
         let _ = std::fs::remove_dir_all(&bare);
@@ -1392,7 +1415,7 @@ mod tests {
         ] {
             let ok = Command::new("git")
                 .arg("-C")
-                .arg(&repo)
+                .arg(&*repo)
                 .args(&args)
                 .output()
                 .map(|o| o.status.success())
@@ -1422,7 +1445,7 @@ mod tests {
         // Y un cambio ya seguido tambien, que es el caso mas obvio.
         let _ = Command::new("git")
             .arg("-C")
-            .arg(&repo)
+            .arg(&*repo)
             .args(["add", "nuevo.txt"])
             .output();
         assert_eq!(is_clean(&repo).ok(), Some(false));
@@ -1439,7 +1462,7 @@ mod tests {
             vec!["checkout", "-q", "-b", "feat/rm-9"],
             vec!["commit", "-q", "--allow-empty", "-m", "el trabajo"],
         ] {
-            let _ = Command::new("git").arg("-C").arg(&repo).args(&args).output();
+            let _ = Command::new("git").arg("-C").arg(&*repo).args(&args).output();
         }
 
         // Antes del push: la rama no existe en el remoto, asi que TODO esta sin
@@ -1492,7 +1515,7 @@ mod tests {
             vec!["checkout", "-q", "-b", "feat/rm-9", "--track", "origin/main"],
             vec!["commit", "-q", "--allow-empty", "-m", "el trabajo"],
         ] {
-            let _ = Command::new("git").arg("-C").arg(&repo).args(&args).output();
+            let _ = Command::new("git").arg("-C").arg(&*repo).args(&args).output();
         }
         let main_before = Command::new("git")
             .arg("-C")
@@ -1544,7 +1567,7 @@ mod tests {
         let repo = scratch_repo("wt-base");
         let ok = Command::new("git")
             .arg("-C")
-            .arg(&repo)
+            .arg(&*repo)
             .args(["branch", "-M", "trunk"])
             .output()
             .map(|o| o.status.success())
@@ -1564,7 +1587,7 @@ mod tests {
                 "refs/remotes/origin/trunk",
             ],
         ] {
-            let _ = Command::new("git").arg("-C").arg(&repo).args(&args).output();
+            let _ = Command::new("git").arg("-C").arg(&*repo).args(&args).output();
         }
         assert_eq!(base_branch(&repo), "trunk");
     }
@@ -1666,7 +1689,10 @@ mod tests {
         //
         //    El margen sobre `USABLE_TIMEOUT` es para no depender del reloj de la
         //    maquina: lo que se afirma es que VUELVE, no cuanto tarda.
-        let repo_for_thread = repo.clone();
+        // La RUTA al hilo, no el guarda: el borrado tiene que quedarse en este
+        // hilo, que es el que sabe cuando el test acaba. Mandar el guarda dejaria
+        // el directorio a merced de un hilo que ademas se SUELTA a proposito.
+        let repo_for_thread = repo.to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(is_usable(&repo_for_thread));

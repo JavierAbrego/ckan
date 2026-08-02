@@ -6277,20 +6277,20 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// crear uno, que es lo que permite atravesar `run_start` entero sin dejar
     /// nada que recoger fuera del scratch. Nunca es un repo del usuario.
     ///
-    /// Devuelve `(repo, base)`: la raiz que se le pasa al arranque y el
-    /// directorio que hay que BORRAR al terminar. El worktree es hermano del
-    /// repo, asi que los dos cuelgan de `base` y se recogen de una vez; sin
-    /// eso cada `cargo test` dejaria un repo de git mas en el temporal.
-    fn scratch_repo_with_worktree(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    /// Devuelve `(repo, guarda)`: la raiz que se le pasa al arranque y el GUARDA
+    /// que recoge todo al terminar. El worktree es hermano del repo, asi que los
+    /// dos cuelgan del mismo directorio y se van de una vez.
+    ///
+    /// El guarda sustituye al `remove_dir_all` que cada test hacia al final: ese
+    /// no corre cuando el test PANICA, que es justo cuando mas se repite la
+    /// pasada. Los tres llamantes solo tienen que MANTENERLO VIVO —de ahi que se
+    /// devuelva en vez de soltarse aqui— porque soltarlo borraria el repo antes
+    /// de que el test lo mire.
+    fn scratch_repo_with_worktree(name: &str) -> (std::path::PathBuf, crate::testtmp::Scratch) {
         use std::process::Command;
-        let base = std::env::temp_dir().join(format!(
-            "ckan-app-start-{}-{}",
-            std::process::id(),
-            name
-        ));
+        let base = crate::testtmp::Scratch::new("app-start");
         let root = base.join(name);
         let wt = base.join(format!("{}-rm-9", name));
-        let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::create_dir_all(&root);
         for args in [
             vec!["init", "-q", "-b", "main"],
@@ -6426,7 +6426,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // mismo, y con la limpieza detras dejaria la sesion de tmux viva y el
         // repo en el temporal cada vez que el test se pusiera rojo.
         kill_session(&session);
-        let _ = std::fs::remove_dir_all(&scratch);
+        // El borrado lo hace el guarda `scratch` al salir de aqui: ver
+        // `scratch_repo_with_worktree`. Se le da un uso explicito para que
+        // quede claro que TIENE que seguir vivo hasta este punto.
+        drop(scratch);
 
         // Lo que hace `land_card` y solo el: la tarjeta cambia de columna en el
         // tablero y la seleccion se va detras. Sin la llamada, RM-9 se quedaria
@@ -6533,7 +6536,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // una asercion roja cortaria el test y dejaria viva la sesion de tmux.
         // El `StateDir` NO se toca aqui: lo recoge el guarda.
         kill_session(&session);
-        let _ = std::fs::remove_dir_all(&scratch);
+        // El borrado lo hace el guarda `scratch` al salir de aqui: ver
+        // `scratch_repo_with_worktree`. Se le da un uso explicito para que
+        // quede claro que TIENE que seguir vivo hasta este punto.
+        drop(scratch);
 
         let status = a.status.clone();
         // Lo que leeria el ckan siguiente al abrirse.
@@ -7514,7 +7520,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// condicionar a la siguiente. Es la misma convencion que `ckan-tmux-tests`
     /// en `tmux.rs`.
     fn shared_empty_state() -> StateDir {
-        StateDir::at(std::env::temp_dir().join("ckan-app-tests-ro"))
+        // Bajo la raiz del proceso como todo lo demas. Sigue siendo COMPARTIDO
+        // entre los tests que lo piden —el nombre no lleva contador— porque aqui
+        // nadie escribe: ver el comentario de arriba.
+        StateDir::at(crate::testtmp::root().join("app-tests-ro"))
     }
 
     /// Construye un `App` contra un estado desechable y lo entrega DENTRO del
@@ -7542,11 +7551,17 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     fn scratch_app(build: impl FnOnce(StateDir) -> App) -> ScratchApp {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "ckan-app-tests-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
+        // El contador se queda: `Scratch` ya da uno propio, pero este nombre lo
+        // leen los mensajes de fallo de estos tests y perderlo haria mas dificil
+        // saber CUAL de ellos dejo que.
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        // `into_kept` porque el guarda de este directorio es el `ScratchApp`, NO
+        // el `Scratch`: el borrado tiene que ocurrir DESPUES de soltar el `App`
+        // —si no, un `persist()` tardio recrearia lo que se acaba de barrer— y ese
+        // orden solo lo sabe `ScratchApp::drop`. Con el `Scratch` vivo aqui, el
+        // directorio moriria al salir de esta funcion, o sea ANTES de que el test
+        // escriba nada.
+        let dir = crate::testtmp::Scratch::new(&format!("app-tests-{}", n)).into_kept();
         let state = StateDir::at(dir);
         ScratchApp {
             app: Some(build(state.clone())),
@@ -7726,11 +7741,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// Devuelve (worktree, bare). El worktree es el directorio del repo mismo:
     /// para lo que estos tests miden —empujar una rama y leerla en el bare— un
     /// worktree hermano no anade nada y si anade partes que pueden fallar.
-    fn scratch_repo_with_remote(name: &str) -> Option<(PathBuf, PathBuf)> {
+    fn scratch_repo_with_remote(name: &str) -> Option<(ScratchRepo, PathBuf)> {
         use std::process::Command;
-        let base = std::env::temp_dir().join(format!("ckan-pub-tests-{}", std::process::id()));
-        let root = base.join(name);
-        let _ = std::fs::remove_dir_all(&root);
+        let dir = crate::testtmp::Scratch::new("pub-tests");
+        let root = dir.join(name);
         let repo = root.join("repo");
         let bare = root.join("remote.git");
         std::fs::create_dir_all(&repo).ok()?;
@@ -7772,7 +7786,39 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         {
             return None;
         }
-        Some((repo, bare))
+        Some((
+            ScratchRepo {
+                _dir: dir,
+                repo,
+            },
+            bare,
+        ))
+    }
+
+    /// Un repo desechable QUE SE RECOGE SOLO, con su bare y su `.gh-log` al lado.
+    ///
+    /// Lleva dentro el `Scratch` del PADRE porque el bare y el log del `gh` falso
+    /// son hermanos del repo: recoger solo el repo los dejaria sueltos. Los tests
+    /// lo usan como si fuera la ruta (`Deref`), asi que siguen escribiendose
+    /// igual; la diferencia es que ahora el borrado ocurre TAMBIEN cuando el test
+    /// panica, que es justo cuando el `remove_dir_all` del final no se ejecuta —y
+    /// es de donde salieron los 923 directorios medidos en disco.
+    struct ScratchRepo {
+        _dir: crate::testtmp::Scratch,
+        repo: PathBuf,
+    }
+
+    impl std::ops::Deref for ScratchRepo {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.repo
+        }
+    }
+
+    impl AsRef<std::path::Path> for ScratchRepo {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.repo
+        }
     }
 
     /// Un `gh` de mentira, en un temporal desechable. NUNCA se llama al `gh` de
@@ -7789,7 +7835,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     fn fake_gh_script(name: &str) -> PathBuf {
         static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let dir = DIR.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("ckan-pub-gh-{}", std::process::id()));
+            // Vida de PROCESO, como en `github.rs`: los ejecutan tests que corren
+            // en cualquier momento, asi que recoger el directorio al salir del
+            // `get_or_init` borraria los scripts antes de usarlos. Cuelga de la
+            // raiz, que el arranque siguiente barre entera.
+            let dir = crate::testtmp::Scratch::new("pub-gh").into_kept();
             let _ = std::fs::create_dir_all(&dir);
             for (n, body) in FAKE_GH {
                 let path = dir.join(n);
@@ -10267,7 +10317,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // Y ahora el arranque de verdad.
         a.run_start(start(repo));
         kill_session(&session);
-        let _ = std::fs::remove_dir_all(&scratch);
+        // El borrado lo hace el guarda `scratch` al salir de aqui: ver
+        // `scratch_repo_with_worktree`. Se le da un uso explicito para que
+        // quede claro que TIENE que seguir vivo hasta este punto.
+        drop(scratch);
 
         assert!(
             !a.store.wants_changes("RM-9"),
@@ -10855,7 +10908,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         base: &str,
         name: &str,
         gh_name: &str,
-    ) -> Option<(ScratchApp, PathBuf, PathBuf)> {
+    ) -> Option<(ScratchApp, PathBuf, ScratchRepo)> {
         let (repo, _bare) = scratch_repo_with_remote(name)?;
         // El repo principal vuelve a `main` ANTES de nada. `scratch_repo_with_
         // remote` lo deja en `feat/rm-9`, y git se niega a poner esa rama en dos
@@ -10866,7 +10919,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .arg("-C")
-                .arg(&repo)
+                .arg(&*repo)
                 .args(args)
                 .output()
                 .map(|o| o.status.success())
@@ -10890,7 +10943,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // El repo del proyecto, que es de donde `start_selected` saca la ruta del
         // worktree y desde donde `ensure_for_key` lo rehace.
         if let Source::Jira(j) = &mut a.source {
-            j.repos.insert("RM".to_string(), repo.clone());
+            j.repos.insert("RM".to_string(), repo.to_path_buf());
         }
         signal_done(a.state(), "%88001");
         a.drive_continuous();
@@ -11146,7 +11199,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             let git = |args: &[&str]| {
                 let _ = std::process::Command::new("git")
                     .arg("-C")
-                    .arg(&repo)
+                    .arg(&*repo)
                     .args(args)
                     .output();
             };
@@ -11305,7 +11358,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .arg("-C")
-                .arg(&repo)
+                .arg(&*repo)
                 .args(args)
                 .output()
                 .map(|o| o.status.success())
@@ -12407,10 +12460,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // No se usa `scratch_app`: su guarda BORRA el directorio al soltarse, y
         // aqui el directorio tiene que sobrevivir a los seis `App`. Se compone a
         // mano y se recoge por RUTA EXACTA al final.
-        let state = StateDir::at(std::env::temp_dir().join(format!(
-            "ckan-restart-fairness-{}",
-            std::process::id()
-        )));
+        let dir = crate::testtmp::Scratch::new("restart-fairness");
+        let state = StateDir::at(dir.path());
 
         // La primera escritura del board: las siete stories publicadas, con UNA
         // RAMA DISTINTA cada una para poder saber A QUIEN se pregunto por el log
@@ -12862,11 +12913,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // en reinicios del producto. No se usa `scratch_app` porque su guarda
         // borra el directorio al soltarse, y aqui tiene que sobrevivir. Se recoge
         // por RUTA EXACTA al final.
-        let state = StateDir::at(std::env::temp_dir().join(format!(
-            "ckan-restart-background-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        )));
+        let dir = crate::testtmp::Scratch::new("restart-background");
+        let state = StateDir::at(dir.path());
 
         {
             let mut seed = Store::load(&state);
