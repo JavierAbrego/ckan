@@ -134,8 +134,12 @@ const APPROVED_MARK: &str = "⇧ approved";
 ///
 /// Vive junto a las otras porque su longitud es el mismo supuesto fragil: tiene
 /// que caber en la seccion mas estrecha (23 columnas de texto a 80x24). MEDIDO:
-/// mide 17 columnas, y con el `⟳ ` de continuous delante 19 — las mismas que
-/// `CHANGES_MARK`, que es el peor caso conocido.
+/// mide 17 columnas, y con el `⟳ ` de continuous delante 19. Es la marca MAS
+/// ANCHA de las tres —`⚑ review changes` mide 16 y `⇧ approved` 10—, o sea que
+/// el peor caso conocido pasa a ser esta: quedan 4 columnas de margen, y quien
+/// anada palabras aqui es quien primero se sale. Las tres se miden juntas en
+/// `every_review_mark_fits_the_narrowest_section`, que saca el ancho del
+/// `Layout` real y no de un numero cableado.
 ///
 /// NO lleva la tecla dentro: no cabe (`⚑ polling stopped · s` son 21, y con `⟳ `
 /// 23 justas, que es el borde exacto de la seccion mas estrecha). La instruccion

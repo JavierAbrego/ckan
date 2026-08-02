@@ -192,20 +192,54 @@ pub fn ensure_for_key(repo: &Path, key: &str) -> Result<Worktree, WorktreeError>
 
     // Si ya hay worktree ahi se reutiliza, pero con la rama en la que esta DE
     // VERDAD y no con la nominal: ver `worktree_branch`.
-    if let Some(real) = worktree_branch(repo, &path)? {
-        return Ok(Worktree {
-            path,
-            branch: real,
-            reused: true,
-            branch_created: false,
-        });
+    //
+    // La EXISTENCIA se decide por el DIRECTORIO y no solo por el registro de git.
+    // Un `rm -rf` deja el worktree REGISTRADO —sigue saliendo en `worktree list
+    // --porcelain`, con una linea `prunable`— asi que preguntando solo a git esto
+    // devolvia `reused: true` con una ruta que NO EXISTE: la sesion arrancaba con
+    // `cd` a un directorio borrado y el polling de reviews no volvia nunca.
+    //
+    // Y ese borrado es el caso NORMAL, no uno raro: publicar es lo ultimo que hace
+    // la sesion, la ayuda sugiere borrar el worktree, y desde T13 ckan le dice al
+    // usuario `press s to start it again` justo cuando se lo han borrado. Una
+    // instruccion que no funciona es peor que ninguna instruccion.
+    if path.is_dir() {
+        if let Some(real) = worktree_branch(repo, &path)? {
+            return Ok(Worktree {
+                path,
+                branch: real,
+                reused: true,
+                branch_created: false,
+            });
+        }
+        // Existe en disco pero git no lo conoce: no es nuestro y no se toca.
+        return Err(WorktreeError::PathOccupied { path });
     }
-    // Existe en disco pero git no lo conoce: no es nuestro y no se toca.
+    // Lo que hay en la ruta y NO es un directorio tambien esta ocupandola, y se
+    // dice con las MISMAS palabras: `PathOccupied` explica que hacer ("move it
+    // out of the way"), y dejarlo caer hasta git cambiaria ese mensaje por un
+    // `fatal: '...' already exists` que no dice ninguna de las dos cosas —MEDIDO
+    // con un fichero en la ruta—. La condicion de arriba es `is_dir` y no
+    // `exists` a proposito, asi que este caso hay que recogerlo aqui.
     if path.exists() {
         return Err(WorktreeError::PathOccupied { path });
     }
 
     let path_str = path.to_string_lossy().into_owned();
+    // El directorio no esta, pero git puede seguir teniendolo registrado. Sin
+    // limpiar ese registro, `worktree add` se niega: MEDIDO, `fatal: '...' is a
+    // missing but already registered worktree; use 'add -f' to override, or
+    // 'prune' or 'remove' to clear`.
+    //
+    // Se poda con `prune` y NO se fuerza con `add -f`: `prune` retira SOLO los
+    // registros cuyo directorio ya no existe —es su definicion— mientras que `-f`
+    // le diria a git que pise lo que encuentre, que sobre un worktree vivo seria
+    // destruir trabajo del usuario. Aqui ya consta que el directorio no esta, asi
+    // que podar no puede llevarse por delante nada de nadie.
+    //
+    // Su fallo NO aborta: si no habia nada que podar, `worktree add` funciona
+    // igual, y si lo habia el propio `add` dira que no pudo.
+    let _ = run(repo, &["worktree", "prune"]);
     let branch_created = !branch_exists(repo, &branch)?;
     if branch_created {
         let start = start_point(repo);
@@ -808,6 +842,106 @@ mod tests {
         let _ = remove(&repo, &third);
     }
 
+
+    #[test]
+    fn a_worktree_the_user_deleted_by_hand_is_rebuilt_and_not_announced_as_reused() {
+        // LA INSTRUCCION DE B1, MEDIDA. Desde T13 ckan le dice al usuario `press s
+        // to start it again` cuando le borran el worktree de una story publicada,
+        // y la ayuda promete que eso "recreates the worktree and the polling
+        // resumes". Una instruccion que no funciona es peor que ninguna
+        // instruccion, asi que hay que ejecutarla contra git DE VERDAD.
+        //
+        // Y no funcionaba. Un `rm -rf` deja el worktree REGISTRADO en git —sigue
+        // saliendo en `worktree list --porcelain`, con una linea `prunable`— asi
+        // que las dos mitades de `ensure_for_key` fallaban:
+        //
+        //   - `worktree_branch` lo encontraba y devolvia `reused: true` con una
+        //     RUTA QUE NO EXISTE. La sesion arrancaba con `cd` a un directorio
+        //     borrado y el polling de reviews no volvia nunca;
+        //   - y si se hubiera intentado crear, `git worktree add <path> <branch>`
+        //     tampoco valia: MEDIDO, `fatal: '...' is a missing but already
+        //     registered worktree; use 'add -f' to override, or 'prune' or
+        //     'remove' to clear`.
+        //
+        // Es ademas el caso NORMAL, no uno raro: publicar es lo ultimo que hace la
+        // sesion, la ayuda sugiere borrar el worktree, y B1 existe precisamente
+        // porque el usuario lo borra.
+        let repo = scratch_repo("wt-deleted-by-hand");
+        let Ok(first) = ensure_for_key(&repo, "RM-9") else {
+            return;
+        };
+        // SONDA DE CONTROL: se creo de verdad antes de borrarlo. Sin esto, un
+        // `ensure_for_key` que no creara nada pasaria todo lo de abajo.
+        assert!(first.path.is_dir(), "sonda: {}", first.path.display());
+
+        // Y AHORA SE BORRA A MANO, que es lo que hace el usuario: sin `git
+        // worktree remove`, porque el que borra no sabe que git lleva un registro.
+        std::fs::remove_dir_all(&first.path).expect("el worktree es del test");
+        assert!(!first.path.is_dir(), "borrado de verdad");
+
+        // SE SIGUE LA INSTRUCCION.
+        let again = match ensure_for_key(&repo, "RM-9") {
+            Ok(w) => w,
+            Err(e) => panic!("`s` tiene que poder rehacerlo: {}", e),
+        };
+
+        // 1. EL DIRECTORIO VUELVE A EXISTIR. Es lo unico que devuelve el polling:
+        //    `gh` se lanza con `current_dir` puesto ahi, y sin directorio el ciclo
+        //    siguiente volveria a pararse en el mismo sitio.
+        assert!(
+            again.path.is_dir(),
+            "la instruccion promete recrear el worktree: {}",
+            again.path.display()
+        );
+        assert_eq!(again.path, first.path, "y en la misma ruta");
+        // 2. Y ES UN WORKTREE DE GIT, no un directorio vacio: `is_clean` y `push`
+        //    hablan git ahi dentro.
+        assert_eq!(
+            worktree_branch(&repo, &again.path).ok().flatten(),
+            Some("feat/rm-9".to_string()),
+            "tiene que ser un worktree de verdad, en su rama"
+        );
+        // 3. Y NO SE ANUNCIA COMO REUTILIZADO: no se reutilizo nada, se rehizo.
+        //    Un nombre no puede mentir sobre su efecto, y la confirmacion que ve
+        //    el usuario sale de este campo.
+        assert!(
+            !again.reused,
+            "un worktree que hubo que rehacer no es un worktree reutilizado"
+        );
+
+        let _ = remove(&repo, &again);
+    }
+
+    #[test]
+    fn something_that_is_not_a_directory_in_the_way_still_says_what_to_do() {
+        // LA SONDA DE CONTROL del arreglo de arriba, por el lado que ese arreglo
+        // podia romper. Reconocer el worktree pasa a decidirse con `is_dir` en vez
+        // de con `exists`, y sin esta segunda comprobacion un FICHERO en la ruta
+        // se colaba hasta `git worktree add`, que contesta `fatal: '...' already
+        // exists` —MEDIDO— y no dice ni que es lo que estorba ni que hacer con
+        // ello. `PathOccupied` si lo dice.
+        let repo = scratch_repo("wt-file-in-the-way");
+        let Ok(main) = main_worktree(&repo) else {
+            return;
+        };
+        let path = path_for_slug(&main, &slug_for_key("RM-9"));
+        if std::fs::write(&path, "no soy un worktree").is_err() {
+            return;
+        }
+
+        match ensure_for_key(&repo, "RM-9") {
+            Err(WorktreeError::PathOccupied { path: p }) => assert_eq!(p, path),
+            other => panic!("lo que ocupa la ruta se dice con su mensaje: {:?}", other),
+        }
+        // Y NO SE TOCA lo que habia: podria ser trabajo del usuario.
+        assert_eq!(
+            std::fs::read_to_string(&path).ok(),
+            Some("no soy un worktree".to_string()),
+            "ckan no borra lo que no creo"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn a_detached_worktree_is_never_announced_as_the_nominal_branch() {

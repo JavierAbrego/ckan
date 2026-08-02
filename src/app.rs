@@ -9662,6 +9662,18 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // Y AHORA SE SIGUE LA INSTRUCCION. Arrancar la story recrea el worktree y
         // acaba republicando; lo que aqui se ejercita es el efecto de esa
         // republicacion sobre el store, que es donde vive la retirada.
+        //
+        // LA OTRA MITAD DE LA INSTRUCCION —que `worktree::ensure_for_key` sepa de
+        // verdad rehacer un worktree BORRADO A MANO— se mide aparte, en
+        // `worktree::tests::a_worktree_the_user_deleted_by_hand_is_rebuilt_and_
+        // not_announced_as_reused`, y hace falta que este ahi y no aqui: en este
+        // fixture el worktree publicado ES el repo, asi que borrarlo se lleva el
+        // `.git` por delante y no queda desde donde llamar a git. Alli si hay
+        // repo principal y worktree hermano, que es la forma real. Y esa mitad
+        // era justo donde vivia el defecto: un `rm -rf` deja el worktree
+        // REGISTRADO en git, `ensure_for_key` devolvia `reused: true` sobre una
+        // ruta que no existe y `worktree add` se negaba con `missing but already
+        // registered`.
         std::fs::create_dir_all(&worktree).expect("el temporal es nuestro");
         a.store
             .set_published("RM-9", &worktree.to_string_lossy(), "feat/rm-9");
