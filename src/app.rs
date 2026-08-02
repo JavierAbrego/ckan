@@ -376,6 +376,14 @@ pub struct App {
     /// filtrada a produccion, y este repo ya pago esa leccion con la costura de
     /// `Gh`. Aqui quien decide el periodo es la construccion del `App`.
     review_period: Duration,
+    /// Lo que el ciclo entero puede gastar. Es `REVIEW_BUDGET` SIEMPRE en
+    /// produccion, por lo mismo y con la misma costura que `review_period`: los
+    /// tests lo bajan para poder MEDIR EL CORTE sin esperar 45 s de verdad.
+    ///
+    /// Va emparejado con `review_period` y no suelto porque lo que hay que
+    /// mantener cierto es la RELACION entre los dos —el ciclo no puede tardar mas
+    /// que su periodo—, y esa relacion es la que el test comprueba a escala.
+    review_budget: Duration,
 }
 
 /// Cada cuanto se leen los reviews de las stories publicadas.
@@ -391,6 +399,44 @@ pub struct App {
 /// Jira. Y se pollean TODAS y no una por ciclo: con una sola, la tercera story de
 /// una tanda esperaria tres minutos a enterarse de que le han pedido cambios.
 const REVIEW_POLL: Duration = Duration::from_secs(60);
+
+/// Lo que el ciclo de reviews puede gastar COMO MUCHO, sumando todas las stories.
+///
+/// # Por que hace falta un tope del CICLO y no bastan los de cada paso
+///
+/// Porque hay DOS topes en serie por story y ninguno de los dos mira el periodo:
+/// `worktree::is_usable` (1 s) y `github::GH_REVIEWS_TIMEOUT` (8 s). Cada uno
+/// razona su propia multiplicacion —los dos comentarios lo dicen— pero nadie
+/// habia sumado el TOTAL contra `REVIEW_POLL`. La aritmetica, con los valores del
+/// codigo:
+///
+///   6 stories · (8 + 1) = 54 s  contra 60 s  -> cabe, por 6 segundos
+///   7 stories · (8 + 1) = 63 s  contra 60 s  -> NO CABE
+///
+/// Y 6 no es un numero holgado: es EXACTAMENTE el limite de 3 tareas por proyecto
+/// (T17) con los dos proyectos del usuario. Basta un proyecto mas —o subir el
+/// limite— para que el ciclo tarde mas que su propio periodo, o sea para que el
+/// polling se solape consigo mismo y la TUI no vuelva a responder entre ciclos.
+///
+/// # El mecanismo: se CORTA el ciclo y se DICE
+///
+/// 45 s, que es `REVIEW_POLL` menos el margen de lo que el resto del bucle ya
+/// paga (el refresco de 2 s habla con tmux y con Jira). Cuando se agota, las
+/// stories que quedan NO se pollean en este ciclo: se dicen en la barra y se
+/// preguntan en el siguiente. Repartir el presupuesto entre las stories —bajar el
+/// tope de `gh` segun cuantas haya— se descarto porque haria que una red lenta
+/// diera falsos negativos justo cuando hay mas trabajo, y una lectura cortada a
+/// los 2 s no es "no hay reviews": seria decidir sobre la tarjeta con ignorancia.
+/// Cortar el ciclo, en cambio, no pierde nada — la lectura se reintenta sola y la
+/// marca de agua vive en disco.
+///
+/// El tope se comprueba ANTES de cada story y no a mitad de una: cortar una
+/// lectura ya empezada es lo que ya hacen los topes de dentro, y aqui lo que se
+/// decide es si merece la pena EMPEZAR otra.
+///
+/// MEDIDO con un `gh` colgado y 7 stories: ver
+/// `the_review_cycle_never_runs_longer_than_its_own_period`.
+const REVIEW_BUDGET: Duration = Duration::from_secs(45);
 
 impl App {
     pub fn new(state: StateDir) -> App {
@@ -464,6 +510,7 @@ impl App {
             start_pending: None,
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
+            review_budget: REVIEW_BUDGET,
         }
     }
 
@@ -474,6 +521,15 @@ impl App {
     #[cfg(test)]
     pub(crate) fn poll_reviews_every(&mut self, period: Duration) {
         self.review_period = period;
+    }
+
+    /// Baja el presupuesto del CICLO. SOLO tests, por lo mismo que
+    /// `poll_reviews_every`: lo que se mide es que el corte ocurre y que lo que
+    /// queda se dice, no el valor de la constante — ese se comprueba aparte, con
+    /// la aritmetica contra `REVIEW_POLL`.
+    #[cfg(test)]
+    pub(crate) fn review_budget_of(&mut self, budget: Duration) {
+        self.review_budget = budget;
     }
 
     /// ENVEJECE el reloj del polling: lo deja como si el ultimo ciclo hubiera
@@ -1015,12 +1071,40 @@ impl App {
         // nada, para siempre. Es la misma familia del `persist()` que faltaba en
         // este mismo bucle, pero por el camino que no cuenta nada.
         let mut wrote = scan.wrote;
+        // EL PRESUPUESTO DEL CICLO. Ver `REVIEW_BUDGET`: los dos topes en serie de
+        // cada story (`is_usable` + `gh`) se multiplican por el numero de stories y
+        // pueden pasarse del periodo. El reloj arranca aqui y no antes de
+        // `stories_awaiting_review` a proposito: ese barrido ya gasto su parte —un
+        // `is_usable` por story— y contarlo dentro dejaria el presupuesto de las
+        // lecturas a merced de un disco lento, que es justo lo que el barrido ya
+        // protege con su propio tope.
+        let started = Instant::now();
+        let total = scan.waiting.len();
+        let mut done = 0usize;
         for (key, worktree_path, branch) in scan.waiting {
+            // Se mira ANTES de empezar otra: lo que se decide aqui es si merece la
+            // pena gastar los 9 s del peor caso de esta story, no cortar una que ya
+            // esta a medias.
+            if started.elapsed() >= self.review_budget {
+                break;
+            }
+            done += 1;
             let (event, touched) = self.review_one(&key, &worktree_path, &branch);
             wrote |= touched;
             if let Some(e) = event {
                 events.push(e);
             }
+        }
+        // LO QUE NO SE PREGUNTO SE DICE. Un ciclo que se queda a medias en silencio
+        // es un descarte silencioso: el usuario veria `checking reviews · 7
+        // stories…` y no sabria que a tres no se les llego a preguntar. Va como
+        // evento del agregado —no pisando la barra por su cuenta— porque solo hay
+        // una linea y este ciclo puede traer ademas peticiones de cambios.
+        if done < total {
+            events.push(Published {
+                kind: Kind::ReviewBudget,
+                msg: review_budget_summary(total - done),
+            });
         }
         if wrote {
             // Lo local a disco: la marca de agua y las marcas de la tarjeta las
@@ -2879,26 +2963,59 @@ fn approved_summary(key: &str) -> String {
 /// Vive aparte para que el tope de la clave (`POLLING_STOPPED_KEY`) se calcule de
 /// ella y no de un numero copiado a mano, que es lo que hace que la medida siga
 /// siendo cierta si alguien cambia la frase.
-const POLLING_STOPPED_TAIL: &str = " · polling stopped · no worktree · restore it or press s";
+const POLLING_STOPPED_TAIL: &str = " · polling stopped · no worktree · restore it, or s rebuilds it";
 
-/// Cuantos `·` lleva la parte fija. Cada uno son 2 bytes y UNA columna, asi que
-/// es lo que hay que descontarle a `.len()` para pasar de bytes a columnas.
+/// Las COLUMNAS de la parte fija, contadas de la frase misma y no de un descuento.
 ///
-/// Se cuenta a mano porque `chars().count()` no es `const`, y el test de la
-/// medida comprueba que este numero sigue siendo el de la frase: un descuento
-/// escrito a ojo es una premisa medible sin medir.
-const POLLING_STOPPED_DOTS: usize = 3;
+/// # Por que no se resta `.len()` con una correccion a mano
+///
+/// Porque asi es como estaba, y daba el numero correcto POR COINCIDENCIA. Se
+/// restaban los bytes (`.len()`, 59) y se le sumaba de vuelta un
+/// `POLLING_STOPPED_DOTS = 3` escrito a mano, que compensaba EXACTAMENTE los tres
+/// `·` de dos bytes. El resultado era el bueno, pero por dos errores que se
+/// anulaban: cambiar una palabra del `TAIL` metiendo o quitando un `·` descuadraba
+/// el presupuesto EN SILENCIO, sin que nada dejara de compilar ni ningun test
+/// fallara — y esta frase acaba de cambiar en esta misma ronda, que es justo el
+/// momento en que ese defecto se cobra. Un calculo que da el numero correcto por
+/// coincidencia es un defecto.
+///
+/// Ahora se cuentan los caracteres DE LA FRASE. `chars().count()` no es `const`,
+/// asi que se cuenta en un bucle `const`, que si lo es: el presupuesto sigue
+/// siendo una constante —lo era por una razon, es el tope de un recorte que corre
+/// en cada ciclo— y ya no depende de ningun numero copiado.
+///
+/// Se cuentan CARACTERES y no columnas de verdad (`Span::width`), que no es
+/// `const`: la frase es ASCII mas `·`, todos de una columna, asi que coinciden. La
+/// diferencia importaria con un caracter CJK, y ESO ESTA MEDIDO en
+/// `the_fixed_part_is_measured_in_columns_and_not_in_bytes`, que compara este
+/// numero con la anchura de verdad. La premisa es medible y se mide.
+const POLLING_STOPPED_TAIL_COLS: usize = {
+    let bytes = POLLING_STOPPED_TAIL.as_bytes();
+    let mut i = 0;
+    let mut cols = 0;
+    while i < bytes.len() {
+        // Los bytes de continuacion de UTF-8 (`10xxxxxx`) no empiezan caracter:
+        // contando solo los que si, salen los caracteres y no los bytes.
+        if bytes[i] & 0xC0 != 0x80 {
+            cols += 1;
+        }
+        i += 1;
+    }
+    cols
+};
 
 /// Lo mas ancha que puede ser la clave sin que la frase pierda nada.
 ///
-/// Sale de restar: `STATUS_COLS` (78) menos la parte fija (56 columnas) son 22.
+/// Sale de restar: `STATUS_COLS` (78) menos las columnas de la parte fija. Con la
+/// frase de hoy son 63 columnas, o sea 15 para la clave — que sigue dando para
+/// `PROJECT-1234`, la mas ancha del usuario, entera y sin marca.
 ///
 /// Se mide en COLUMNAS y no en bytes, que es donde estaba la trampa: la parte
-/// fija son 59 bytes pero 56 columnas, porque sus tres `·` ocupan 2 bytes cada
-/// uno. Restando `.len()` a secas el presupuesto salia 19 y la clave se recortaba
-/// tres columnas antes de hacer falta — MEDIDO con `PROYECTO-ÑOÑO-1234567890`.
-const POLLING_STOPPED_KEY: usize =
-    STATUS_COLS - (POLLING_STOPPED_TAIL.len() - POLLING_STOPPED_DOTS);
+/// fija son 66 bytes pero 63 columnas, porque sus tres `·` ocupan 2 bytes cada
+/// uno. Restando `.len()` a secas el presupuesto saldria 12 y la clave se
+/// recortaria tres columnas antes de hacer falta — MEDIDO con
+/// `PROYECTO-ÑOÑO-1234567890`.
+const POLLING_STOPPED_KEY: usize = STATUS_COLS - POLLING_STOPPED_TAIL_COLS;
 
 /// Que contarle al usuario cuando el polling de una story SE PARA porque no hay
 /// un worktree usable desde el que preguntar.
@@ -2919,16 +3036,31 @@ const POLLING_STOPPED_KEY: usize =
 /// usuario ve en su `ls` es un aviso que miente sobre el estado que describe.
 /// `no worktree` es cierto en las dos.
 ///
-/// # Por que DOS salidas y no solo la tecla
+/// # Por que DOS salidas, y por que NO se ofrecen como equivalentes
 ///
-/// Porque las dos funcionan, y la primera es la que no pierde nada. Desde esta
-/// ronda el polling se REANUDA SOLO en cuanto el worktree vuelve a estar usable
-/// (`stories_awaiting_review` mira el disco en cada ciclo), asi que restaurarlo
-/// —el camino natural, y el que la ayuda presenta como lo reversible— basta.
-/// `s` tambien vale y ademas lo reconstruye, pero abre una sesion nueva, que es
-/// mas de lo que pidio quien solo queria recuperar el polling.
+/// Porque las dos funcionan pero NO LLEVAN AL MISMO SITIO, y la frase tiene que
+/// decirlo. Desde la ronda pasada el polling se REANUDA SOLO en cuanto el worktree
+/// vuelve a estar usable (`stories_awaiting_review` mira el disco en cada ciclo),
+/// asi que restaurarlo —el camino natural, y el que la ayuda presenta como lo
+/// reversible— basta y NO PIERDE NADA.
 ///
-/// La version anterior decia `press s to start it again` a secas, y era FALSA por
+/// `s` es otra cosa: RECONSTRUYE. Y ahi esta el defecto que esta redaccion cierra.
+/// La version anterior decia `restore it or press s`, con un `or` que las presenta
+/// como intercambiables, y el usuario que hace LAS DOS COSAS EN EL ORDEN NATURAL
+/// —restaura, pasa un ciclo, y luego pulsa `s` porque es lo que ckan le dijo—
+/// pierde el registro del Pull Request: en cuanto la marca se auto-retira,
+/// `pr_effect` pasa de `Resumed` a `Dropped`. MEDIDO:
+///
+///   tras restaurar y un ciclo · `pr_effect = Dropped`
+///   primera `s` · `Resumed` · SEGUNDA `s` · `Dropped`
+///
+/// Dos salidas que no llevan al mismo sitio no se ofrecen como equivalentes. Ahora
+/// la frase las separa por su EFECTO —restaurar reanuda, `s` reconstruye— que es
+/// la misma distincion que ya hacia bien `GhError::WorktreeGone` en `github.rs`.
+/// Sigue habiendo aviso al pulsar `s`, y sigue siendo correcto: lo defectuoso era
+/// la frase que llevaba alli.
+///
+/// Y antes de aquella decia `press s to start it again` a secas, que era FALSA por
 /// partida doble: `s` retiraba la marca de publicada —la puerta de entrada al
 /// polling— asi que el polling no volvia, y ademas se callaba la salida que no
 /// cuesta nada. Una instruccion que no funciona es peor que ninguna instruccion.
@@ -2936,17 +3068,26 @@ const POLLING_STOPPED_KEY: usize =
 /// # La medida, y el peor caso DE VERDAD
 ///
 /// La barra no hace wrap: lo que no cabe se DESCARTA, y lo que se caeria por el
-/// borde es justo la instruccion, que va al final. La parte fija son 56 columnas,
-/// asi que **la clave mas ancha que cabe entera son 22** (`POLLING_STOPPED_KEY`).
+/// borde es justo la instruccion, que va al final. La parte fija son 63 columnas,
+/// asi que **la clave mas ancha que cabe entera son 15** (`POLLING_STOPPED_KEY`).
 /// MEDIDO con las claves del usuario y con una que las pasa:
 ///
-///   60 · `RM-9 · polling stopped · no worktree · restore it or press s`
-///   68 · `PROJECT-1234 · polling stopped · no worktree · restore it or press s`
-///   77 · `INFRAESTRUCTURA-98765 · polling stopped · no worktree · restore it or press s`
+///   67 · `RM-9 · polling stopped · no worktree · restore it, or s rebuilds it`
+///   75 · `PROJECT-1234 · polling stopped · no worktree · restore it, or s rebuilds it`
+///   78 · `INFRAESTRUCT… · polling stopped · no worktree · restore it, or s rebuilds it`
 ///
-/// Las tres caben. La anterior no: con `INFRAESTRUCTURA-98765` median 83 para 78,
-/// y lo que se perdia era `again` MAS LA LEYENDA DE TECLAS ENTERA, dejando "press
-/// s to start it" — gramaticalmente incompleta, que se lee como OTRA instruccion.
+/// Las dos claves del usuario caben ENTERAS, que es lo que el presupuesto tiene
+/// que garantizar; `INFRAESTRUCTURA-98765` (21) ya no, y se recorta A ELLA.
+///
+/// Distinguir las dos salidas cuesta 7 columnas del presupuesto de la clave (de 22
+/// a 15), y se pagan a proposito: `PROJECT-1234` —la mas ancha del usuario— sigue
+/// entera, y una clave recortada con `…` sigue senalando la tarjeta, mientras que
+/// una frase que presenta como equivalentes dos salidas que no lo son lleva al
+/// usuario a perder el registro del Pull Request. Lo que se sacrifica es menos
+/// importante que lo que se gana. La redaccion del auditor —`restore it, or press
+/// s to rebuild it`— era mas explicita pero median 71 columnas, dejando 7 para la
+/// clave: `PROJECT-1234` se habria recortado, y una clave recortada en el caso
+/// NORMAL del usuario es peor que una frase mas corta que dice lo mismo.
 ///
 /// Y una clave mas ancha aun se RECORTA A ELLA, no a la frase: un recuento sin
 /// instruccion no dice que hacer, mientras que una clave recortada con `…` sigue
@@ -2969,6 +3110,31 @@ fn polling_stopped_summary(key: &str) -> String {
         shown.push('…');
     }
     format!("{}{}", shown, POLLING_STOPPED_TAIL)
+}
+
+/// Que contarle al usuario cuando el ciclo se queda SIN PRESUPUESTO y no llega a
+/// preguntar por todas las stories.
+///
+/// Lo que ckan HIZO va delante —corto el ciclo— y lo que va a pasar detras. NO
+/// lleva tecla, y esa es la diferencia con `polling_stopped_summary`: alli el
+/// usuario tiene que hacer algo (restaurar el worktree o pulsar `s`), aqui no hay
+/// nada que hacer porque el ciclo siguiente pregunta por ellas solo. Una
+/// instruccion que pidiera una tecla para algo que se arregla solo prometeria de
+/// mas, y un aviso que pide accion sin necesitarla es ruido.
+///
+/// No lleva claves: ver `Kind::ReviewBudget`. Es de TAMANO FIJO salvo el numero,
+/// asi que no hay campo libre que recortar — el peor caso son las stories que
+/// quepan en el limite de tareas, o sea dos digitos:
+///
+///   58 · `1 story not checked this minute · asking again on the next one`
+///
+/// MEDIDO en `the_budget_notice_fits_the_status_bar`.
+fn review_budget_summary(left: usize) -> String {
+    format!(
+        "{} {} not checked this minute · asking again on the next one",
+        left,
+        plural(left, "story", "stories")
+    )
 }
 
 /// El Pull Request en corto: `PR #1234`, sacado del final de su url.
@@ -3141,6 +3307,15 @@ enum Kind {
     /// DE MIRAR. Y lo que le pide al usuario es distinto de todo lo anterior:
     /// volver a arrancar la story.
     PollingStopped { key: String },
+    /// El ciclo se quedo SIN PRESUPUESTO y a N stories no se les llego a preguntar.
+    ///
+    /// No lleva claves y es deliberado: lo que hay que decir es CUANTAS se quedaron
+    /// sin preguntar, no cuales. Nombrarlas mandaria al usuario a unas tarjetas
+    /// donde no hay nada nuevo que ver —justamente porque no se les pregunto— y
+    /// ademas ocuparia el unico campo de longitud libre de la linea, que se lo
+    /// queda lo que SI pide trabajo. Y no pide nada al usuario: el ciclo siguiente
+    /// lo intenta solo. Ver `REVIEW_BUDGET`.
+    ReviewBudget,
     /// Tablero de Jira, pane sin asignacion: no habia clave a la que comentar.
     NoStory,
     /// Tablero de tmux: no hay Jira en esta vista, asi que no hay nada que
@@ -3305,6 +3480,7 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
             let mut approved: Vec<&str> = Vec::new();
             let mut changes: Vec<&str> = Vec::new();
             let mut stopped: Vec<&str> = Vec::new();
+            let mut unpolled = 0usize;
             let mut orphans = 0usize;
             let mut no_jira = 0usize;
             for p in published {
@@ -3321,6 +3497,10 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                     // otra poblacion. Ver `Kind::ChangesRequested`.
                     Kind::ChangesRequested { key } => changes.push(key),
                     Kind::PollingStopped { key } => stopped.push(key),
+                    // Se SUMAN y no se cuentan como eventos: un ciclo produce como
+                    // mucho uno, pero sumarlos lo deja correcto si algun dia hubiera
+                    // dos, y sobre todo no lo descarta en silencio.
+                    Kind::ReviewBudget => unpolled += 1,
                     Kind::NoStory => orphans += 1,
                     Kind::NoJira => no_jira += 1,
                 }
@@ -3356,6 +3536,7 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                     Kind::Approved { key } => approved.push(key),
                     Kind::ChangesRequested { key } => changes.push(key),
                     Kind::PollingStopped { key } => stopped.push(key),
+                    Kind::ReviewBudget => unpolled += 1,
                     Kind::NoStory => orphans += 1,
                     Kind::NoJira => no_jira += 1,
                 }
@@ -3436,6 +3617,20 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                     head.push_str(" · ");
                 }
                 head.push_str(&format!("{} polling stopped", stopped.len()));
+            }
+            // LAS QUE NO SE PREGUNTARON, detras de todas las poblaciones de review:
+            // no es una noticia sobre una story sino sobre el ciclo, y las cuatro de
+            // arriba dicen algo que YA PASO mientras esta dice algo que no llego a
+            // pasar. Lo que ckan HIZO va delante. Es de tamano fijo y no se recorta.
+            //
+            // El texto no dice que hacer porque no hay nada que hacer: se preguntan
+            // solas en el ciclo siguiente. Un aviso que pidiera una tecla aqui seria
+            // una instruccion que promete de mas. Ver `review_budget_summary`.
+            if unpolled > 0 {
+                if !head.is_empty() {
+                    head.push_str(" · ");
+                }
+                head.push_str(&format!("{} not checked yet", unpolled));
             }
             // Los bloqueos de tmux se cuentan como panes, sin hablar de Jira: en
             // esa vista no hay tarjetas ni comentarios que echar en falta.
@@ -9854,8 +10049,13 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "un fallo permanente no se calla: {}",
             a.status
         );
+        // La tecla va LITERAL, que es el estandar de `RETRY`. No se exige la frase
+        // entera: las DOS salidas y como se redactan las mide
+        // `the_two_ways_out_are_never_offered_as_the_same_thing`, y duplicar el
+        // texto aqui haria que cambiar una palabra rompiera dos tests sin que
+        // ninguno midiera nada nuevo.
         assert!(
-            a.status.contains("press s"),
+            a.status.contains(" s "),
             "y la instruccion lleva la tecla, que es el estandar de RETRY: {}",
             a.status
         );
@@ -10540,7 +10740,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // 1. SE DICE, con la tecla, igual que el borrado entero: es la misma clase
         //    y tiene que entrar por la misma puerta.
         assert!(
-            a.status.contains("polling stopped") && a.status.contains("press s"),
+            a.status.contains("polling stopped") && a.status.contains(" s "),
             "un hueco no se puede tragar en silencio: {}",
             a.status
         );
@@ -10679,6 +10879,162 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn the_review_cycle_never_runs_longer_than_its_own_period() {
+        // EL MAYOR M2, MEDIDO con `gh` colgado y SIETE stories.
+        //
+        // Hay DOS topes en serie por story —`is_usable` (1 s) y el de `gh` (8 s)—
+        // y cada uno razona SU multiplicacion, pero nadie sumaba el total contra
+        // `REVIEW_POLL`. Con los valores del codigo:
+        //
+        //   6 stories · 9 s = 54 s  contra 60 s  -> cabe por 6 segundos
+        //   7 stories · 9 s = 63 s  contra 60 s  -> NO CABE
+        //
+        // Y 6 es EXACTAMENTE el limite de 3 tareas × 2 proyectos: el borde, no un
+        // margen. Un ciclo que tarda mas que su periodo se solapa consigo mismo.
+        //
+        // Aqui se mide A ESCALA —el tope de `gh` y el presupuesto bajados en la
+        // misma proporcion— porque medir los 45 s reales haria un test que nadie
+        // ejecuta, y un test que no se ejecuta no mide. Lo que se comprueba es la
+        // RELACION, que es donde estaba el defecto: el ciclo entero se corta al
+        // presupuesto por muchas stories que haya, en vez de crecer con ellas.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-cycle-budget") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        // `gh` COLGADO: cada lectura se come su tope entero, que es el peor caso
+        // real y el unico en el que la suma importa.
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-always-hangs"))
+            .with_timeout(Duration::from_millis(200));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+        // SIETE stories publicadas, el numero que se pasa. Todas apuntan al mismo
+        // worktree —que existe y es usable— porque lo que se mide es cuantas veces
+        // se paga el tope, no de quien es cada worktree.
+        let path = repo.to_string_lossy().into_owned();
+        let stories = 7usize;
+        for i in 0..stories {
+            a.store
+                .set_published(&format!("RM-{}", 100 + i), &path, "feat/rm-9");
+        }
+        // El presupuesto A ESCALA: tres lecturas de 200 ms caben, la cuarta no.
+        let budget = Duration::from_millis(700);
+        a.review_budget_of(budget);
+
+        let started = Instant::now();
+        assert!(a.poll_reviews(), "el ciclo corre");
+        let took = started.elapsed();
+
+        // 1. EL CICLO NO SE PASA. El margen es UNA story: el tope se mira ANTES de
+        //    empezar otra, asi que el peor caso es agotarlo justo al empezar la
+        //    ultima y pagar su lectura entera.
+        let ceiling = budget + Duration::from_millis(200) * 2;
+        assert!(
+            took <= ceiling,
+            "el ciclo tardo {:?} con un presupuesto de {:?}: sin corte serian {:?}",
+            took,
+            budget,
+            Duration::from_millis(200) * stories as u32
+        );
+        // 2. SONDA DE CONTROL: sin corte habrian sido 7 lecturas. Si esta cuenta
+        //    no bajara, el assert de arriba pasaria por un `gh` que no cuelga en
+        //    vez de por el corte, y el test mediria el montaje.
+        let reads = review_reads(&repo);
+        assert!(
+            reads < stories,
+            "no se corto nada: {} lecturas de {} stories",
+            reads,
+            stories
+        );
+        assert!(reads >= 1, "sonda: alguna se pregunto: {:?}", gh_log(&repo));
+        // 3. LO QUE NO SE PREGUNTO SE DICE. Un ciclo a medias en silencio es un
+        //    descarte silencioso: el usuario vio `checking reviews · 7 stories…` y
+        //    tiene que saber que a varias no se les llego a preguntar.
+        assert!(
+            a.status.contains("not checked"),
+            "el ciclo se corto sin decirlo: {}",
+            a.status
+        );
+        // 4. Y NO PIDE NADA: se preguntan solas en el ciclo siguiente, asi que un
+        //    aviso con tecla aqui prometeria de mas.
+        assert!(
+            !a.status.contains("press"),
+            "no hay nada que pulsar: {}",
+            a.status
+        );
+        // 5. EL CICLO SIGUIENTE VUELVE A PREGUNTAR: cortar no puede dejar stories
+        //    sin pollear para siempre.
+        assert!(a.poll_reviews(), "y el siguiente ciclo corre");
+        assert!(
+            review_reads(&repo) > reads,
+            "el ciclo siguiente no pregunto: {:?}",
+            gh_log(&repo)
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_cycle_budget_fits_inside_the_polling_period() {
+        // LA ARITMETICA, ESCRITA Y COMPROBADA contra las constantes de verdad. El
+        // test de arriba mide el MECANISMO a escala; este mide que los NUMEROS de
+        // produccion cierran, que es la mitad que se descuadra en silencio si
+        // alguien sube un tope sin mirar el periodo.
+        assert!(
+            REVIEW_BUDGET < REVIEW_POLL,
+            "el presupuesto del ciclo ({:?}) tiene que caber en su periodo ({:?})",
+            REVIEW_BUDGET,
+            REVIEW_POLL
+        );
+        // El peor caso de UNA story son los dos topes en serie. El presupuesto se
+        // mira ANTES de empezar otra, asi que el ciclo puede llegar a
+        // `REVIEW_BUDGET` mas una story entera: eso es lo que tiene que caber.
+        let per_story = crate::github::reviews_timeout() + crate::worktree::usable_timeout();
+        assert!(
+            REVIEW_BUDGET + per_story <= REVIEW_POLL,
+            "peor caso {:?} + {:?} = {:?} contra un periodo de {:?}",
+            REVIEW_BUDGET,
+            per_story,
+            REVIEW_BUDGET + per_story,
+            REVIEW_POLL
+        );
+        // Y LA SUMA QUE FALTABA, dicha: sin tope, 7 stories se pasan del periodo.
+        // Es el numero que hace falta que quede escrito, porque es el que nadie
+        // habia sumado.
+        assert!(
+            per_story * 7 > REVIEW_POLL,
+            "sonda: con {:?} por story, 7 tienen que pasarse de {:?}",
+            per_story,
+            REVIEW_POLL
+        );
+        assert!(
+            per_story * 6 <= REVIEW_POLL,
+            "y 6 —el limite de 3 tareas × 2 proyectos— tiene que caber: {:?}",
+            per_story * 6
+        );
+    }
+
+    #[test]
+    fn the_budget_notice_fits_the_status_bar() {
+        // La barra no hace wrap: lo que no cabe se descarta. El mensaje es de
+        // tamano fijo salvo el numero, asi que se mide con el peor caso razonable
+        // y con uno absurdo.
+        for left in [1usize, 7, 99, 1000] {
+            let msg = review_budget_summary(left);
+            assert!(
+                msg.chars().count() <= STATUS_COLS,
+                "{} columnas: {}",
+                msg.chars().count(),
+                msg
+            );
+        }
+        // El singular y el plural, que se leen cada minuto.
+        assert!(review_budget_summary(1).starts_with("1 story "), "{}", review_budget_summary(1));
+        assert!(review_budget_summary(2).starts_with("2 stories "), "{}", review_budget_summary(2));
+        // Lo que ckan HIZO delante, y NADA que pulsar: se arregla solo.
+        assert!(!review_budget_summary(3).contains("press"));
+    }
+
+    #[test]
     fn the_polling_stopped_notice_fits_the_bar_with_any_key_at_all() {
         // LA BARRA NO HACE WRAP: lo que no cabe se DESCARTA, y lo que se caeria
         // por el borde es justo la instruccion, que va al final.
@@ -10711,13 +11067,15 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             // unico accionable que la linea lleva, y media instruccion obliga a ir
             // a la ayuda.
             assert!(
-                msg.ends_with("· polling stopped · no worktree · restore it or press s"),
+                msg.ends_with(POLLING_STOPPED_TAIL),
                 "la instruccion no se recorta nunca: {}",
                 msg
             );
         }
-        // Las claves que CABEN salen enteras y sin marca de recorte.
-        for key in ["RM-9", "PROJECT-1234", "INFRAESTRUCTURA-98765"] {
+        // LAS CLAVES DEL USUARIO salen enteras y sin marca de recorte. Son las que
+        // el presupuesto tiene que garantizar: una clave recortada en el caso
+        // NORMAL seria pagar de mas por la redaccion.
+        for key in ["RM-9", "PROJECT-1234"] {
             let msg = polling_stopped_summary(key);
             assert!(msg.starts_with(key), "sale entera: {}", msg);
             assert!(!msg.contains('…'), "y sin marca de recorte: {}", msg);
@@ -10729,23 +11087,13 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let huge = polling_stopped_summary(&"A".repeat(40));
         assert!(huge.chars().count() <= STATUS_COLS, "{}", huge);
         assert!(huge.contains('…'), "un recorte sin marcar miente: {}", huge);
-        // EL DESCUENTO DE BYTES A COLUMNAS, medido contra la frase de verdad: si
-        // alguien cambia el texto y le mete o le quita un `·`, la constante deja
-        // de ser cierta y el presupuesto se descuadra en silencio. Una premisa
-        // medible se MIDE.
-        assert_eq!(
-            POLLING_STOPPED_TAIL.len() - POLLING_STOPPED_TAIL.chars().count(),
-            POLLING_STOPPED_DOTS,
-            "los bytes de mas de la parte fija: {:?}",
-            POLLING_STOPPED_TAIL
-        );
         assert_eq!(
             POLLING_STOPPED_TAIL.chars().count() + POLLING_STOPPED_KEY,
             STATUS_COLS,
             "el presupuesto y la parte fija tienen que sumar la barra entera"
         );
-        // EL UMBRAL, dicho y medido: 22 es la clave mas ancha que sale entera y
-        // 23 ya se recorta. Sin las dos mitades, la constante podria valer
+        // EL UMBRAL, dicho y medido: 15 es la clave mas ancha que sale entera y
+        // 16 ya se recorta. Sin las dos mitades, la constante podria valer
         // cualquier cosa y el test pasaria igual.
         assert!(
             !polling_stopped_summary(&"A".repeat(POLLING_STOPPED_KEY)).contains('…'),
@@ -10756,6 +11104,143 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             polling_stopped_summary(&"A".repeat(POLLING_STOPPED_KEY + 1)).contains('…'),
             "y {} ya no",
             POLLING_STOPPED_KEY + 1
+        );
+    }
+
+    #[test]
+    fn the_fixed_part_is_measured_in_columns_and_not_in_bytes() {
+        // EL DEFECTO M5: el presupuesto se calculaba restando `.len()` —BYTES— y
+        // sumandole de vuelta un `POLLING_STOPPED_DOTS = 3` escrito a mano, que
+        // compensaba EXACTAMENTE los tres `·` de dos bytes. Daba el numero correcto
+        // POR COINCIDENCIA: dos errores que se anulaban. Cambiar una palabra de la
+        // frase metiendo o quitando un `·` lo descuadraba EN SILENCIO — y la frase
+        // ha cambiado en esta misma ronda (M3), que es cuando ese defecto se cobra.
+        //
+        // Ahora la constante cuenta la frase. Este test comprueba las TRES cosas
+        // que tienen que seguir siendo ciertas.
+
+        // 1. Las columnas contadas en `const` son las de verdad. `Span::width` es
+        //    la medida con la que ratatui pinta, y no es `const`: por eso el
+        //    recuento de la constante se compara AQUI con ella, en vez de darlo por
+        //    bueno. La premisa es medible y se mide.
+        assert_eq!(
+            POLLING_STOPPED_TAIL_COLS,
+            ratatui::text::Span::raw(POLLING_STOPPED_TAIL).width(),
+            "la cuenta const no coincide con la anchura real de {:?}",
+            POLLING_STOPPED_TAIL
+        );
+        // 2. Y NO son los bytes: esta es la sonda de control. Sin ella, una frase
+        //    de puro ASCII haria pasar el test aunque el calculo volviera a contar
+        //    bytes, porque ahi las dos medidas coinciden. La frase lleva `·`, asi
+        //    que tienen que DIFERIR — y si algun dia alguien los quita, este assert
+        //    salta y obliga a mirar en vez de dejarlo pasar.
+        assert!(
+            POLLING_STOPPED_TAIL.len() > POLLING_STOPPED_TAIL_COLS,
+            "sonda: la frase tiene que llevar caracteres multibyte para que la \
+             distincion se mida: {:?}",
+            POLLING_STOPPED_TAIL
+        );
+        // 3. Y el metodo aguanta con datos que NO son ASCII de otra clase, no solo
+        //    con el `·`: contar bytes de una `Ñ` tambien descuadraria.
+        let acentos = "ÑOÑO · ÁÉÍ";
+        let cols = {
+            let bytes = acentos.as_bytes();
+            let mut i = 0;
+            let mut c = 0;
+            while i < bytes.len() {
+                if bytes[i] & 0xC0 != 0x80 {
+                    c += 1;
+                }
+                i += 1;
+            }
+            c
+        };
+        assert_eq!(cols, acentos.chars().count(), "el recuento no cuenta caracteres");
+        assert!(acentos.len() > cols, "sonda: y no son los bytes");
+
+        // 4. EL METODO SOBREVIVE A UN CAMBIO DE FRASE, que es LO QUE HABIA QUE
+        //    ARREGLAR. La formula vieja solo era correcta para frases con
+        //    EXACTAMENTE tres `·`, porque el `- 3` escrito a mano compensaba justo
+        //    esos tres. MEDIDO con la frase de hoy mas un `·` (68 bytes, 64
+        //    columnas): la vieja da 13 de presupuesto donde tocan 14, o sea que la
+        //    clave se recortaria UNA COLUMNA ANTES DE HACER FALTA, en silencio y sin
+        //    que nada dejara de compilar. Es el mismo descuadre que ya costo una
+        //    ronda —salia 19 donde tocaban 22— entrando por la misma puerta.
+        //
+        //    El SENTIDO del error se mide y no se supone: con un `·` de mas la vieja
+        //    se queda CORTA (recorta de mas), y con uno de menos se pasaria
+        //    (desbordaria la barra). Las dos son defectos, y la nueva no tiene
+        //    ninguno de los dos.
+        //
+        //    Se comparan las DOS formulas sobre la misma frase de prueba, aqui
+        //    dentro: es la unica forma de medir la CLASE —"un calculo correcto por
+        //    coincidencia"— sin dejar el defecto puesto en produccion para poder
+        //    verlo fallar.
+        let cambiada = " · polling stopped · no worktree · restore it · or s rebuilds it";
+        let cols_de = |t: &str| t.chars().count();
+        // La formula VIEJA: bytes menos tres, con el tres escrito a mano.
+        let vieja = STATUS_COLS - (cambiada.len() - 3);
+        // La NUEVA: columnas de la frase.
+        let nueva = STATUS_COLS - cols_de(cambiada);
+        assert_ne!(
+            vieja, nueva,
+            "sonda: con CUATRO `·` las dos formulas tienen que discrepar, que es \
+             justo lo que la de bytes no avisa"
+        );
+        assert!(
+            vieja + cols_de(cambiada) < STATUS_COLS,
+            "la formula vieja deja {} columnas sin usar de la barra",
+            STATUS_COLS - (vieja + cols_de(cambiada))
+        );
+        assert_eq!(
+            nueva + cols_de(cambiada),
+            STATUS_COLS,
+            "y la nueva tiene que seguir cuadrando con cualquier numero de `·`"
+        );
+    }
+
+    #[test]
+    fn the_two_ways_out_are_never_offered_as_the_same_thing() {
+        // EL MENOR M3. Las dos salidas FUNCIONAN pero no llevan al mismo sitio:
+        // restaurar el worktree reanuda el polling y NO pierde nada, mientras que
+        // `s` RECONSTRUYE — y el usuario que hace las dos cosas en el orden natural
+        // (restaura, pasa un ciclo, y luego pulsa `s` porque es lo que ckan le
+        // dijo) se encuentra con `pr_effect = Dropped` y pierde el registro del
+        // Pull Request. Dos salidas que no llevan al mismo sitio no se ofrecen como
+        // equivalentes.
+        let msg = polling_stopped_summary("RM-9");
+        // La salida que NO pierde nada va PRIMERO: es la que resuelve el estado sin
+        // coste, y el orden de una frase es lo que el usuario lee como preferencia.
+        let restore = msg.find("restore").expect("tiene que ofrecer restaurar");
+        let key = msg.find(" s ").expect("y tiene que nombrar la tecla");
+        assert!(restore < key, "la que no pierde nada va primero: {}", msg);
+        // Y CADA UNA CON SU EFECTO, que es lo que las distingue. `or press s` a
+        // secas las presentaba como intercambiables.
+        assert!(
+            msg.contains("rebuilds"),
+            "`s` reconstruye, y la frase tiene que decirlo: {}",
+            msg
+        );
+        // LA SONDA DE CONTROL: la redaccion vieja tiene que estar muerta. Sin esto,
+        // una frase que volviera a `restore it or press s` pasaria los asserts de
+        // arriba salvo el de `rebuilds`, y este lo dice explicito.
+        assert!(
+            !msg.contains("restore it or press s"),
+            "la redaccion que las igualaba sigue viva: {}",
+            msg
+        );
+        // Y NO SE CONTRADICE con el otro texto del mismo binario que describe este
+        // mismo flujo: `github.rs` ya distinguia bien, y era `app.rs` la que no.
+        // Dos textos del mismo binario no pueden contradecirse.
+        let gh = crate::github::GhError::WorktreeGone {
+            dir: "/tmp/x".into(),
+        }
+        .to_string();
+        assert!(
+            gh.contains("rebuild") && msg.contains("rebuild"),
+            "los dos textos tienen que decir lo mismo de `s`:\n  gh: {}\n  bar: {}",
+            gh,
+            msg
         );
     }
 

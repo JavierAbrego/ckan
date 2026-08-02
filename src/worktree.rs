@@ -21,10 +21,32 @@ const BRANCH_PREFIX: &str = "feat";
 
 /// El tope de `is_usable`. Un segundo: la pregunta es LOCAL —git mirando un
 /// `.git` en disco— asi que en el caso sano vuelve en milisegundos, y lo que el
-/// tope protege es el caso enfermo, un disco de red colgado. Se multiplica por
-/// el numero de stories publicadas, que es la otra razon para que sea corto:
-/// `stories_awaiting_review` las recorre en serie.
+/// tope protege es el caso enfermo: un git LENTO o COLGADO de forma CORTABLE.
+///
+/// # Lo que este tope NO cubre, dicho con la verdad
+///
+/// Aqui se nombraba "un disco de red colgado" como caso cubierto, y era FALSO. Un
+/// proceso parado en una I/O de disco de red queda en estado `D` —*uninterruptible
+/// sleep*— y NO SE PUEDE MATAR, ni con `SIGKILL`: es una propiedad del kernel, y
+/// tampoco puede el `timeout` de coreutils. Lo que este tope hace en ese caso es
+/// dejar de ESPERAR la respuesta y contestar `false`; el proceso sigue ahi hasta
+/// que la I/O vuelva. Hay fallos que no son arreglables desde el codigo, y
+/// documentarlos con la verdad es el arreglo — prometer que se cubren es el
+/// defecto.
+///
+/// Se multiplica por el numero de stories publicadas, que es la otra razon para
+/// que sea corto: `stories_awaiting_review` las recorre en serie. Y esa
+/// multiplicacion se suma ademas a la del tope de `gh` contra el periodo del
+/// ciclo: ver `app::REVIEW_BUDGET`, que es quien mira el total.
 const USABLE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// El tope de `is_usable`, para que `app.rs` pueda SUMARLO con el de `gh` y medir
+/// que el total cabe en el periodo del ciclo. Solo tests: produccion lo usa por la
+/// constante. Ver `app::REVIEW_BUDGET`.
+#[cfg(test)]
+pub fn usable_timeout() -> Duration {
+    USABLE_TIMEOUT
+}
 
 /// SUPUESTO FRAGIL, aislado aqui: si `origin/HEAD` no esta configurado (pasa en
 /// repos clonados con git antiguo o creados a mano, y esta MEDIDO en
@@ -212,12 +234,17 @@ pub fn branch_preview(repo: &Path, path: &Path, nominal: &str) -> String {
 /// # CON TOPE DE TIEMPO, al reves que el resto del modulo
 ///
 /// Es la UNICA llamada a git que corre dentro del polling, y encima sobre la
-/// ruta que MAS probable es que este colgada: uno de los huecos que esta funcion
-/// existe para detectar es un DISCO DE RED DESMONTADO, y ahi un `stat` puede
-/// bloquearse indefinidamente. Con `output()` —lo que hace el resto del modulo,
-/// que corre siempre bajo una accion del usuario— eso congela la TUI entera, y
-/// la guia lo dice: una llamada a un proceso externo sin timeout cuelga la
-/// interfaz. Es la misma regla que ya aplica `github.rs` a `gh`.
+/// ruta que MAS probable es que sea lenta: uno de los huecos que esta funcion
+/// existe para detectar es un DISCO DE RED DESMONTADO. Con `output()` —lo que
+/// hace el resto del modulo, que corre siempre bajo una accion del usuario— un
+/// git lento congela la TUI entera, y la guia lo dice: una llamada a un proceso
+/// externo sin timeout cuelga la interfaz. Es la misma regla que ya aplica
+/// `github.rs` a `gh`.
+///
+/// Lo que el tope cubre es el git LENTO o COLGADO DE FORMA CORTABLE, y no todo:
+/// un proceso atascado en una I/O de disco de red queda en estado `D` y no se
+/// puede matar ni con `SIGKILL`. Ver `USABLE_TIMEOUT` para el detalle y para por
+/// que documentarlo es el arreglo.
 ///
 /// Que sea deliberadamente distinta de `run`/`status_ok` es el motivo de que
 /// tenga runner propio y no se cambien aquellas: las demas llamadas se disparan
@@ -1544,10 +1571,15 @@ mod tests {
 
     #[test]
     fn a_git_that_hangs_does_not_hang_the_interface() {
-        // EL TOPE DE `is_usable`, MEDIDO. La ruta que se le pregunta puede estar en
-        // un disco de red colgado —es uno de los huecos que la funcion existe para
-        // detectar— y ahi `output()` espera SIN LIMITE con la TUI congelada: el
+        // EL TOPE DE `is_usable`, MEDIDO. La ruta que se le pregunta puede dejar a
+        // git colgado —un disco lento, un FUSE que no contesta, un `include` que no
+        // se resuelve— y ahi `output()` espera SIN LIMITE con la TUI congelada: el
         // bucle de eventos no vuelve hasta que el refresco termina.
+        //
+        // Lo que se mide es el cuelgue CORTABLE, que es lo que el tope cubre de
+        // verdad: un proceso en estado `D` por una I/O de disco de red no se puede
+        // matar ni con `SIGKILL`, y ahi lo unico que esto consigue es dejar de
+        // esperarle. Ver `USABLE_TIMEOUT`.
         //
         // SE MIDE `is_usable_within`, QUE ES LA FUNCION DE PRODUCCION, y no el
         // runner por separado: con el tope cableado dentro de `is_usable`, una

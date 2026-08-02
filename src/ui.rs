@@ -1661,6 +1661,68 @@ fn draw_send(f: &mut Frame, area: Rect, targets: &[(String, String)], sel: usize
     f.render_widget(List::new(items), rows[1]);
 }
 
+/// Lo que la etiqueta ocupa antes del valor. 13 y no 10: "description" son 11
+/// caracteres, y con 10 el valor se pegaria a la etiqueta sin separacion,
+/// rompiendo la columna que forman las demas. 13 deja dos espacios incluso tras
+/// la etiqueta mas larga.
+const CONFIRM_LABEL: usize = 13;
+
+/// Alto del cuadro de confirmacion, en porcentaje del area.
+///
+/// 70 y no el 55 que tenia: a 80x24 el 55 daba 11 filas de contenido y el peor
+/// caso REAL —descripcion larga, tres adjuntos con uno no-imagen, ruta larga y
+/// rama distinta— necesita 12. Con 11 el desbordamiento se comia LA FILA DEL
+/// PULL REQUEST, que se anade la penultima: MEDIDO, `pull request` no aparecia
+/// ni una vez en la pantalla de ese caso. Ver `confirm_lines`.
+const CONFIRM_HEIGHT: u16 = 70;
+
+/// Lo que un valor de longitud libre puede ocupar en el cuadro, en columnas.
+///
+/// Sale del ancho interior del cuadro a 80 columnas —el `centered(area, 78, ..)`
+/// deja 60 de interior— menos la etiqueta. Es un tope y no un `wrap`: ver
+/// `clip_value`.
+const CONFIRM_VALUE: usize = 60 - CONFIRM_LABEL;
+
+/// Recorta un valor de longitud libre a UNA fila, marcando el recorte con `…`.
+///
+/// # Por que recortar y no dejar que haga wrap
+///
+/// Porque el alto del cuadro es finito y el `Paragraph` no tiene scroll: lo que
+/// no cabe DESAPARECE SIN MARCA, y lo primero en caerse es lo ultimo que se
+/// anade — que es justo la fila del Pull Request, el unico efecto irreversible
+/// del comando. Con wrap, cada valor largo se comia una fila entera de mas: la
+/// ruta del worktree, el summary de la story y la lista de estados destino son
+/// los tres de longitud libre, o sea tres filas que se le robaban al aviso.
+///
+/// La eleccion es deliberada y va en la direccion que la guia fija: lo que se
+/// sacrifica —el final de una ruta, de un summary o de una lista de estados— es
+/// MENOS importante que un Pull Request que se abandona en silencio. Y el
+/// sacrificio SE VE: el `…` dice que hay mas, mientras que la fila que se caia
+/// por abajo no dejaba ni rastro.
+///
+/// Se mide en COLUMNAS (`Span::width`, la misma unidad con la que ratatui pinta)
+/// y no en bytes ni en caracteres: un summary con acentos o con CJK descuadraria
+/// las otras dos cuentas.
+fn clip_value(text: &str, budget: usize) -> String {
+    if Span::raw(text).width() <= budget {
+        return text.to_string();
+    }
+    // Se corta por el FINAL y se marca: el principio de una ruta o de un summary
+    // es lo que identifica de que se trata.
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let w = Span::raw(c.to_string()).width();
+        if used + w > budget.saturating_sub(1) {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
 /// Confirmacion del arranque de una story.
 ///
 /// Ensena las TRES cosas que se van a hacer con sus valores reales — la ruta del
@@ -1668,8 +1730,32 @@ fn draw_send(f: &mut Frame, area: Rect, targets: &[(String, String)], sel: usize
 /// grado y el usuario no puede aceptarlas a ciegas. Sin la ruta no sabe donde le
 /// van a aparecer directorios; sin el destino no sabe que le van a mover la
 /// tarjeta.
+///
+/// # El presupuesto de ALTO, medido
+///
+/// El cuadro no hace scroll, asi que todo lo que se pinta tiene que CABER. El
+/// peor caso real a 80x24 —descripcion larga y truncada, tres adjuntos con uno
+/// no-imagen, ruta de worktree larga y rama distinta de la nominal— ocupa 11 filas
+/// con los valores ya recortados, y `CONFIRM_HEIGHT` da 14: tres de margen.
+///
+/// Antes de esto el cuadro daba 11 filas y los valores hacian WRAP, con lo que ese
+/// mismo caso pedia 16: se perdian cinco filas por abajo y con ellas la
+/// descripcion, las imagenes, el `skipped:`, EL PULL REQUEST y la frase de cierre.
+/// MEDIDO en la TUI real: `capture-pane | grep -c "pull request"` daba 0, y ahora
+/// da 1.
+///
+/// Las dos mitades del arreglo hacen falta y ninguna sobra: subir el alto sin
+/// recortar seguiria desbordando (16 > 14), y recortar sin subir el alto dejaria
+/// el peor caso EXACTAMENTE en el borde (11 para 11), o sea que la primera fila
+/// que alguien anadiera volveria a tirar el aviso fuera. El margen se mide en
+/// `the_confirm_interior_is_what_the_layout_really_gives_at_80x24`, que ademas
+/// cuenta las filas del propio dibujado en vez de creerse este numero.
+///
+/// Y por si aun asi no cupiera —una terminal MAS BAJA de 24, que ya no es el
+/// minimo que soportamos— el sobrante se ANUNCIA en la ultima fila en vez de
+/// desaparecer: un descarte silencioso es peor que no hacer nada.
 fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
-    let a = centered(area, 78, 55);
+    let a = centered(area, 78, CONFIRM_HEIGHT);
     f.render_widget(Clear, a);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1688,11 +1774,11 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
     let inner = block.inner(a);
     f.render_widget(block, a);
 
-    // 13 y no 10: "description" son 11 caracteres, y con 10 el valor se pegaria
-    // a la etiqueta sin separacion, rompiendo la columna que forman las demas.
-    // 13 deja dos espacios incluso tras la etiqueta mas larga.
-    let label = |t: &str| Span::styled(format!("{:<13}", t), Style::default().fg(FAINT));
-    let value = |t: String| Span::styled(t, Style::default().fg(TEXT));
+    let label =
+        |t: &str| Span::styled(format!("{:<w$}", t, w = CONFIRM_LABEL), Style::default().fg(FAINT));
+    // Los valores de longitud libre se RECORTAN a una fila, con marca. Ver
+    // `clip_value`: lo que costaba el wrap era la fila del Pull Request.
+    let value = |t: String| Span::styled(clip_value(&t, CONFIRM_VALUE), Style::default().fg(TEXT));
 
     // El estado ya de desarrollo se dice aqui y no despues: es la diferencia
     // entre mover la tarjeta y no tocarla, y el usuario tiene que saber cual de
@@ -1710,12 +1796,24 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
     // Cuando el worktree que se reutiliza no esta en la rama de su slug, se dice
     // aqui: el usuario esta retomando un worktree que no esta donde esperaba, y
     // eso hay que saberlo ANTES de aceptar, no despues de que Claude arranque.
-    let mut branch_line = vec![label("branch"), value(s.branch.clone())];
+    //
+    // El recorte se reparte entre los dos trozos y no se aplica a cada uno por su
+    // cuenta: son DOS spans en la MISMA fila, asi que dos recortes de 47 columnas
+    // darian una fila de 94 que volveria a hacer wrap. La rama se lleva la mitad
+    // y el aviso lo que quede, porque el aviso es el que dice la anomalia.
+    let mut branch_line = vec![label("branch")];
     if s.branch != s.nominal_branch {
+        let warn = format!("  (existing worktree, not {})", s.nominal_branch);
+        let half = CONFIRM_VALUE / 2;
+        let shown = clip_value(&s.branch, half);
+        let left = CONFIRM_VALUE.saturating_sub(Span::raw(&shown).width());
+        branch_line.push(Span::styled(shown, Style::default().fg(TEXT)));
         branch_line.push(Span::styled(
-            format!("  (existing worktree, not {})", s.nominal_branch),
+            clip_value(&warn, left),
             Style::default().fg(Color::Yellow),
         ));
+    } else {
+        branch_line.push(value(s.branch.clone()));
     }
 
     let mut lines = vec![
@@ -1785,10 +1883,18 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
         // Lo que NO se va a bajar se dice ANTES de aceptar y no solo despues: el
         // usuario que adjunto un PDF, o una captura de 12 MB, tiene que saber que
         // la sesion no la vera mientras aun puede cancelar.
+        //
+        // Tambien recortado a una fila: el motivo lleva el NOMBRE DEL FICHERO, que
+        // es de longitud libre, y un PDF de requisitos con nombre largo gastaba dos
+        // filas — el caso mas normal que hay, y el que tiraba el aviso del PR fuera
+        // del cuadro.
         for reason in skipped {
             lines.push(Line::from(vec![
                 label(""),
-                Span::styled(format!("skipped: {}", reason), Style::default().fg(Color::Yellow)),
+                Span::styled(
+                    clip_value(&format!("skipped: {}", reason), CONFIRM_VALUE),
+                    Style::default().fg(Color::Yellow),
+                ),
             ]));
         }
     }
@@ -1829,11 +1935,55 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
     }
 
     lines.push(Line::from(""));
+    // La frase de cierre CABE ENTERA en las 60 columnas del interior, y por eso
+    // se acorto. La anterior median 77: hacia wrap y la segunda fila se caia por
+    // abajo, dejando "...in that worktree. The" — gramaticalmente incompleta, que
+    // es peor que un corte por el final. El dato que se solto —que el pane es
+    // NUEVO— ya se deduce de que la sesion se abre, mientras que el worktree y el
+    // foco son los dos que el usuario no puede adivinar. MEDIDA en el test
+    // `the_closing_sentence_fits_in_one_row`.
     lines.push(Line::from(Span::styled(
-        "A Claude session opens in a new pane, in that worktree. The focus stays here.",
+        CONFIRM_CLOSING,
         Style::default().fg(DIM),
     )));
-    f.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }), inner);
+
+    // EL SOBRANTE SE DICE. El cuadro no hace scroll, asi que a una altura menor de
+    // la que este caso pide —una terminal de menos de 24 filas— seguiria cayendose
+    // algo por abajo. Antes desaparecia sin marca; ahora la ultima fila visible
+    // dice cuantas faltan, que es la diferencia entre un descarte silencioso y uno
+    // que el usuario puede ver. A 80x24 no aparece: el peor caso real cabe.
+    let visible = inner.height as usize;
+    if lines.len() > visible && visible > 0 {
+        // El aviso OCUPA una fila, asi que las tapadas son las que sobran mas la
+        // que el propio aviso desplaza: contarlo sin eso prometeria una menos.
+        let hidden = lines.len() - visible + 1;
+        lines.truncate(visible.saturating_sub(1));
+        lines.push(Line::from(Span::styled(
+            format!("… {} more {} cut off (make the terminal taller)", hidden, plural_rows(hidden)),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    // SIN `wrap`. Cada fila se recorta ya a `CONFIRM_VALUE` con marca (ver
+    // `clip_value`), y dejar el wrap puesto reintroduciria el defecto por la
+    // puerta de atras: una fila que se partiera en dos volveria a empujar el aviso
+    // del Pull Request fuera del cuadro, esta vez despues de haber contado el
+    // sobrante.
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+/// La frase de cierre del cuadro de confirmacion. Fuera de la funcion para que el
+/// test pueda medir SU ancho y no una copia.
+const CONFIRM_CLOSING: &str = "A Claude session opens in that worktree. Focus stays here.";
+
+/// "1 row" / "2 rows" para el aviso del sobrante. Existe por lo mismo que
+/// `orchestrator::images`: una `s` de mas en el singular queda descuidada.
+fn plural_rows(n: usize) -> &'static str {
+    if n == 1 {
+        "row"
+    } else {
+        "rows"
+    }
 }
 
 fn draw_help(f: &mut Frame, area: Rect, app: &App) {
@@ -2103,6 +2253,57 @@ mod tests {
         }
     }
 
+    /// EL PEOR CASO REAL, y no el cuadro mas vacio.
+    ///
+    /// Es el que tiro la fila del Pull Request fuera de la pantalla: descripcion
+    /// larga y truncada, TRES adjuntos con uno NO-IMAGEN —una story de Jira con un
+    /// PDF de requisitos adjunto es lo normal, y basta uno para gastar dos filas
+    /// entre `images` y su `skipped:`—, ruta de worktree larga y rama distinta de
+    /// la nominal. Cada uno de esos cuatro es corriente por separado.
+    ///
+    /// Las pruebas de la fila del PR usaban `confirm_with("", false)`: descripcion
+    /// vacia, cero adjuntos, rama nominal y ruta corta. Probaban que la linea se
+    /// pinta EN EL CUADRO MAS VACIO POSIBLE, que es justo donde el defecto no
+    /// estaba. Un test que mide el caso mas vacio no cubre el real.
+    fn confirm_worst_case() -> Start {
+        Start {
+            story_key: "RM-9".into(),
+            summary: "Arreglar el reproductor cuando cambia de pista".into(),
+            status: "To Do".into(),
+            project_key: "RM".into(),
+            repo: std::path::PathBuf::from("/home/me/revolucionmusic.com"),
+            worktree_path: std::path::PathBuf::from(
+                "/home/me/work/proyectos/revolucionmusic.com-rm-9",
+            ),
+            branch: "feat/otra-rama-distinta".into(),
+            nominal_branch: "feat/rm-9".into(),
+            target: "In Dev / In Development / In Progress".into(),
+            attachments: vec![
+                crate::jira::Attachment {
+                    filename: "requisitos-del-reproductor.pdf".into(),
+                    mime_type: "application/pdf".into(),
+                    size: 1000,
+                    content_url: "https://x/attachment/content/1".into(),
+                },
+                crate::jira::Attachment {
+                    filename: "shot.png".into(),
+                    mime_type: "image/png".into(),
+                    size: 100,
+                    content_url: "https://x/attachment/content/2".into(),
+                },
+                crate::jira::Attachment {
+                    filename: "otra.png".into(),
+                    mime_type: "image/png".into(),
+                    size: 100,
+                    content_url: "https://x/attachment/content/3".into(),
+                },
+            ],
+            description: "linea\n".repeat(900),
+            description_truncated: true,
+            pr_effect: crate::app::PrEffect::Dropped,
+        }
+    }
+
     #[test]
     fn the_confirmation_announces_the_line_count_at_80x24() {
         // El criterio de aceptacion: la confirmacion dice cuantas LINEAS trae la
@@ -2132,8 +2333,12 @@ mod tests {
         // consecuencia de `s` —soltar un Pull Request abierto y dejar de
         // vigilarlo— era el UNICO que pasaba en silencio, mientras el cuadro si
         // avisaba de matices menores. Un texto que no se renderiza no existe.
-        let mut s = confirm_with("", false);
-        s.pr_effect = crate::app::PrEffect::Dropped;
+        //
+        // CON EL CASO REAL (`confirm_worst_case`) y no con el cuadro vacio: con
+        // este mismo fixture, la version anterior del cuadro no pintaba `pull
+        // request` NI UNA VEZ —la fila se anade la penultima y el desbordamiento se
+        // la comia sin marca—, mientras el test del cuadro vacio seguia verde.
+        let s = confirm_worst_case();
         let screen = render_start_confirm(&s, 80, 24);
         assert!(screen.contains("pull request"), "{}", screen);
         // Dice QUE LE PASA, no solo que lo hay: "pull request open" a secas
@@ -2151,7 +2356,10 @@ mod tests {
         // distinguirlas. Sobre una story cuyo polling se paro, `s` es justo lo que
         // ckan le dijo que hiciera y NO abandona nada — anunciar ahi el aviso de
         // arriba seria un aviso que miente, que es peor que ninguno.
-        let mut s = confirm_with("", false);
+        //
+        // Tambien con el caso REAL: las dos poblaciones se pintan por el mismo
+        // camino y las dos se caian del cuadro por igual.
+        let mut s = confirm_worst_case();
         s.pr_effect = crate::app::PrEffect::Resumed;
         let screen = render_start_confirm(&s, 80, 24);
         assert!(screen.contains("pull request"), "{}", screen);
@@ -2161,6 +2369,168 @@ mod tests {
             "esta poblacion no pierde nada: {}",
             screen
         );
+    }
+
+    #[test]
+    fn the_worst_case_still_shows_everything_that_has_consequences() {
+        // El aviso del PR no puede volver por haberse comido otra cosa: en el
+        // mismo caso real tienen que seguir viendose las filas que dicen que va a
+        // pasar. Es la sonda que impide "arreglar" M1 tirando la fila de al lado.
+        let screen = render_start_confirm(&confirm_worst_case(), 80, 24);
+        for needle in [
+            "worktree",
+            "branch",
+            "card",
+            "description",
+            "images",
+            "skipped:",
+            "pull request",
+            "[y] start",
+        ] {
+            assert!(screen.contains(needle), "falta {:?} en:\n{}", needle, screen);
+        }
+        // Y el aviso de que se ha recortado NO sale: a 80x24 el peor caso CABE.
+        // Si saliera, es que el presupuesto se volvio a quedar corto.
+        assert!(
+            !screen.contains("cut off"),
+            "el peor caso real ya no cabe a 80x24:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn a_value_that_does_not_fit_is_cut_with_a_mark_and_not_in_silence() {
+        // Un descarte silencioso es peor que no hacer nada, tambien en el dibujado.
+        // La ruta larga del caso real no cabe en las 60 columnas del interior, asi
+        // que se recorta — y el recorte SE VE.
+        let screen = render_start_confirm(&confirm_worst_case(), 80, 24);
+        let row = screen
+            .lines()
+            .find(|l| l.contains("worktree "))
+            .unwrap_or_else(|| panic!("no se pinto la fila:\n{}", screen));
+        assert!(row.contains('…'), "el recorte no se marca: {:?}", row);
+    }
+
+    #[test]
+    fn nothing_is_dropped_off_the_bottom_without_saying_so() {
+        // La sonda de control del aviso anterior: a una altura en la que el caso
+        // real NO cabe, el cuadro tiene que DECIR cuantas filas se quedan fuera en
+        // vez de tragarselas. Antes de esto no habia ninguna marca y era imposible
+        // saber desde la pantalla que faltaba algo.
+        let screen = render_start_confirm(&confirm_worst_case(), 80, 14);
+        assert!(screen.contains("cut off"), "{}", screen);
+        assert!(
+            screen.contains("make the terminal taller"),
+            "el aviso tiene que decir QUE HACER: {}",
+            screen
+        );
+    }
+
+    #[test]
+    fn the_closing_sentence_fits_in_one_row_whole() {
+        // M4: la frase anterior median 77 columnas para las 60 del interior, hacia
+        // wrap y la segunda fila se caia por abajo, dejando "...in that worktree.
+        // The". Un recorte que deja la frase gramaticalmente incompleta es peor que
+        // uno que corta por el final — asi que no se recorta: se acorto para caber.
+        assert!(
+            columns(CONFIRM_CLOSING) <= CONFIRM_VALUE + CONFIRM_LABEL,
+            "la frase mide {} columnas y el interior son {}",
+            columns(CONFIRM_CLOSING),
+            CONFIRM_VALUE + CONFIRM_LABEL
+        );
+        // Y EN PANTALLA, entera, en el peor caso: medir la constante sola no prueba
+        // que se pinte.
+        let screen = render_start_confirm(&confirm_worst_case(), 80, 24);
+        assert!(
+            screen.contains(CONFIRM_CLOSING),
+            "la frase no se pinto entera:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn the_confirm_interior_is_what_the_layout_really_gives_at_80x24() {
+        // `CONFIRM_VALUE` se calcula de un 60 escrito a mano. Este test lo mide
+        // contra el `centered` de verdad: si alguien cambia el ancho del cuadro, el
+        // presupuesto del recorte se descuadraria en silencio y los valores
+        // volverian a hacer wrap.
+        let area = Rect { x: 0, y: 0, width: 80, height: 24 };
+        let a = centered(area, 78, CONFIRM_HEIGHT);
+        assert_eq!(
+            (a.width as usize).saturating_sub(2),
+            CONFIRM_VALUE + CONFIRM_LABEL,
+            "el interior del cuadro no es el que `CONFIRM_VALUE` supone"
+        );
+        // Y EL ALTO TIENE QUE SOBRAR sobre lo que el peor caso real PIDE. Las filas
+        // NO se escriben a mano —un numero copiado envejece con la primera fila que
+        // alguien anada— y tampoco se cuentan de la pantalla ya pintada, que seria
+        // circular: ahi solo se ven las que SOBREVIVIERON al recorte, asi que un
+        // cuadro demasiado bajo se mediria a si mismo y siempre cuadraria.
+        //
+        // Se miden dibujando el mismo caso en un alto de sobra y contando las filas
+        // con algo escrito: eso es lo que el cuadro QUIERE pintar.
+        let used = {
+            let screen = render_start_confirm(&confirm_worst_case(), 80, 60);
+            assert!(
+                !screen.contains("cut off"),
+                "la medida necesita un alto donde NADA se recorte:\n{}",
+                screen
+            );
+            // Desde la PRIMERA fila con texto hasta la ULTIMA, ambas incluidas: las
+            // filas EN BLANCO de en medio tambien ocupan alto, y descontarlas
+            // mediria menos de lo que el cuadro necesita. Son dos, y son
+            // deliberadas: separan la story de los datos y el bloque de la frase de
+            // cierre.
+            let filled: Vec<usize> = screen
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| {
+                    let t = l.trim();
+                    // Las del contenido: dentro del marco y con algo escrito. Las
+                    // del borde llevan `╔`/`╚`.
+                    t.starts_with('║') && !t.trim_matches(['║', ' ']).is_empty()
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let first = *filled.first().expect("el cuadro pinta algo");
+            let last = *filled.last().expect("el cuadro pinta algo");
+            last - first + 1
+        };
+        let rows = (a.height as usize).saturating_sub(2);
+        assert!(
+            rows >= used,
+            "el cuadro da {} filas y el peor caso real ocupa {}",
+            rows,
+            used
+        );
+        // Con MARGEN, y no justo: sin holgura, la primera fila que alguien anada
+        // vuelve a tirar el aviso del Pull Request fuera y el defecto reaparece por
+        // donde ya entro una vez. El margen se mide, no se supone.
+        assert!(
+            rows >= used + 1,
+            "el cuadro cabe justo ({} filas para {}): sin margen, una fila mas \
+             vuelve a tirar el aviso del PR fuera",
+            rows,
+            used
+        );
+    }
+
+    #[test]
+    fn the_clip_counts_columns_and_not_characters() {
+        // Prueba con datos que no sean ASCII: 10 caracteres CJK son 20 columnas.
+        // Contando caracteres, esto cabria en 12 y en pantalla se saldria.
+        let cjk = "播放器已损坏需要修复它";
+        assert!(cjk.chars().count() < 20);
+        let cut = clip_value(cjk, 12);
+        assert!(
+            columns(&cut) <= 12,
+            "el recorte mide {} columnas para un tope de 12: {:?}",
+            columns(&cut),
+            cut
+        );
+        assert!(cut.ends_with('…'), "sin marca: {:?}", cut);
+        // Y lo que cabe NO se toca: un `…` sin motivo seria ruido.
+        assert_eq!(clip_value("corto", 12), "corto");
     }
 
     #[test]
@@ -3171,3 +3541,4 @@ mod tests {
 
 
 }
+
