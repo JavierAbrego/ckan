@@ -1020,33 +1020,22 @@ fn undo_worktree(repo: &Path, wt: &worktree::Worktree, path_str: &str) -> StartE
 /// Mueve la story al primer estado de desarrollo que su workflow acepte.
 ///
 /// Se prueban en orden en vez de cablear uno: el nombre lo configura cada
-/// proyecto (ver `DEV_STATES`). El error que se propaga es el del PRIMER intento
-/// y no el del ultimo: es el que nombra el estado preferido y lista los destinos
-/// disponibles, que es lo que el usuario necesita para arreglarlo.
+/// proyecto (ver `DEV_STATES`). El error que se propaga cuando no vale ninguno
+/// nombra el estado PREFERIDO y lista los destinos disponibles, que es lo que el
+/// usuario necesita para arreglarlo.
+///
+/// # Una sola lectura para los tres nombres
+///
+/// Los candidatos se buscan en la lista que devuelve UNA lectura, no con una
+/// lectura por nombre. `In Progress` —el unico que existe en RM y en VT, MEDIDO—
+/// es el TERCERO de `DEV_STATES`, asi que los dos proyectos del usuario pagaban
+/// SIEMPRE tres GETs antes del POST; dentro del ciclo de reviews eso repartia el
+/// presupuesto de conjunto entre cinco peticiones en vez de dos. Ver
+/// `jira::JiraClient::transition_to_first_of`, que ademas mantiene la guarda que
+/// importa: un fallo que no sea "ese estado no esta disponible" no hace probar
+/// otro destino, porque el POST puede haberse aplicado ya.
 fn move_to_dev(client: &JiraClient, key: &str) -> Result<String, JiraError> {
-    let mut first: Option<JiraError> = None;
-    for target in DEV_STATES {
-        match client.transition_to(key, target) {
-            Ok(t) => return Ok(t.to),
-            Err(e) => {
-                // Solo se prueba el siguiente nombre cuando el motivo es que ESE
-                // estado no esta disponible. Un fallo de red o de credenciales
-                // se propaga tal cual: reintentar con otro nombre repetiria una
-                // ESCRITURA que puede haberse aplicado ya.
-                if !matches!(e, JiraError::TransitionUnavailable { .. }) {
-                    return Err(e);
-                }
-                if first.is_none() {
-                    first = Some(e);
-                }
-            }
-        }
-    }
-    Err(first.unwrap_or(JiraError::TransitionUnavailable {
-        key: key.to_string(),
-        target: DEV_STATES.first().copied().unwrap_or("In Dev").to_string(),
-        available: Vec::new(),
-    }))
+    client.transition_to_first_of(key, DEV_STATES).map(|t| t.to)
 }
 
 /// Lo que quedo hecho al llevar un bloqueo a la tarjeta.
@@ -1132,34 +1121,18 @@ pub fn block_story(client: &JiraClient, key: &str, reason: &str) -> BlockedStory
 
 /// Mueve la story al primer estado de bloqueo que su workflow acepte.
 ///
-/// Misma mecanica que `move_to_dev` y por las mismas razones: se prueban en
-/// orden porque el nombre lo configura cada proyecto, y un fallo que NO sea
-/// "ese estado no esta disponible" corta el bucle en vez de reintentar una
-/// escritura que puede haberse aplicado ya.
+/// Misma mecanica que `move_to_dev` y por las mismas razones, INCLUIDA la lectura
+/// unica: el nombre lo configura cada proyecto, los candidatos se buscan en la
+/// lista que devuelve un solo GET, y un fallo que NO sea "ese estado no esta
+/// disponible" se propaga en vez de reintentar una escritura que puede haberse
+/// aplicado ya.
+///
+/// Aqui el ahorro es el MAXIMO de los tres: MEDIDO, RM no tiene NINGUNO de los
+/// tres estados, asi que se pagaban tres GETs para acabar sin POST. Ahora es uno.
 fn move_to_blocked(client: &JiraClient, key: &str) -> Result<String, JiraError> {
-    let mut first: Option<JiraError> = None;
-    for target in BLOCKED_STATES {
-        match client.transition_to(key, target) {
-            Ok(t) => return Ok(t.to),
-            Err(e) => {
-                if !matches!(e, JiraError::TransitionUnavailable { .. }) {
-                    return Err(e);
-                }
-                if first.is_none() {
-                    first = Some(e);
-                }
-            }
-        }
-    }
-    Err(first.unwrap_or(JiraError::TransitionUnavailable {
-        key: key.to_string(),
-        target: BLOCKED_STATES
-            .first()
-            .copied()
-            .unwrap_or("Blocked")
-            .to_string(),
-        available: Vec::new(),
-    }))
+    client
+        .transition_to_first_of(key, BLOCKED_STATES)
+        .map(|t| t.to)
 }
 
 /// Si el nombre de un estado es uno de los de bloqueo.
@@ -1647,33 +1620,21 @@ fn pr_body(story_url: &str) -> String {
 /// Mueve la story al primer estado de revision que su workflow acepte.
 ///
 /// Misma mecanica que `move_to_dev` y `move_to_blocked`, y por las mismas
-/// razones: se prueban en orden porque el nombre lo configura cada proyecto, y
-/// un fallo que NO sea "ese estado no esta disponible" corta el bucle en vez de
-/// reintentar una escritura que puede haberse aplicado ya.
+/// razones, INCLUIDA la lectura unica: el nombre lo configura cada proyecto, los
+/// candidatos se buscan en la lista de un solo GET, y un fallo que NO sea "ese
+/// estado no esta disponible" se propaga en vez de reintentar una escritura que
+/// puede haberse aplicado ya.
+///
+/// Se arregla con las otras dos aunque aqui el ahorro sea el MENOR: MEDIDO, RM y
+/// VT tienen `In Review`, que es el PRIMER candidato, asi que el caso normal ya
+/// costaba un GET y un POST. Se cambia igual porque el defecto es de la CLASE y
+/// no de la instancia — quien anada un nombre delante de `In Review`, o trabaje
+/// contra un proyecto que use `Code Review`, volveria a pagarlo — y porque dejar
+/// una de las tres con el bucle viejo obligaria a mantener dos mecanicas.
 fn move_to_review(client: &JiraClient, key: &str) -> Result<String, JiraError> {
-    let mut first: Option<JiraError> = None;
-    for target in REVIEW_STATES {
-        match client.transition_to(key, target) {
-            Ok(t) => return Ok(t.to),
-            Err(e) => {
-                if !matches!(e, JiraError::TransitionUnavailable { .. }) {
-                    return Err(e);
-                }
-                if first.is_none() {
-                    first = Some(e);
-                }
-            }
-        }
-    }
-    Err(first.unwrap_or(JiraError::TransitionUnavailable {
-        key: key.to_string(),
-        target: REVIEW_STATES
-            .first()
-            .copied()
-            .unwrap_or("In Review")
-            .to_string(),
-        available: Vec::new(),
-    }))
+    client
+        .transition_to_first_of(key, REVIEW_STATES)
+        .map(|t| t.to)
 }
 
 /// Lo que hay que saber de una story para leer sus reviews. Se pasa junta por el
@@ -1905,13 +1866,29 @@ pub struct ChangesRequested {
 /// Lleva a la tarjeta que el revisor ha pedido cambios: la devuelve al estado de
 /// desarrollo y comenta el enlace al Pull Request.
 ///
-/// # El reparto es el de `block_story`, y a proposito
+/// # La PRIORIDAD es la de `block_story`; el ORDEN, al reves, y por ella
 ///
-/// Mover PRIMERO y comentar DESPUES, y el fallo de lo primero no aborta lo
-/// segundo. Mover la tarjeta es lo OPCIONAL —hay workflows que no ofrecen la
-/// vuelta— y contar que hay cambios pedidos es lo que no se puede perder. Es la
-/// TERCERA vez que aparece este caso en el proyecto (`block_story`,
-/// `publish_story`, y esto): mismo reparto, no uno nuevo.
+/// La prioridad es la misma que en `block_story` y `publish_story`: mover la
+/// tarjeta es lo OPCIONAL —hay workflows que no ofrecen la vuelta— y contar que
+/// hay cambios pedidos es lo que NO SE PUEDE PERDER. El fallo de una mitad no
+/// aborta la otra, tampoco aqui.
+///
+/// Lo que cambia es el ORDEN: aqui se COMENTA PRIMERO y se mueve despues. Las
+/// otras dos las dispara el usuario y corren con el cliente sin acotar, asi que
+/// ninguna de sus peticiones le quita presupuesto a la otra y el orden no decide
+/// nada. Esta corre DENTRO del ciclo de reviews, donde las peticiones comparten
+/// un deadline de CONJUNTO (`jira::POLL_WRITE_DEADLINE`): lo que va delante se
+/// gasta el presupuesto de lo que va detras. Con el movimiento delante, un Jira
+/// lento perdia el COMENTARIO —lo irreemplazable— y conservaba la transicion —lo
+/// opcional—, que es la prioridad declarada AL REVES. MEDIDO, con 2 s por
+/// peticion: la tarjeta se movia y en Jira no quedaba ni una linea de que el
+/// revisor hubiera pedido cambios. Ver
+/// `app::when_a_slow_jira_runs_out_of_budget_the_comment_survives_the_move`.
+///
+/// Poner el comentario delante no cuesta nada cuando Jira contesta —las dos se
+/// hacen igual— y cuando no llega para las dos, lo que se pierde es lo
+/// PRESCINDIBLE, que es la regla. Y no rompe el orden LOCAL-PRIMERO: la marca de
+/// la tarjeta ya esta en disco antes de que esta funcion hable con nadie.
 ///
 /// NO se inventa estado si ningun candidato de `DEV_STATES` esta disponible. Se
 /// comenta igual y se avisa, con el error TIPADO — `In Dev` lo nombra el goal
@@ -1927,19 +1904,22 @@ pub struct ChangesRequested {
 /// cosa y va aparte (T13b).
 pub fn apply_changes_requested(client: &JiraClient, key: &str, pr_url: &str) -> ChangesRequested {
     let mut out = ChangesRequested::default();
-    match move_to_dev(client, key) {
-        Ok(to) => out.moved_to = Some(to),
-        Err(e) => {
-            out.no_dev_state = matches!(e, JiraError::TransitionUnavailable { .. });
-            out.move_failed = Some(e.to_string());
-        }
-    }
+    // EL COMENTARIO PRIMERO, y es lo que hace que la prioridad declarada se
+    // cumpla cuando el presupuesto no llega para las dos mitades. Ver el doc.
+    //
     // El texto se monta AQUI y no en `jira.rs`, igual que el del bloqueo: alli
     // esta el transporte, y como se le cuenta al equipo que hay cambios pedidos
     // es una decision de producto. El prefijo `ckan · ` lo pone `add_comment`.
     if let Err(e) = client.add_comment(key, &format!("changes requested: {}", pr_url)) {
         out.comment_rejected = matches!(e, JiraError::BadResponse { .. });
         out.comment_failed = Some(e.to_string());
+    }
+    match move_to_dev(client, key) {
+        Ok(to) => out.moved_to = Some(to),
+        Err(e) => {
+            out.no_dev_state = matches!(e, JiraError::TransitionUnavailable { .. });
+            out.move_failed = Some(e.to_string());
+        }
     }
     out
 }

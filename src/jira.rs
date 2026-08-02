@@ -13,7 +13,7 @@
 //! generico: si la forma de la API se filtrase a los llamantes, cambiar de
 //! endpoint obligaria a tocarlos a todos.
 //!
-//! DEJO DE SER SOLO LECTURA en T10: `transition_to` hace un POST que MUEVE una
+//! DEJO DE SER SOLO LECTURA en T10: `transition_to_first_of` hace un POST que MUEVE una
 //! story en el Jira real del usuario. Es la primera escritura de la aplicacion,
 //! y eso cambia el peor fallo posible: antes era mostrar algo mal, ahora es
 //! dejar el tablero del usuario tocado y que tenga que arreglarlo a mano. De
@@ -22,7 +22,7 @@
 //! - NINGUNA ruta ejecuta una transicion sin que se pida explicitamente. No hay
 //!   transiciones al refrescar, al navegar ni al arrancar, y la TUI no expone
 //!   ninguna tecla que mueva tarjetas.
-//! - El POST NO se reintenta. Ver `transition_to`.
+//! - El POST NO se reintenta. Ver `transition_to_first_of`.
 
 use crate::config::{JiraConfig, Secret};
 use serde::Deserialize;
@@ -199,9 +199,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// publicadas.
 ///
 /// Y por ese camino se escribe en Jira: cuando el revisor pide cambios,
-/// `orchestrator::apply_changes_requested` mueve la tarjeta y comenta, o sea
-/// hasta CUATRO peticiones (el GET de transiciones y su POST, mas el POST del
-/// comentario) DENTRO del bucle presupuestado. Con los topes generales, UNA sola
+/// `orchestrator::apply_changes_requested` comenta y mueve la tarjeta, o sea TRES
+/// peticiones (el POST del comentario, el GET que resuelve el destino y su POST)
+/// DENTRO del bucle presupuestado. Con los topes generales, UNA sola
 /// story contra un Jira que acepta la conexion y no contesta se comia el periodo
 /// entero: MEDIDO, 60,46 s con `REVIEW_BUDGET` de 45 s y `REVIEW_POLL` de 60 s,
 /// UNA lectura de `gh` en todo el ciclo. El presupuesto de 45 s no cortaba nada
@@ -221,6 +221,34 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// que se corta es el cuelgue, no la espera legitima. Y cortarla no pierde nada
 /// que no se recupere: la marca local ya esta escrita —lo local va primero— y lo
 /// que falla se DICE, con su motivo, en el aviso de la barra.
+///
+/// # "El cuelgue, no la espera legitima" es una afirmacion MEDIBLE, y estuvo MAL
+///
+/// Estos 3 s son de PETICION, pero el camino comparte ademas un deadline de
+/// CONJUNTO (`POLL_WRITE_DEADLINE`, tambien 3 s), asi que lo que cada peticion
+/// puede tardar sin que el camino se rompa NO es 3 s: es el deadline repartido
+/// entre las peticiones que el camino haga. Con un GET de transiciones por cada
+/// nombre de `orchestrator::DEV_STATES` eran CINCO, y el umbral caia a ~750 ms —o
+/// sea que a 800 ms, que son "cientos de milisegundos", ya se cortaba una espera
+/// legitima y el comentario no llegaba a escribirse. La frase de arriba era falsa
+/// en el caso que describe.
+///
+/// La raiz eran las peticiones que sobraban, no el tope. Los tres nombres se
+/// buscan ahora en la lista de UNA lectura (`transition_to_first_of`), asi que el
+/// camino son TRES peticiones y el umbral MEDIDO —barrido de latencia con un Jira
+/// que contesta 200 correcto pero tarda— sube de ~750 ms a ~1,5 s sin tocar
+/// ningun tope:
+///
+///   por peticion   con 5 peticiones          con 3 peticiones
+///     740 ms       movida y comentada        movida y comentada
+///     750 ms       movida, SIN comentario    movida y comentada
+///    1000 ms       ni movida ni comentada    movida y comentada
+///    1480 ms       ni movida ni comentada    movida y comentada
+///    1500 ms       ni movida ni comentada    COMENTADA, sin mover
+///
+/// Lo ata `app::a_slow_but_healthy_jira_still_gets_the_card_moved_and_commented`,
+/// que ademas fija el numero de peticiones con un `assert_eq!` — el umbral se
+/// DERIVA de ese numero, asi que dejarlo suelto lo dejaria caer otra vez.
 const POLL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -239,11 +267,21 @@ const POLL_WRITE_DEADLINE: Duration = Duration::from_secs(3);
 /// periodo del ciclo.
 ///
 /// Un tope POR PETICION no acota un camino de varias: `apply_changes_requested`
-/// hace hasta cuatro, y multiplicarlas por `POLL_READ_TIMEOUT` se sale del margen
-/// del ciclo. Lo que se acota es el CONJUNTO, con un deadline
+/// hace TRES —el POST del comentario, el GET que resuelve el destino y su POST,
+/// CONTADAS instrumentando el servidor en
+/// `app::a_slow_but_healthy_jira_still_gets_the_card_moved_and_commented`—, y
+/// multiplicarlas por `POLL_READ_TIMEOUT` se sale del margen del ciclo. Lo que se
+/// acota es el CONJUNTO, con un deadline
 /// (`POLL_WRITE_DEADLINE`) que se mira antes de cada peticion: la primera que lo
 /// encuentre vencido falla sin salir a la red, y el resto del camino se entera
 /// por el error tipado como de cualquier otro fallo de escritura.
+///
+/// Y el numero IMPORTA, no es color: el deadline repartido entre N peticiones
+/// acota cada una en `deadline/(N-1)` —la primera arranca antes de que corra el
+/// reloj—, asi que cuantas mas haga el camino, antes convierte un Jira LENTO en
+/// uno roto. Eran CINCO (un GET de transiciones por cada nombre de
+/// `orchestrator::DEV_STATES`) y el umbral estaba en ~750 ms; con TRES esta en
+/// ~1,5 s. Ver el barrido de latencia en `POLL_CONNECT_TIMEOUT`.
 ///
 /// # Por que es una SUMA y no el deadline a secas
 ///
@@ -1423,15 +1461,17 @@ impl JiraClient {
         Ok(page.transitions.into_iter().map(Transition::from).collect())
     }
 
-    /// Mueve la story al estado destino, resolviendo el `id` internamente.
+    /// Mueve la story al PRIMER destino de `targets` que su workflow ofrezca
+    /// AHORA, resolviendo el `id` internamente y con UNA sola lectura de la lista
+    /// de transiciones.
     ///
     /// ESCRIBE en el Jira del usuario. Solo se llama cuando alguien lo pide
-    /// explicitamente; ninguna ruta de refresco, navegacion o arranque llega
-    /// aqui.
+    /// explicitamente o cuando un review pide cambios; ninguna ruta de refresco,
+    /// navegacion o arranque llega aqui.
     ///
-    /// Devuelve la `Transition` ejecutada y no `()`: el llamante querra
-    /// registrar QUE se hizo (la accion, no solo el destino) y ya la tenemos
-    /// resuelta, asi que sale gratis.
+    /// Devuelve la `Transition` ejecutada y no `()`: el llamante querra registrar
+    /// QUE se hizo (la accion, no solo el destino) y ya la tenemos resuelta, asi
+    /// que sale gratis.
     ///
     /// SIN REINTENTOS. Si el POST falla por red, la peticion pudo haberse
     /// aplicado ya en el servidor; reintentar a ciegas moveria la story dos
@@ -1439,18 +1479,61 @@ impl JiraClient {
     /// dejaria en un estado que nadie pidio. Falla y se reporta (ver
     /// `JiraError::WriteNetwork`).
     ///
-    pub fn transition_to(&self, key: &str, target: &str) -> Result<Transition, JiraError> {
-        // Resolver SIEMPRE contra la lista viva: los `id` no son estables entre
-        // proyectos y la disponibilidad depende del estado actual.
+    /// # Por que una LISTA de destinos, y no uno con el bucle en el llamante
+    ///
+    /// Porque resolver el `id` cuesta un GET, asi que un bucle fuera pagaba un
+    /// GET POR NOMBRE antes del POST. Los estados los configura cada proyecto
+    /// (ver `orchestrator::DEV_STATES`) y el que existe en RM y VT es el TERCERO,
+    /// o sea que los dos proyectos del usuario pagaban SIEMPRE cinco peticiones
+    /// en `apply_changes_requested`. Dentro del ciclo de reviews eso importa el
+    /// doble: el camino comparte un presupuesto de CONJUNTO
+    /// (`POLL_WRITE_BUDGET`), y un presupuesto repartido entre cinco peticiones
+    /// acota cada una en `tope/5` — que convierte un Jira LENTO pero sano en un
+    /// Jira roto. La lista de destinos ya viene ENTERA en una lectura, asi que
+    /// los candidatos se buscan EN MEMORIA y solo queda el POST del que gane.
+    ///
+    /// # La guarda del POST sigue en pie
+    ///
+    /// Un fallo que no sea "ese estado no esta disponible" NO hace probar el
+    /// siguiente nombre: el POST puede haberse aplicado ya en el servidor y
+    /// repetirlo con otro destino dejaria la tarjeta donde nadie pidio. Aqui eso
+    /// queda mas apretado que con el bucle fuera: solo se manda UN POST, el del
+    /// primer candidato que la lista ofrece, y su error se propaga tal cual. Ver
+    /// `only_one_post_is_sent_even_when_the_move_fails`.
+    ///
+    /// El error de "ninguno vale" nombra el PRIMER candidato y no el ultimo: es
+    /// el estado preferido, y con el la lista de destinos disponibles es lo que
+    /// el usuario necesita para arreglar su workflow.
+    pub fn transition_to_first_of(
+        &self,
+        key: &str,
+        targets: &[&str],
+    ) -> Result<Transition, JiraError> {
         let available = self.available_transitions(key)?;
-        let chosen = find_transition(&available, target).ok_or_else(|| {
-            JiraError::TransitionUnavailable {
-                key: key.to_string(),
-                target: target.to_string(),
-                available: available.iter().map(|t| t.to.clone()).collect(),
+        for target in targets {
+            if let Some(chosen) = find_transition(&available, target) {
+                // El primero que la lista ofrece, y NADA MAS: si su POST falla,
+                // el error sale de aqui sin probar otro destino.
+                return self.apply_transition(key, target, chosen);
             }
-        })?;
+        }
+        Err(JiraError::TransitionUnavailable {
+            key: key.to_string(),
+            target: targets.first().copied().unwrap_or_default().to_string(),
+            available: available.iter().map(|t| t.to.clone()).collect(),
+        })
+    }
 
+    /// El POST de la transicion ya resuelta. Aparte de `transition_to_first_of`
+    /// porque ahi lo que hay es la ELECCION del destino, y separar las dos deja
+    /// visible que la escritura ocurre UNA sola vez por llamada, por muchos
+    /// candidatos que se hayan mirado en memoria.
+    fn apply_transition(
+        &self,
+        key: &str,
+        target: &str,
+        chosen: Transition,
+    ) -> Result<Transition, JiraError> {
         let url = self.transitions_url(key);
         let body = serde_json::json!({ "transition": { "id": chosen.id } });
 
@@ -1514,7 +1597,7 @@ impl JiraClient {
         // JSON", y un 2xx no prueba que la escritura ocurriera. Es la misma
         // clase que se arreglo en `add_comment`, no otra instancia suelta:
         // MEDIDO en fallo PARCIAL —el GET de transiciones contesta JSON valido
-        // y el POST devuelve la pagina de login con un 200— `transition_to`
+        // y el POST devuelve la pagina de login con un 200— la transicion
         // devolvia `Ok` y ckan afirmaba haber movido una tarjeta que seguia
         // donde estaba. Con el token caducado COMPLETO el GET previo ya protege;
         // esto cubre el hueco que quedaba.
@@ -1548,7 +1631,7 @@ impl JiraClient {
 
     /// Escribe un comentario en la tarjeta, firmado por ckan.
     ///
-    /// ESCRIBE en el Jira del usuario, igual que `transition_to`, y con la misma
+    /// ESCRIBE en el Jira del usuario, igual que `transition_to_first_of`, y con la misma
     /// regla: SIN REINTENTOS. Un fallo de red durante el POST puede haber dejado
     /// el comentario puesto, y reintentar a ciegas dejaria la tarjeta con el
     /// mismo texto dos veces — que es justo lo que hace ilegible una tarjeta.
@@ -1571,7 +1654,7 @@ impl JiraClient {
         let url = self.comment_url(key);
         let body = serde_json::json!({ "body": comment_doc(text) });
 
-        // Ver `check_deadline`, y `transition_to` para por que `WriteNetwork`.
+        // Ver `check_deadline`, y `apply_transition` para por que `WriteNetwork`.
         if let Err(e) = self.check_deadline(&url) {
             return Err(JiraError::WriteNetwork {
                 key: key.to_string(),
@@ -1590,7 +1673,7 @@ impl JiraClient {
 
         let mut resp = match resp {
             Ok(r) => r,
-            // Mismo trato que en `transition_to` y por el mismo motivo: un fallo
+            // Mismo trato que en `apply_transition` y por el mismo motivo: un fallo
             // de transporte en una ESCRITURA no es un fallo de lectura, porque
             // no se sabe si llego a aplicarse. `target` nombra la accion, que es
             // lo que el usuario reconoce en el mensaje.
@@ -2019,9 +2102,6 @@ fn issue_404(e: JiraError, key: &str) -> JiraError {
 /// Un `to` vacio (destino sin nombre) no casa ni con un `target` vacio: sin
 /// saber a donde lleva, no se ejecuta.
 ///
-/// `allow(dead_code)`: solo la usa `transition_to`, que en T10 aun no tiene
-/// llamante (ver alli). Los tests si la ejercitan.
-#[allow(dead_code)]
 fn find_transition(available: &[Transition], target: &str) -> Option<Transition> {
     let wanted = normalize_status(target);
     if wanted.is_empty() {
@@ -2712,7 +2792,7 @@ mod tests {
         );
     }
 
-    /// Reproduce el criterio de `transition_to` sobre una lista ya resuelta:
+    /// Reproduce el criterio de `transition_to_first_of` sobre una lista ya resuelta:
     /// la parte con logica es elegir el id y construir el error, y eso se puede
     /// probar sin red. El HTTP se prueba ejecutando contra el Jira real.
     fn resolve(ts: &[Transition], key: &str, target: &str) -> Result<Transition, JiraError> {
@@ -3721,7 +3801,7 @@ mod tests {
 
     // ---- El POST de la transicion contra un servidor de mentira -----------
     //
-    // `transition_to` hace DOS peticiones: el GET que resuelve el `id` y el
+    // `transition_to_first_of` hace DOS peticiones: el GET que resuelve el `id` y el
     // POST que mueve. El fallo que se mide aqui es el PARCIAL —el GET contesta
     // JSON valido y el POST devuelve la pagina de login con un 200—, asi que el
     // servidor tiene que contestar cosas DISTINTAS a cada una. Con la misma
@@ -3761,7 +3841,7 @@ mod tests {
         base
     }
 
-    /// Las dos respuestas de un `transition_to`: el GET siempre bien, el POST a
+    /// Las dos respuestas de un movimiento: el GET siempre bien, el POST a
     /// eleccion. `Connection: close` para que ureq no intente reusar la
     /// conexion que este servidor ya no atiende.
     fn transition_server(post_response: &'static str) -> String {
@@ -3796,7 +3876,7 @@ mod tests {
             .into_boxed_str(),
         ));
         let err = client_against(&base)
-            .transition_to("RM-9", "Blocked")
+            .transition_to_first_of("RM-9", &["Blocked"])
             .expect_err("a login page is not a moved card");
         assert!(
             matches!(err, JiraError::BadResponse { .. }),
@@ -3836,7 +3916,7 @@ mod tests {
         // de arriba seguiria en verde, porque "falla siempre" tambien lo pasa.
         let base = transition_server("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
         let done = client_against(&base)
-            .transition_to("RM-9", "Blocked")
+            .transition_to_first_of("RM-9", &["Blocked"])
             .expect("a 204 with no body is the legitimate success");
         assert_eq!(done.to, "Blocked");
     }
@@ -3857,7 +3937,7 @@ mod tests {
             .into_boxed_str(),
         ));
         client_against(&base)
-            .transition_to("RM-9", "Blocked")
+            .transition_to_first_of("RM-9", &["Blocked"])
             .expect("a JSON body is not a login page");
     }
 
@@ -3886,4 +3966,153 @@ mod tests {
         );
     }
 
+    // ---- Varios candidatos, UNA lectura y UNA escritura -------------------
+    //
+    // Lo que se mide aqui es el numero de peticiones, CONTANDOLAS en el
+    // servidor. Es la propiedad de la que cuelga el presupuesto del ciclo de
+    // reviews: `POLL_WRITE_DEADLINE` se reparte entre las peticiones que el
+    // camino haga, asi que "cuantas hace" no puede ser una afirmacion de un
+    // comentario.
+
+    /// Un servidor que CUENTA lo que le piden y contesta segun metodo y ruta.
+    /// Devuelve `(base, contador)`; el contador guarda la primera linea de cada
+    /// peticion.
+    fn counting_server(
+        transitions: &'static str,
+        post_response: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("the test needs a local port");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("bound socket has an address")
+        );
+        let recorder = seen.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let head = req.lines().next().unwrap_or("").to_string();
+                if let Ok(mut v) = recorder.lock() {
+                    v.push(head.clone());
+                }
+                let body = if head.starts_with("POST") {
+                    post_response.to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\
+                         Content-Length: {}\r\n\r\n{}",
+                        transitions.len(),
+                        transitions
+                    )
+                };
+                let _ = sock.write_all(body.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        (base, seen)
+    }
+
+    /// Los tres estados de desarrollo, con el que RM y VT tienen de verdad —`In
+    /// Progress`— el ULTIMO de la lista de candidatos. Es la forma real de la
+    /// respuesta de Jira.
+    const DEV_TRANSITIONS_BODY: &str =
+        r#"{"transitions":[{"id":"11","name":"Start","to":{"name":"In Progress"}}]}"#;
+
+    #[test]
+    fn trying_three_names_still_costs_one_read() {
+        // LA COTA DEL NUMERO DE PETICIONES, contada en el servidor y no leida
+        // del codigo. Con un GET por nombre esto daba 3 GETs y un POST; ahora
+        // tiene que dar UNO y uno, con los MISMOS tres candidatos y con el que
+        // vale en la ultima posicion, que es el caso de RM y VT.
+        let (base, seen) = counting_server(
+            DEV_TRANSITIONS_BODY,
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        );
+        let done = client_against(&base)
+            .transition_to_first_of("RM-9", &["In Dev", "In Development", "In Progress"])
+            .expect("the third candidate is available");
+        assert_eq!(done.to, "In Progress");
+        let v = seen.lock().expect("the recorder");
+        let gets = v.iter().filter(|h| h.starts_with("GET")).count();
+        let posts = v.iter().filter(|h| h.starts_with("POST")).count();
+        assert_eq!(gets, 1, "three names, ONE read: {:?}", v);
+        assert_eq!(posts, 1, "and ONE write: {:?}", v);
+    }
+
+    #[test]
+    fn only_one_post_is_sent_even_when_the_move_fails() {
+        // LA GUARDA QUE PROTEGE LA ESCRITURA, y la razon por la que el bucle
+        // viejo solo probaba otro nombre ante `TransitionUnavailable`: un POST
+        // que falla puede haberse aplicado ya en el servidor, asi que repetirlo
+        // con otro destino movería la tarjeta a donde nadie pidio.
+        //
+        // Se prueba con un fallo que NO es "ese estado no esta disponible" —un
+        // 500— y con TODOS los candidatos presentes en la lista, que es el unico
+        // montaje en el que un reintento seria posible. Sin la guarda saldrian
+        // tres POSTs; con ella, uno.
+        let all_three: &'static str = r#"{"transitions":[
+            {"id":"11","name":"a","to":{"name":"In Dev"}},
+            {"id":"12","name":"b","to":{"name":"In Development"}},
+            {"id":"13","name":"c","to":{"name":"In Progress"}}]}"#;
+        let (base, seen) = counting_server(
+            all_three,
+            "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+        let err = client_against(&base)
+            .transition_to_first_of("RM-9", &["In Dev", "In Development", "In Progress"])
+            .expect_err("a 500 is not a moved card");
+        // El error es el del POST y no un `TransitionUnavailable` inventado: el
+        // destino SI estaba disponible, lo que fallo fue la escritura.
+        assert!(
+            matches!(err, JiraError::Http { status: 500, .. }),
+            "the caller has to see the write failure, was {:?}",
+            err
+        );
+        let v = seen.lock().expect("the recorder");
+        let posts = v.iter().filter(|h| h.starts_with("POST")).count();
+        assert_eq!(
+            posts, 1,
+            "a failed write must NOT be retried against another destination: {:?}",
+            v
+        );
+    }
+
+    #[test]
+    fn when_no_candidate_is_available_the_error_names_the_preferred_one() {
+        // SONDA DE CONTROL de los dos de arriba: si la funcion fallara siempre,
+        // el de la guarda pasaria igual. Y ademas ata el contrato del error —el
+        // PRIMER candidato, no el ultimo— y que la lista de destinos reales
+        // viaje con el, que es lo unico accionable para el usuario.
+        let (base, seen) = counting_server(
+            r#"{"transitions":[{"id":"31","name":"Close","to":{"name":"Done"}}]}"#,
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        );
+        let err = client_against(&base)
+            .transition_to_first_of("RM-9", &["In Dev", "In Development", "In Progress"])
+            .expect_err("none of the three is available");
+        match &err {
+            JiraError::TransitionUnavailable {
+                target, available, ..
+            } => {
+                assert_eq!(target, "In Dev", "the error names the preferred candidate");
+                assert_eq!(available, &["Done"], "and lists what there really was");
+            }
+            other => panic!("wrong variant: {:?}", other),
+        }
+        // Y NO SE ESCRIBIO NADA: sin destino no hay POST que mandar.
+        let v = seen.lock().expect("the recorder");
+        assert_eq!(
+            v.iter().filter(|h| h.starts_with("POST")).count(),
+            0,
+            "nothing was available, so nothing must have been written: {:?}",
+            v
+        );
+    }
 }

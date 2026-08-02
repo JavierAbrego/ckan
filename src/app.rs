@@ -11974,6 +11974,296 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
 
+    #[test]
+    fn a_slow_but_healthy_jira_still_gets_the_card_moved_and_commented() {
+        // EL DEFECTO QUE ABRIO ESTA RONDA: acotar el Jira COLGADO cambio el fallo
+        // de sitio en vez de quitarlo, y lo dejo en el Jira LENTO, que es mucho
+        // mas frecuente.
+        //
+        // El presupuesto del camino es de CONJUNTO —`jira::POLL_WRITE_DEADLINE`,
+        // 3 s— y se reparte entre las peticiones que el camino haga: el deadline
+        // se mira ANTES de cada una, asi que con N peticiones cada una puede
+        // tardar `deadline/(N-1)` y no `deadline`. Con un GET por cada nombre de
+        // `DEV_STATES` eran CINCO (tres GETs de descubrimiento, el POST de la
+        // transicion y el POST del comentario), y `In Progress` —el unico que
+        // existe en RM y VT— es el TERCERO, asi que los dos proyectos del usuario
+        // pagaban SIEMPRE las cinco: 750 ms por peticion, no 3 s. Ahora son TRES.
+        //
+        // BARRIDO DE LATENCIA MEDIDO, con los numeros REALES de produccion, una
+        // story y un Jira que contesta 200 CORRECTO pero tarda lo que se le dice
+        // en CADA peticion:
+        //
+        //   por peticion   ANTES (5 peticiones)        AHORA (2 peticiones)
+        //     500 ms       movida + comentada          movida + comentada
+        //     740 ms       movida + comentada          movida + comentada
+        //     750 ms       movida, SIN COMENTARIO      movida + comentada
+        //    1000 ms       ni movida ni comentada      movida + comentada
+        //    1480 ms       ni movida ni comentada      movida + comentada
+        //    1500 ms       ni movida ni comentada      COMENTADA, sin mover
+        //
+        // El umbral de rotura pasa de ~750 ms (3 s / 4 peticiones a partir de la
+        // primera) a ~1,5 s (3 s / 2), SIN tocar ningun tope. Este test se planta
+        // en 1 s: una latencia que el codigo viejo perdia entera y que el nuevo
+        // atraviesa con las dos mitades hechas.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-jira-slow-healthy") else {
+            return;
+        };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // 1 s POR PETICION: "cientos de milisegundos" largos, la red lenta que
+        // `POLL_CONNECT_TIMEOUT` dice explicitamente que NO hay que cortar.
+        let latency = Duration::from_millis(1000);
+        let base = a_jira_that_is_slow_but_healthy(latency, seen.clone());
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-changes"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+        let path = repo.to_string_lossy().into_owned();
+        a.store.set_published("RM-100", &path, "feat/rm-9");
+        // EL DEADLINE REAL, sin bajarlo: lo que se mide es que 3 s LLEGAN para
+        // este Jira, y bajarlo mediria otra cosa.
+        assert!(a.poll_reviews(), "el ciclo corre");
+
+        // 1. LAS DOS MITADES OCURRIERON. Un 2xx no prueba un efecto: se cuenta lo
+        //    que le LLEGO al servidor, instrumentandolo.
+        let (gets, posts, comments_sent) = jira_requests(&seen);
+        assert_eq!(
+            (posts, comments_sent),
+            (1, 1),
+            "con Jira a {:?} por peticion tienen que salir la transicion Y el \
+             comentario: {} GET, {} POST tr, {} POST comment · {}",
+            latency,
+            gets,
+            posts,
+            comments_sent,
+            a.status
+        );
+        // 2. Y SE DICE QUE OCURRIERON. Un efecto que la barra no cuenta no existe
+        //    para el usuario.
+        assert!(
+            a.status.contains("commented"),
+            "el comentario tiene que contarse: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("card moved"),
+            "y el movimiento tambien: {}",
+            a.status
+        );
+        // 3. LA COTA DEL NUMERO DE PETICIONES, que es lo que DERIVA el umbral: con
+        //    N peticiones cada una puede tardar `deadline/(N-1)`. Es un
+        //    `assert_eq!` y no un `<=`: con holgura, volver a poner un GET por
+        //    nombre de `DEV_STATES` pasaria el test y el umbral se caeria otra vez
+        //    sin que nadie se enterara. UN GET —no uno por nombre— y TRES en total.
+        assert_eq!(
+            gets, 1,
+            "descubrir el destino cuesta UNA lectura, no una por nombre de \
+             DEV_STATES: {} GETs",
+            gets
+        );
+        assert_eq!(
+            gets + posts + comments_sent,
+            3,
+            "el camino son TRES peticiones, y es el numero del que cuelga el \
+             umbral de {} ms por peticion",
+            crate::jira::poll_write_deadline().as_millis() / 2
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn when_a_slow_jira_runs_out_of_budget_the_comment_survives_the_move() {
+        // LA PRIORIDAD, EN EL LIMITE. El test de arriba mide donde el presupuesto
+        // LLEGA; este mide donde NO llega, que es donde el reparto decide.
+        //
+        // La regla es del proyecto y esta escrita en el doc de
+        // `orchestrator::apply_changes_requested`: mover la tarjeta es lo
+        // OPCIONAL y contar que hay cambios pedidos es lo que NO SE PUEDE PERDER.
+        // Con las dos mitades compartiendo un deadline, la que va DELANTE se
+        // queda el presupuesto de la que va detras — asi que el orden ES el
+        // reparto.
+        //
+        // MEDIDO con el movimiento delante y 1,5 s por peticion: la tarjeta se
+        // movia y el comentario NO se escribia. Prioridad declarada AL REVES, y
+        // encima en silencio para el equipo que mira Jira: en la tarjeta no
+        // quedaba ni una linea de que el revisor hubiera pedido cambios.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-jira-slow-priority") else {
+            return;
+        };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // 2 s POR PETICION: pasado el umbral de 1,5 s, asi que el presupuesto de
+        // 3 s da para UNA de las dos escrituras y no para las dos. Es EL LIMITE,
+        // que es donde hay que comprobar la prioridad, y se elige por el NUMERO
+        // —deadline / peticiones— y no mirando el reloj.
+        let latency = Duration::from_millis(2000);
+        let base = a_jira_that_is_slow_but_healthy(latency, seen.clone());
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-changes"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+        let path = repo.to_string_lossy().into_owned();
+        a.store.set_published("RM-100", &path, "feat/rm-9");
+        assert!(a.poll_reviews(), "el ciclo corre");
+
+        let (_, posts, comments_sent) = jira_requests(&seen);
+        // 1. EL COMENTARIO SE ESCRIBIO. Es lo irreemplazable y es lo que
+        //    sobrevive.
+        assert_eq!(
+            comments_sent, 1,
+            "lo que no se puede perder es el comentario, y se perdio: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("commented") && !a.status.contains("NOT commented"),
+            "y tiene que contarse como escrito: {}",
+            a.status
+        );
+        // 2. Y LO QUE SE PERDIO FUE LA TRANSICION. Este es el assert que
+        //    distingue el arreglo de "el presupuesto daba para las dos": sin el,
+        //    un deadline holgado pasaria el punto 1 sin que el reparto fuera el
+        //    correcto.
+        assert_eq!(
+            posts, 0,
+            "a esta latencia el presupuesto no da para las dos, asi que la que \
+             tiene que caer es la transicion: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("NOT moved"),
+            "y un descarte silencioso es peor que no hacer nada: {}",
+            a.status
+        );
+        // 3. LA MARCA LOCAL, INTACTA. Lo local va primero y no depende de nada de
+        //    esto: el usuario ve que le han pedido cambios pase lo que pase.
+        assert!(
+            a.store.wants_changes("RM-100"),
+            "la marca local no depende de Jira: {}",
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    /// Un Jira SANO PERO LENTO: contesta lo que toca, correcto, despues de
+    /// dormir `latency` en CADA peticion.
+    ///
+    /// Es la degradacion FRECUENTE, y la que ningun fixture cubria: el Jira
+    /// colgado —el de `a_jira_that_never_answers`— es raro, y acotarlo cambio el
+    /// fallo de sitio en vez de quitarlo. Aqui el servidor no falla nunca; lo
+    /// unico que pasa es que un presupuesto de CONJUNTO repartido entre N
+    /// peticiones acota cada una en `tope/N`, asi que cuantas mas peticiones haga
+    /// el camino, antes se rompe con el MISMO Jira.
+    ///
+    /// La siesta va DESPUES de leer la peticion entera y ANTES de contestar: es
+    /// donde la pone un servidor que tarda en resolver, y es la que `ureq` mide
+    /// contra `POLL_READ_TIMEOUT`.
+    fn a_jira_that_is_slow_but_healthy(
+        latency: Duration,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> String {
+        let routes = [
+            (
+                "GET /transitions",
+                json_response(
+                    r#"{"transitions":[
+                        {"id":"41","name":"Review","to":{"name":"In Review"}},
+                        {"id":"11","name":"Start","to":{"name":"In Progress"}}]}"#,
+                ),
+            ),
+            (
+                "POST /transitions",
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+            ),
+            (
+                "POST /comment",
+                json_response(r#"{"id":"10002","self":"http://x/rest/api/3/comment/10002"}"#),
+            ),
+        ];
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("el test necesita un puerto local");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("el socket tiene direccion")
+        );
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while let Ok((mut sock, _)) = listener.accept() {
+                // Se lee el cuerpo ENTERO, por lo mismo que en `recording_server`:
+                // ureq manda cabeceras y cuerpo por separado.
+                let mut req = String::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    let want: usize = req
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    match req.split_once("\r\n\r\n") {
+                        Some((_, body)) if body.len() >= want => break,
+                        _ => continue,
+                    }
+                }
+                if req.is_empty() {
+                    continue;
+                }
+                let head = req.lines().next().unwrap_or("").to_string();
+                // Se REGISTRA antes de dormir: lo que hay que contar es lo que se
+                // PIDIO, y una peticion cuya respuesta el cliente ya no espera se
+                // pidio igual.
+                if let Ok(mut v) = seen.lock() {
+                    v.push(req.clone());
+                }
+                std::thread::sleep(latency);
+                let r = routes
+                    .iter()
+                    .find(|(pat, _)| pat.split_whitespace().all(|tok| head.contains(tok)))
+                    .map(|(_, r)| r.clone());
+                let _ = match r {
+                    Some(r) => sock.write_all(r.as_bytes()),
+                    None => sock.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    ),
+                };
+                let _ = sock.flush();
+            }
+        });
+        base
+    }
+
+    /// Cuantas peticiones de CADA clase le llegaron al Jira de mentira, contadas
+    /// INSTRUMENTANDO EL SERVIDOR y no leyendo el codigo. Devuelve
+    /// `(GET transitions, POST transitions, POST comment)`.
+    fn jira_requests(seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> (usize, usize, usize) {
+        let v = seen.lock().expect("el registro del servidor");
+        let head = |r: &String| r.lines().next().unwrap_or("").to_string();
+        (
+            v.iter()
+                .filter(|r| {
+                    let h = head(r);
+                    h.starts_with("GET") && h.contains("/transitions")
+                })
+                .count(),
+            v.iter()
+                .filter(|r| {
+                    let h = head(r);
+                    h.starts_with("POST") && h.contains("/transitions")
+                })
+                .count(),
+            v.iter()
+                .filter(|r| {
+                    let h = head(r);
+                    h.starts_with("POST") && h.contains("/comment")
+                })
+                .count(),
+        )
+    }
+
     /// Un Jira que ACEPTA la conexion y NO CONTESTA NUNCA.
     ///
     /// Es la degradacion que los timeouts existen para acotar, y NO es lo mismo

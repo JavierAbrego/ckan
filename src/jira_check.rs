@@ -155,7 +155,7 @@ Add one with jira_project and repo, or run without arguments to check every mapp
 /// Imprime los estados a los que la story puede moverse ahora mismo.
 ///
 /// SOLO LECTURA, y es la propiedad importante de esta funcion: llama a
-/// `available_transitions` (un GET) y NUNCA a `transition_to`. `--jira-check`
+/// `available_transitions` (un GET) y NUNCA a `transition_to_first_of`. `--jira-check`
 /// es un diagnostico; ejecutarlo dos veces tiene que dejar Jira igual que
 /// estaba, asi que ninguna ruta de aqui escribe.
 ///
