@@ -1676,12 +1676,91 @@ const CONFIRM_LABEL: usize = 13;
 /// ni una vez en la pantalla de ese caso. Ver `confirm_lines`.
 const CONFIRM_HEIGHT: u16 = 70;
 
-/// Lo que un valor de longitud libre puede ocupar en el cuadro, en columnas.
+/// Lo que un valor de longitud libre puede ocupar en el cuadro A 80 COLUMNAS.
 ///
 /// Sale del ancho interior del cuadro a 80 columnas —el `centered(area, 78, ..)`
 /// deja 60 de interior— menos la etiqueta. Es un tope y no un `wrap`: ver
 /// `clip_value`.
+///
+/// SOLO PARA LAS MEDIDAS del minimo declarado, y por eso va detras de
+/// `cfg(test)`: el presupuesto que el dibujado usa de verdad sale de
+/// `confirm_value_for`, porque el ancho real es un PORCENTAJE y una constante
+/// calculada para un tamano concreto miente en los demas. Dejarla visible en
+/// produccion invitaria a volver a recortar contra ella, que es el defecto M3.
+#[cfg(test)]
 const CONFIRM_VALUE: usize = 60 - CONFIRM_LABEL;
+
+/// El presupuesto de recorte que toca al ancho de interior QUE HAY.
+///
+/// # El defecto que cierra (M3)
+///
+/// `CONFIRM_VALUE` esta calculado para 80 columnas, pero el ancho del cuadro es un
+/// PORCENTAJE (`centered(area, 78, ..)`): por debajo de 80 el interior es MENOR y
+/// `clip_value` creia que todo cabia, asi que no marcaba nada y ratatui cortaba
+/// por el borde. MEDIDO a 60 columnas, con el peor caso real:
+///
+///   ║pull request stays open on GitHub, ckan stop║
+///   ║A Claude session opens in that worktree. Foc║
+///
+/// Cortes gramaticalmente incompletos y SIN MARCA — un descarte silencioso, y en
+/// el eje horizontal. En el eje VERTICAL ya se habia decidido avisar por debajo
+/// del minimo ("por si aun asi no cupiera"); la asimetria no estaba justificada,
+/// asi que se aplica el mismo criterio a los dos ejes.
+///
+/// Un `saturating_sub` y no un `-`: un interior mas estrecho que la etiqueta daria
+/// cero, que es un presupuesto degradado pero no un panico.
+fn confirm_value_for(inner_width: u16) -> usize {
+    (inner_width as usize).saturating_sub(CONFIRM_LABEL)
+}
+
+/// Cuantos adjuntos descartados se nombran UNO A UNO antes de agruparlos.
+///
+/// # El defecto que cierra
+///
+/// `skipped` era la UNICA poblacion del cuadro SIN COTA SUPERIOR: crece con los
+/// adjuntos de la story, y `MAX_IMAGES` solo limita las que SI se bajan. El aviso
+/// del Pull Request era la PENULTIMA fila, o sea lo primero que se caia. MEDIDO a
+/// 80x24 antes de esto:
+///
+///   pdfs=4 -> el aviso se ve
+///   pdfs=5 -> el aviso se ve, con sobrante anunciado
+///   pdfs=6 -> EL AVISO SE HA IDO
+///
+/// Y por la otra puerta lo mismo: 14 capturas legitimas dan 4 filas `skipped: …
+/// over the limit` y el mismo resultado.
+///
+/// # Por que las dos mitades
+///
+/// **Se mueven detras del aviso** porque el orden de sacrificio estaba AL REVES
+/// del que la doc de `clip_value` declara: cedia el unico efecto IRREVERSIBLE y
+/// sobrevivia el contenido mas REDUNDANTE del cuadro —seis filas que dicen
+/// literalmente lo mismo cambiando el nombre—. Si un dato irreversible compite
+/// con contenido repetido, cede el repetido.
+///
+/// **Y ademas se agrupan**, porque mover solo cambia a quien le toca caerse: con
+/// 40 adjuntos el cuadro seguiria pidiendo 40 filas y lo que se perderia seria la
+/// frase de cierre y las propias filas, en silencio salvo por el contador del
+/// sobrante. Con la cota, el cuadro tiene ALTO ACOTADO pase lo que pase.
+///
+/// TRES y no otro numero: es lo que `confirm_worst_case` tenia por ser el caso
+/// corriente —una story de Jira con un PDF de requisitos y un par de capturas— y
+/// lo que cabe dejando el aviso, la frase de cierre y margen a 80x24. Por encima
+/// de tres, el nombre de cada fichero deja de ser lo que el usuario necesita: lo
+/// que necesita es saber CUANTOS no va a ver.
+///
+/// MEDIDO en `the_pull_request_warning_survives_any_number_of_attachments`, que
+/// barre `n` en vez de fijarlo.
+const SKIPPED_ROWS: usize = 3;
+
+/// "1 attachment" / "2 attachments" para la fila agrupada. Por lo mismo que
+/// `plural_rows` y `orchestrator::images`: una `s` de mas queda descuidada.
+fn plural_attachments(n: usize) -> &'static str {
+    if n == 1 {
+        "attachment"
+    } else {
+        "attachments"
+    }
+}
 
 /// Recorta un valor de longitud libre a UNA fila, marcando el recorte con `…`.
 ///
@@ -1776,9 +1855,13 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
 
     let label =
         |t: &str| Span::styled(format!("{:<w$}", t, w = CONFIRM_LABEL), Style::default().fg(FAINT));
+    // EL PRESUPUESTO SALE DEL ANCHO QUE HAY, no de la constante de 80 columnas: el
+    // ancho del cuadro es un PORCENTAJE, asi que el presupuesto tambien tiene que
+    // serlo. Ver `confirm_value_for`.
+    let budget = confirm_value_for(inner.width);
     // Los valores de longitud libre se RECORTAN a una fila, con marca. Ver
     // `clip_value`: lo que costaba el wrap era la fila del Pull Request.
-    let value = |t: String| Span::styled(clip_value(&t, CONFIRM_VALUE), Style::default().fg(TEXT));
+    let value = |t: String| Span::styled(clip_value(&t, budget), Style::default().fg(TEXT));
 
     // El estado ya de desarrollo se dice aqui y no despues: es la diferencia
     // entre mover la tarjeta y no tocarla, y el usuario tiene que saber cual de
@@ -1804,9 +1887,9 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
     let mut branch_line = vec![label("branch")];
     if s.branch != s.nominal_branch {
         let warn = format!("  (existing worktree, not {})", s.nominal_branch);
-        let half = CONFIRM_VALUE / 2;
+        let half = budget / 2;
         let shown = clip_value(&s.branch, half);
-        let left = CONFIRM_VALUE.saturating_sub(Span::raw(&shown).width());
+        let left = budget.saturating_sub(Span::raw(&shown).width());
         branch_line.push(Span::styled(shown, Style::default().fg(TEXT)));
         branch_line.push(Span::styled(
             clip_value(&warn, left),
@@ -1815,6 +1898,10 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
     } else {
         branch_line.push(value(s.branch.clone()));
     }
+
+    // Las filas de `skipped:` se acumulan APARTE y se pintan DETRAS del aviso del
+    // Pull Request. Ver `SKIPPED_ROWS`.
+    let mut skipped_lines: Vec<Line> = Vec::new();
 
     let mut lines = vec![
         Line::from(vec![
@@ -1888,11 +1975,42 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
         // es de longitud libre, y un PDF de requisitos con nombre largo gastaba dos
         // filas — el caso mas normal que hay, y el que tiraba el aviso del PR fuera
         // del cuadro.
-        for reason in skipped {
-            lines.push(Line::from(vec![
+        //
+        // NO SE PINTAN AQUI: se guardan y se emiten DETRAS del aviso del Pull
+        // Request. Ver `SKIPPED_ROWS`.
+        for reason in skipped.iter().take(SKIPPED_ROWS) {
+            skipped_lines.push(Line::from(vec![
                 label(""),
                 Span::styled(
-                    clip_value(&format!("skipped: {}", reason), CONFIRM_VALUE),
+                    clip_value(&format!("skipped: {}", reason), budget),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ]));
+        }
+        // EL RESTO, AGRUPADO EN UNA FILA. Es lo que le pone COTA a la unica
+        // poblacion del cuadro que no la tenia: `skipped` crece con los adjuntos de
+        // la story y `MAX_IMAGES` solo limita las que SI se bajan. Sin esto, 40
+        // adjuntos son 40 filas y no hay alto que aguante.
+        //
+        // Se agrupa el SOBRANTE y no todas: los primeros motivos llevan el nombre
+        // del fichero, que es lo que permite saber CUAL no va a ver la sesion, y
+        // cambiar eso por un recuento perderia el dato en el caso corriente —una
+        // story con uno o dos PDFs—, que es justo donde si cabe. Lo que se pierde
+        // es la cola, que es el contenido mas REDUNDANTE del cuadro: las filas
+        // dicen literalmente lo mismo cambiando el nombre.
+        if skipped.len() > SKIPPED_ROWS {
+            let more = skipped.len() - SKIPPED_ROWS;
+            skipped_lines.push(Line::from(vec![
+                label(""),
+                Span::styled(
+                    clip_value(
+                        &format!(
+                            "skipped: {} more {} not downloaded",
+                            more,
+                            plural_attachments(more)
+                        ),
+                        budget,
+                    ),
                     Style::default().fg(Color::Yellow),
                 ),
             ]));
@@ -1912,10 +2030,15 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
     // se dicen con el mismo peso —amarillo la que abandona, normal la que
     // conserva— porque solo una de ellas se pierde algo.
     match s.pr_effect {
+        // El veredicto es un LITERAL y cabe en el minimo declarado, pero se pasa
+        // igual por el recorte: por debajo de 80 columnas el interior es mas
+        // estrecho y ratatui lo cortaba por el borde SIN MARCA, dejando `ckan
+        // stop`. Un descarte silencioso tambien en el eje horizontal. Ver
+        // `confirm_value_for`.
         crate::app::PrEffect::Dropped => lines.push(Line::from(vec![
             label("pull request"),
             Span::styled(
-                "stays open on GitHub, ckan stops watching it",
+                clip_value("stays open on GitHub, ckan stops watching it", budget),
                 Style::default().fg(Color::Yellow),
             ),
         ])),
@@ -1934,6 +2057,15 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
         crate::app::PrEffect::None => {}
     }
 
+    // Y AHORA lo que NO se va a bajar, DETRAS del aviso. El orden de sacrificio
+    // era el contrario del que la doc de `clip_value` declara: cedia lo
+    // irreversible y sobrevivia lo repetido. Ver `SKIPPED_ROWS`.
+    //
+    // Se dicen igual de pronto en el tiempo —el usuario no ha aceptado nada
+    // todavia— y siguen pegadas a la fila `images`, que es de lo que hablan: entre
+    // medias solo cabe una fila, la del Pull Request.
+    lines.extend(skipped_lines);
+
     lines.push(Line::from(""));
     // La frase de cierre CABE ENTERA en las 60 columnas del interior, y por eso
     // se acorto. La anterior median 77: hacia wrap y la segunda fila se caia por
@@ -1942,8 +2074,14 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
     // NUEVO— ya se deduce de que la sesion se abre, mientras que el worktree y el
     // foco son los dos que el usuario no puede adivinar. MEDIDA en el test
     // `the_closing_sentence_fits_in_one_row`.
+    //
+    // Y se recorta CONTRA EL INTERIOR ENTERO —no contra `budget`— porque no lleva
+    // etiqueta: ocupa la fila completa. Por debajo de 80 columnas no cabe ni
+    // acortada, y sin esto ratatui la partia por el borde dejando `…in that
+    // worktree. Foc`, que es justo el corte gramaticalmente incompleto que se
+    // arreglo en el eje vertical. Ver `confirm_value_for`.
     lines.push(Line::from(Span::styled(
-        CONFIRM_CLOSING,
+        clip_value(CONFIRM_CLOSING, inner.width as usize),
         Style::default().fg(DIM),
     )));
 
@@ -1952,14 +2090,44 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
     // algo por abajo. Antes desaparecia sin marca; ahora la ultima fila visible
     // dice cuantas faltan, que es la diferencia entre un descarte silencioso y uno
     // que el usuario puede ver. A 80x24 no aparece: el peor caso real cabe.
+    //
+    // EL CONSEJO YA NO DICE "make the terminal taller", Y ES UN ARREGLO: era FALSO.
+    // `centered()` reparte por PORCENTAJES y el redondeo de `Layout` NO es
+    // monotono. MEDIDO con el ratatui de verdad, este mismo cuadro:
+    //
+    //   term_h=22 -> interior=14
+    //   term_h=23 -> interior=15
+    //   term_h=24 -> interior=14    <- MAS ALTA, MENOS SITIO
+    //   term_h=29 -> interior=19
+    //   term_h=30 -> interior=19    <- MAS ALTA, IGUAL DE SITIO
+    //
+    // Y el peor punto cae justo en 24, el minimo declarado: el usuario a 23 filas
+    // veia el aviso, leia "agranda la terminal", OBEDECIA y PERDIA la unica linea
+    // que le decia que iba a soltar un PR abierto. Un consejo que EMPEORA la
+    // situacion es el peor caso — miente dos veces. Ver
+    // `the_confirm_interior_is_not_monotonic_in_the_terminal_height`, que MIDE la
+    // no-monotonia para que nadie vuelva a escribir ese consejo de memoria.
+    //
+    // Lo que se dice en su lugar es lo unico CIERTO y ACCIONABLE: que hay detalle
+    // recortado y donde esta entero. La tarjeta de Jira si tiene los adjuntos y la
+    // descripcion completos, y llegar a ella no depende de ningun redondeo.
     let visible = inner.height as usize;
     if lines.len() > visible && visible > 0 {
         // El aviso OCUPA una fila, asi que las tapadas son las que sobran mas la
         // que el propio aviso desplaza: contarlo sin eso prometeria una menos.
         let hidden = lines.len() - visible + 1;
         lines.truncate(visible.saturating_sub(1));
+        // Tampoco lleva etiqueta: se recorta contra el interior entero, por lo
+        // mismo que la frase de cierre.
         lines.push(Line::from(Span::styled(
-            format!("… {} more {} cut off (make the terminal taller)", hidden, plural_rows(hidden)),
+            clip_value(
+                &format!(
+                    "… {} more {} cut off (the full story is on the Jira card)",
+                    hidden,
+                    plural_rows(hidden)
+                ),
+                inner.width as usize,
+            ),
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -2382,6 +2550,85 @@ mod tests {
         assert!(!screen.contains("lines"), "{}", screen);
     }
 
+    /// El peor caso REAL con `n` adjuntos NO-IMAGEN, para barrer la unica
+    /// poblacion del cuadro que no tiene cota superior.
+    ///
+    /// `confirm_worst_case()` fija tres adjuntos, o sea que FIJA esa poblacion: un
+    /// test que fija una poblacion sin cota no cubre el caso real, y aqui el caso
+    /// real es una story de Jira con un puñado de PDFs, que es de lo mas corriente.
+    fn confirm_with_attachments(n: usize) -> Start {
+        let mut s = confirm_worst_case();
+        s.attachments = (0..n)
+            .map(|i| crate::jira::Attachment {
+                // Nombre largo A PROPOSITO: es el campo de longitud libre de la
+                // fila `skipped:` y lo que la hacia gastar dos filas con wrap.
+                filename: format!("requisitos-del-reproductor-{}.pdf", i),
+                mime_type: "application/pdf".into(),
+                size: 1000,
+                content_url: format!("https://x/attachment/content/{}", i),
+            })
+            .collect();
+        s
+    }
+
+    #[test]
+    fn the_pull_request_warning_survives_any_number_of_attachments() {
+        // EL BLOQUEANTE B2. El aviso del Pull Request es el efecto IRREVERSIBLE del
+        // comando y era la PENULTIMA fila, o sea lo primero que se caia cuando el
+        // cuadro se llenaba. `skipped` NO TIENE TOPE —`MAX_IMAGES` solo limita las
+        // que SI se bajan—, asi que bastaban seis adjuntos para tirarlo fuera.
+        // MEDIDO antes del arreglo, a 80x24:
+        //
+        //   pdfs=4 -> aviso SI, sobrante no
+        //   pdfs=5 -> aviso SI, sobrante si
+        //   pdfs=6 -> aviso NO           <- el unico efecto irreversible, perdido
+        //
+        // Y por la otra puerta igual: 14 capturas legitimas (cupo 10) dan 4 filas
+        // `skipped: … over the limit` y el mismo resultado.
+        //
+        // SE BARRE `n` HASTA EL TOPE en vez de fijar uno: la poblacion `skipped` es
+        // la unica del cuadro sin cota superior, y un test que la fija mide un
+        // punto en vez de la clase. 40 es muy por encima de cualquier story real y
+        // del cupo de imagenes.
+        for n in 0..=40usize {
+            let screen = render_start_confirm(&confirm_with_attachments(n), 80, 24);
+            assert!(
+                screen.contains("pull request"),
+                "con {} adjuntos el aviso del PR desaparecio a 80x24:\n{}",
+                n,
+                screen
+            );
+            // Y DICE QUE PASA CON EL, no solo que lo hay: media noticia no avisa de
+            // nada.
+            assert!(
+                screen.contains("stays open on GitHub"),
+                "con {} adjuntos el aviso se quedo a medias:\n{}",
+                n,
+                screen
+            );
+        }
+        // LA OTRA PUERTA: capturas LEGITIMAS que se pasan del cupo de imagenes.
+        // Es la misma poblacion `skipped` por otro camino, y el motivo cambia, asi
+        // que se mide aparte.
+        for n in [11usize, 14, 25, 40] {
+            let mut s = confirm_worst_case();
+            s.attachments = (0..n)
+                .map(|i| crate::jira::Attachment {
+                    filename: format!("captura-de-pantalla-{}.png", i),
+                    mime_type: "image/png".into(),
+                    size: 100,
+                    content_url: format!("https://x/attachment/content/{}", i),
+                })
+                .collect();
+            let screen = render_start_confirm(&s, 80, 24);
+            assert!(
+                screen.contains("pull request") && screen.contains("stays open on GitHub"),
+                "con {} capturas, de las que solo se bajan las del cupo, el aviso del PR desaparecio:\n{}",
+                n,
+                screen
+            );
+        }
+    }
 
     #[test]
     fn the_pull_request_warning_survives_the_path_that_really_produces_it() {
@@ -2589,13 +2836,220 @@ mod tests {
         // real NO cabe, el cuadro tiene que DECIR cuantas filas se quedan fuera en
         // vez de tragarselas. Antes de esto no habia ninguna marca y era imposible
         // saber desde la pantalla que faltaba algo.
-        let screen = render_start_confirm(&confirm_worst_case(), 80, 14);
+        let screen = render_start_confirm(&confirm_worst_case(), 80, 10);
         assert!(screen.contains("cut off"), "{}", screen);
+        // Y DICE ALGO CIERTO. El consejo anterior —"make the terminal taller"— era
+        // FALSO y ademas EMPEORABA la situacion: ver la medida de la no-monotonia
+        // en `the_confirm_interior_is_not_monotonic_in_the_terminal_height`.
         assert!(
-            screen.contains("make the terminal taller"),
-            "el aviso tiene que decir QUE HACER: {}",
+            !screen.contains("make the terminal taller"),
+            "el consejo falso volvio: agrandar la terminal puede quitar sitio:\n{}",
             screen
         );
+        // La salida que SI lleva a los datos completos, y que no depende de ningun
+        // redondeo del layout.
+        assert!(
+            screen.contains("the full story is on the Jira card"),
+            "el aviso tiene que decir DONDE esta lo que falta: {}",
+            screen
+        );
+    }
+
+    #[test]
+    fn the_confirm_interior_is_not_monotonic_in_the_terminal_height() {
+        // EL MAYOR M1, MEDIDO CONTRA EL RATATUI DE VERDAD y no contra un modelo.
+        //
+        // `centered()` reparte por PORCENTAJES, y el redondeo de `Layout` NO es
+        // monotono: una terminal MAS ALTA puede dar MENOS filas de interior. Dos
+        // modelos aritmeticos del reparto daban monotonia y la sonda con ratatui
+        // real la desmintio — por eso esto se MIDE aqui y no se razona.
+        //
+        // Lo que el test protege es el TEXTO: mientras esta funcion no sea
+        // monotona, ningun aviso del cuadro puede decirle al usuario que agrande la
+        // terminal. Si algun dia `centered` pasara a repartir por filas y esto se
+        // volviera monotono, este test fallaria y ENTONCES —y solo entonces— el
+        // consejo podria volver.
+        let interior = |h: u16| {
+            let a = centered(Rect::new(0, 0, 80, h), 78, CONFIRM_HEIGHT);
+            Block::default().borders(Borders::ALL).inner(a).height
+        };
+        // MEDIDO de 20 a 30 filas, que es el rango en el que vive el usuario:
+        //
+        //   20:12  21:13  22:14  23:15  24:14  25:15  26:16
+        //   27:17  28:18  29:19  30:19
+        //
+        // El escalon de 23 a 24 PIERDE una fila, y cae justo en 24, el minimo
+        // declarado: el usuario a 23 veia el aviso, obedecia y perdia la fila del
+        // Pull Request.
+        let drops: Vec<(u16, u16, u16)> = (20u16..30)
+            .filter_map(|h| {
+                let (a, b) = (interior(h), interior(h + 1));
+                (b < a).then_some((h, a, b))
+            })
+            .collect();
+        assert!(
+            !drops.is_empty(),
+            "si el reparto ya fuera monotono, el consejo `make the terminal taller` \
+             podria volver y este test sobraria: {:?}",
+            (20u16..=30).map(interior).collect::<Vec<_>>()
+        );
+        // Y EL PUNTO CONCRETO que el auditor midio en la TUI real (80x23 se ve,
+        // 80x24 no), escrito para que se vea de que numero se habla.
+        assert!(
+            interior(24) < interior(23),
+            "el escalon de 23->24 era el peor y cae en el minimo declarado: {} vs {}",
+            interior(23),
+            interior(24)
+        );
+    }
+
+    #[test]
+    fn the_whole_confirmation_still_fits_with_any_number_of_attachments() {
+        // LA OTRA MITAD DE B2, y lo que hace que `SKIPPED_ROWS` sea codigo con
+        // efecto y no adorno.
+        //
+        // Mover las filas `skipped:` detras del aviso salva el aviso, pero SOLO
+        // cambia a quien le toca caerse: sin cota, 40 adjuntos son 40 filas y el
+        // cuadro sigue pidiendo mas alto del que hay. MEDIDO con el tope quitado, a
+        // 80x24 y 40 adjuntos: la frase de cierre DESAPARECE y salta `… 38 more
+        // rows cut off`.
+        //
+        // Con la cota el cuadro tiene ALTO ACOTADO pase lo que pase, que es lo que
+        // permite que el aviso del PR no dependa del alto (M1). Se barre `n` en vez
+        // de fijarlo, por lo mismo que el test de al lado.
+        for n in 0..=40usize {
+            let screen = render_start_confirm(&confirm_with_attachments(n), 80, 24);
+            // NADA SE CAE POR ABAJO: si el aviso del sobrante aparece, es que el
+            // cuadro pidio mas filas de las que hay.
+            assert!(
+                !screen.contains("cut off"),
+                "con {} adjuntos el cuadro ya no cabe a 80x24:\n{}",
+                n,
+                screen
+            );
+            // Y LA FRASE DE CIERRE, entera: dice donde se abre la sesion y donde se
+            // queda el foco, que es lo que el usuario no puede adivinar.
+            assert!(
+                screen.contains(CONFIRM_CLOSING),
+                "con {} adjuntos la frase de cierre se perdio:\n{}",
+                n,
+                screen
+            );
+        }
+        // Y LO QUE SE AGRUPA SE DICE, con su recuento: un descarte silencioso es
+        // peor que no hacer nada, y aqui lo que se pierde son los NOMBRES, no el
+        // hecho de que no se bajan.
+        let screen = render_start_confirm(&confirm_with_attachments(14), 80, 24);
+        assert!(
+            screen.contains("11 more attachments not downloaded"),
+            "el sobrante agrupado tiene que decir CUANTOS:\n{}",
+            screen
+        );
+        // Singular incluido: `SKIPPED_ROWS + 1` deja exactamente uno agrupado.
+        let one = render_start_confirm(&confirm_with_attachments(SKIPPED_ROWS + 1), 80, 24);
+        assert!(
+            one.contains("1 more attachment not downloaded"),
+            "el singular de la fila agrupada:\n{}",
+            one
+        );
+        // SONDA DE CONTROL: por debajo del tope NO se agrupa nada, y cada fichero
+        // se sigue nombrando. Si se agrupara siempre, el caso corriente —una story
+        // con un PDF— perderia el nombre del fichero, que es el defecto al reves.
+        let few = render_start_confirm(&confirm_with_attachments(SKIPPED_ROWS), 80, 24);
+        assert!(
+            !few.contains("more attachment"),
+            "con {} adjuntos no hay nada que agrupar:\n{}",
+            SKIPPED_ROWS,
+            few
+        );
+        assert!(
+            few.contains("requisitos-del-reproductor-2.pdf"),
+            "el nombre del fichero tiene que seguir estando en el caso corriente:\n{}",
+            few
+        );
+    }
+
+    #[test]
+    fn nothing_is_cut_by_the_side_border_without_saying_so_either() {
+        // EL MAYOR M3. `CONFIRM_VALUE` es una constante calculada para 80 columnas,
+        // pero el ancho del cuadro es un PORCENTAJE: por debajo de 80 el interior
+        // es mas estrecho, `clip_value` creia que todo cabia y ratatui cortaba por
+        // el borde SIN MARCA. MEDIDO a 60 columnas antes del arreglo:
+        //
+        //   ║pull request stays open on GitHub, ckan stop║
+        //   ║A Claude session opens in that worktree. Foc║
+        //
+        // Cortes gramaticalmente incompletos y sin `…`. En el eje VERTICAL ya se
+        // habia decidido avisar por debajo del minimo; la asimetria no estaba
+        // justificada. Un descarte silencioso es peor que no hacer nada, TAMBIEN en
+        // el dibujado y en los DOS ejes.
+        for w in [50u16, 60, 70, 79] {
+            let screen = render_start_confirm(&confirm_worst_case(), w, 24);
+            for row in screen.lines() {
+                let t = row.trim();
+                if !t.starts_with('║') {
+                    continue;
+                }
+                // El contenido de la fila, sin el marco ni el relleno de la derecha.
+                let body = t.trim_matches('║').trim_end();
+                if body.is_empty() {
+                    continue;
+                }
+                // LO QUE SE MIDE: una fila que llega hasta el borde tiene que llevar
+                // marca. Si termina antes del borde es que cupo entera y no hay nada
+                // que marcar.
+                let interior = columns(t.trim_matches('║'));
+                if columns(body) >= interior {
+                    assert!(
+                        body.ends_with('…'),
+                        "a {} columnas esta fila se corto por el borde sin marca: {:?}\n{}",
+                        w,
+                        body,
+                        screen
+                    );
+                }
+            }
+        }
+        // SONDA DE CONTROL: a 60 columnas TIENE que haber algo recortado. Sin esto,
+        // un cuadro que se pintara vacio dejaria el bucle de arriba verde sin haber
+        // medido nada.
+        let narrow = render_start_confirm(&confirm_worst_case(), 60, 24);
+        assert!(
+            narrow.contains('…'),
+            "sonda: a 60 columnas nada se recorto, este test no esta midiendo:\n{}",
+            narrow
+        );
+        // Y LA FILA DEL PULL REQUEST sigue estando, recortada pero legible: lo que
+        // cede es el final del texto, nunca el hecho.
+        assert!(
+            narrow.contains("stays open on GitHub"),
+            "el aviso del PR se perdio por el eje horizontal:\n{}",
+            narrow
+        );
+    }
+
+    #[test]
+    fn the_pull_request_warning_no_longer_depends_on_the_height() {
+        // LA OTRA MITAD DE M1: mientras el consejo era falso, lo que estaba en juego
+        // era JUSTO la fila del Pull Request. Ahora el cuadro tiene ALTO ACOTADO
+        // —`SKIPPED_ROWS` le puso cota a la unica poblacion que no la tenia— asi que
+        // el aviso sobrevive en TODO el rango, no solo en los altos afortunados.
+        //
+        // Se barre el alto Y los adjuntos a la vez: son las dos dimensiones que se
+        // combinaban para tirarlo fuera, y medir una fijando la otra no cubre el
+        // cruce.
+        for h in 22u16..=30 {
+            for n in [0usize, 3, 6, 14, 40] {
+                let screen = render_start_confirm(&confirm_with_attachments(n), 80, h);
+                assert!(
+                    screen.contains("stays open on GitHub"),
+                    "a 80x{} con {} adjuntos el aviso del PR no esta:\n{}",
+                    h,
+                    n,
+                    screen
+                );
+            }
+        }
     }
 
     #[test]

@@ -187,6 +187,34 @@ pub struct Store {
     /// cuando el hecho que lo motivo ha dejado de ser cierto.
     #[serde(default)]
     pub polling_stopped: Vec<String>,
+    /// POR DONDE EMPIEZA el ciclo de review, para que el corte del presupuesto se
+    /// reparta entre ARRANQUES y no solo dentro de uno.
+    ///
+    /// Un estado que decide el REPARTO tiene que llegar al disco. El reparto se
+    /// arreglo rotando una lista ORDENADA por clave, y ese determinismo —que es lo
+    /// que arregla la inanicion dentro de un proceso— la EMPEORA entre procesos:
+    /// cada arranque volvia a empezar por la misma cabeza, asi que la cola no se
+    /// preguntaba nunca. El `HashMap` de antes al menos variaba entre ejecuciones.
+    ///
+    /// MEDIDO con arranques REALES de `App` sobre el mismo `StateDir` —seis
+    /// arranques, un ciclo cada uno, siete stories— antes de persistirlo:
+    ///
+    ///   reparto [(0,6),(1,6),(2,0),(3,0),(4,0),(5,0),(6,0)]
+    ///
+    /// que es EL MISMO reparto que el commit del arreglo documenta como el defecto
+    /// de ANTES. Ver `app::App::review_cursor`.
+    ///
+    /// Es un `usize` con `#[serde(default)]` porque el formato tiene DOS
+    /// DIRECCIONES: un board escrito por esta version lo lee una anterior sin
+    /// enterarse —serde ignora los campos que no conoce— y uno escrito por una
+    /// anterior lo lee esta arrancando por el principio, que es exactamente lo que
+    /// hacia antes. Ninguna de las dos pierde nada mas que un punto de partida.
+    ///
+    /// Un valor fuera de rango tampoco rompe: `review_all` lo mete en rango con el
+    /// modulo del total, asi que un board tocado a mano no puede saltarse ninguna
+    /// story.
+    #[serde(default)]
+    pub review_cursor: usize,
 }
 
 fn default_order() -> Vec<usize> {
@@ -361,6 +389,9 @@ impl Default for Store {
             changes_requested: Vec::new(),
             approved: Vec::new(),
             polling_stopped: Vec::new(),
+            // Por el principio: es lo que hacia antes de persistirse, y sigue
+            // siendo lo correcto para un board que nunca ha corrido un ciclo.
+            review_cursor: 0,
         }
     }
 }
@@ -1570,6 +1601,77 @@ mod tests {
         assert!(s.is_continuous("%17"));
         assert_eq!(s.last_review("RM-9"), None);
         assert!(!s.is_approved("RM-9"));
+        // El cursor del reparto tampoco estaba: arranca por el principio, que es
+        // exactamente lo que hacia antes de persistirse.
+        assert_eq!(s.review_cursor, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_review_cursor_survives_the_disk_in_both_directions() {
+        // UN FORMATO TIENE DOS DIRECCIONES, y el cursor del reparto es un campo
+        // NUEVO: hay que medir las dos, porque un board escrito por esta version lo
+        // puede leer una anterior.
+        let dir = std::env::temp_dir().join(format!(
+            "ckan-store-cursor-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::at(&dir);
+
+        // DIRECCION 1: lo que se escribe se vuelve a leer. Sin esto, el arreglo de
+        // la inanicion entre arranques no existiria — el cursor volveria a cero en
+        // cada uno.
+        let mut s = Store::default();
+        s.lane_names[0] = "ONE".into();
+        s.review_cursor = 5;
+        s.save_without_pruning(&state);
+        let back = Store::load(&state);
+        assert_eq!(back.review_cursor, 5, "el cursor no volvio del disco");
+
+        // DIRECCION 2: UNA VERSION VIEJA LEYENDO UN BOARD NUEVO. Se simula con la
+        // forma que el board tenia ANTES —sin el campo— comprobando que lo que la
+        // version vieja SI conoce sigue intacto: serde ignora los campos que no
+        // conoce, asi que lo unico que una version anterior se pierde es el punto
+        // de partida del reparto, no un dato del usuario.
+        let raw = std::fs::read_to_string(state.file("board.json"))
+            .expect("el board recien guardado tiene que existir");
+        assert!(
+            raw.contains("review_cursor"),
+            "el campo tiene que llegar al fichero: {}",
+            raw
+        );
+        // El board SIN el campo —lo que escribiria una version vieja— lo lee esta
+        // sin perder nada mas.
+        // El board se guarda con sangrado, asi que se quita LA LINEA del campo. Y
+        // la coma de la anterior con ella: `review_cursor` es el ultimo campo, o
+        // sea que dejarla daria un JSON invalido y el test mediria un fallo de
+        // parseo en vez de la compatibilidad.
+        let stripped = {
+            let kept: Vec<&str> = raw
+                .lines()
+                .filter(|l| !l.contains("review_cursor"))
+                .collect();
+            let mut out = kept.join("\n");
+            if let Some(i) = out.rfind(',') {
+                if out[i + 1..].trim_start().starts_with('}') {
+                    out.remove(i);
+                }
+            }
+            out
+        };
+        assert!(
+            !stripped.contains("review_cursor"),
+            "la sonda no quito el campo: {}",
+            stripped
+        );
+        std::fs::write(state.file("board.json"), &stripped)
+            .expect("el test necesita escribir su board");
+        let old = Store::load(&state);
+        assert_eq!(old.lane_names[0], "ONE", "el resto del board tiene que sobrevivir");
+        assert_eq!(old.review_cursor, 0, "sin el campo, se arranca por el principio");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

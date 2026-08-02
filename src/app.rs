@@ -384,15 +384,6 @@ pub struct App {
     /// mantener cierto es la RELACION entre los dos —el ciclo no puede tardar mas
     /// que su periodo—, y esa relacion es la que el test comprueba a escala.
     review_budget: Duration,
-    /// Por donde EMPIEZA el ciclo de reviews, para que el corte del presupuesto se
-    /// reparta. Ver el reparto en `review_all`: sin el, las stories que caen detras
-    /// del corte caen detras SIEMPRE —el orden de un `HashMap` es fijo dentro de un
-    /// proceso— y no se pollean nunca.
-    ///
-    /// No va a disco a proposito: lo que hay que impedir es la inanicion dentro de
-    /// una ejecucion, y al arrancar se recorre la lista entera desde el principio,
-    /// asi que nadie se queda sin turno por haber reiniciado.
-    review_cursor: usize,
 }
 
 /// Cada cuanto se leen los reviews de las stories publicadas.
@@ -520,7 +511,6 @@ impl App {
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
             review_budget: REVIEW_BUDGET,
-            review_cursor: 0,
         }
     }
 
@@ -1103,13 +1093,26 @@ impl App {
         // Se ordena por clave y se ROTA por un cursor que avanza lo que se hizo. Se
         // ordena porque un cursor sobre un orden que cambia solo no rota nada; y la
         // rotacion es lo que convierte la cola de un ciclo en la cabeza del
-        // siguiente. Sin persistir: lo que hay que impedir es la inanicion DENTRO de
-        // un proceso, y al arrancar la lista se recorre entera desde el principio.
+        // siguiente.
+        //
+        // Y EL CURSOR VA AL DISCO (`store.review_cursor`). Con el en memoria, el
+        // determinismo que arregla la inanicion DENTRO de un proceso la EMPEORABA
+        // ENTRE procesos: cada arranque empezaba siempre por la misma cabeza, asi
+        // que la cola no se preguntaba nunca. MEDIDO con arranques REALES de `App`
+        // sobre el mismo `StateDir` —seis arranques, un ciclo cada uno, siete
+        // stories— antes de persistirlo:
+        //
+        //   reparto [(0,6),(1,6),(2,0),(3,0),(4,0),(5,0),(6,0)]
+        //
+        // que es EL MISMO reparto que este comentario documentaba como el defecto
+        // de ANTES del arreglo. El `HashMap` de entonces al menos variaba entre
+        // ejecuciones. Un estado que decide el REPARTO tiene que llegar al disco.
+        // MEDIDO en `restarting_ckan_does_not_starve_the_tail_of_the_board`.
         let mut waiting = scan.waiting;
         waiting.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
         let total = waiting.len();
         if total > 0 {
-            waiting.rotate_left(self.review_cursor % total);
+            waiting.rotate_left(self.store.review_cursor % total);
         }
         let mut done = 0usize;
         for (key, worktree_path, branch) in waiting {
@@ -1131,8 +1134,27 @@ impl App {
         // limite, y da igual si `total` cambia entre ciclos: el modulo de arriba lo
         // vuelve a meter en rango y lo unico que se pierde es un punto de partida,
         // no una story.
+        //
+        // Y MOVERLO CUENTA COMO ESCRITURA: si solo se persistiera cuando ademas
+        // hubo un veredicto, un arranque que lea reviews sin novedad dejaria el
+        // cursor donde estaba y el reinicio volveria a empezar por la cabeza — que
+        // es el defecto entero, por la puerta de atras.
+        //
+        // HUECO DE TEST ANOTADO (deuda, NO se arregla aqui): la mutacion `+ 1` en
+        // lugar de `+ done` SOBREVIVE a la suite. Es deliberado dejarla escrita en
+        // vez de inventar un test que la mate: MEDIDO, el dano real es leve — el
+        // solape avanza mas despacio pero el orden sigue ROTANDO, asi que ninguna
+        // story se queda sin turno y no hay inanicion, que es la propiedad que
+        // estos tests protegen. Un test que la matara estaria fijando el mecanismo
+        // (cuanto avanza el cursor) y no el efecto (que todas pasen), y un test
+        // escrito desde lo que se va a arreglar confirma el arreglo en vez de medir
+        // la clase.
         if total > 0 {
-            self.review_cursor = (self.review_cursor + done) % total;
+            let next = (self.store.review_cursor + done) % total;
+            if next != self.store.review_cursor {
+                self.store.review_cursor = next;
+                wrote = true;
+            }
         }
         // LO QUE NO SE PREGUNTO SE DICE. Un ciclo que se queda a medias en silencio
         // es un descarte silencioso: el usuario veria `checking reviews · 7
@@ -1140,9 +1162,14 @@ impl App {
         // evento del agregado —no pisando la barra por su cuenta— porque solo hay
         // una linea y este ciclo puede traer ademas peticiones de cambios.
         if done < total {
+            // El numero va en el TIPO y no solo en el texto: el agregado reconstruye
+            // la linea desde los `Kind` y con una variante sin datos solo podia
+            // contar eventos —siempre uno—, con lo que la barra decia `1 not checked
+            // yet` de las 18 que de verdad se quedaron fuera.
+            let left = total - done;
             events.push(Published {
-                kind: Kind::ReviewBudget,
-                msg: review_budget_summary(total - done),
+                kind: Kind::ReviewBudget { left },
+                msg: review_budget_summary(left),
             });
         }
         if wrote {
@@ -3352,7 +3379,8 @@ enum Kind {
     /// DE MIRAR. Y lo que le pide al usuario es distinto de todo lo anterior:
     /// volver a arrancar la story.
     PollingStopped { key: String },
-    /// El ciclo se quedo SIN PRESUPUESTO y a N stories no se les llego a preguntar.
+    /// El ciclo se quedo SIN PRESUPUESTO y a `left` stories no se les llego a
+    /// preguntar.
     ///
     /// No lleva claves y es deliberado: lo que hay que decir es CUANTAS se quedaron
     /// sin preguntar, no cuales. Nombrarlas mandaria al usuario a unas tarjetas
@@ -3360,7 +3388,15 @@ enum Kind {
     /// ademas ocuparia el unico campo de longitud libre de la linea, que se lo
     /// queda lo que SI pide trabajo. Y no pide nada al usuario: el ciclo siguiente
     /// lo intenta solo. Ver `REVIEW_BUDGET`.
-    ReviewBudget,
+    ///
+    /// Pero SI lleva el NUMERO, y ese es el arreglo: `review_all` lo conoce —es
+    /// `total - done`— y antes solo lo metia en el texto. El agregado RECONSTRUYE
+    /// la linea a partir de los `Kind`, asi que sin el dato en el tipo lo unico
+    /// que podia hacer era contar EVENTOS, y un ciclo produce como mucho UNO: la
+    /// barra decia `1 not checked yet` de 18 stories sin preguntar. MEDIDO en
+    /// `the_budget_population_carries_its_own_number`. Un dato que viaja sin su
+    /// numero obliga a reconstruirlo, y la reconstruccion miente.
+    ReviewBudget { left: usize },
     /// Tablero de Jira, pane sin asignacion: no habia clave a la que comentar.
     NoStory,
     /// Tablero de tmux: no hay Jira en esta vista, asi que no hay nada que
@@ -3542,10 +3578,14 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                     // otra poblacion. Ver `Kind::ChangesRequested`.
                     Kind::ChangesRequested { key } => changes.push(key),
                     Kind::PollingStopped { key } => stopped.push(key),
-                    // Se SUMAN y no se cuentan como eventos: un ciclo produce como
-                    // mucho uno, pero sumarlos lo deja correcto si algun dia hubiera
-                    // dos, y sobre todo no lo descarta en silencio.
-                    Kind::ReviewBudget => unpolled += 1,
+                    // Se suma EL NUMERO QUE TRAE EL EVENTO, no el evento. El usuario
+                    // lee STORIES y aqui hay como mucho un evento por ciclo: contar
+                    // eventos daba `1 not checked yet` con 18 sin preguntar, que es
+                    // el mismo recuento que miente que ya costo dos rondas (`2
+                    // published` con una fallida, `2 stories blocked` de dos
+                    // aprobaciones). Sumar ademas lo deja correcto si algun dia dos
+                    // caminos produjeran uno cada uno.
+                    Kind::ReviewBudget { left } => unpolled += left,
                     Kind::NoStory => orphans += 1,
                     Kind::NoJira => no_jira += 1,
                 }
@@ -3581,7 +3621,7 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                     Kind::Approved { key } => approved.push(key),
                     Kind::ChangesRequested { key } => changes.push(key),
                     Kind::PollingStopped { key } => stopped.push(key),
-                    Kind::ReviewBudget => unpolled += 1,
+                    Kind::ReviewBudget { left } => unpolled += left,
                     Kind::NoStory => orphans += 1,
                     Kind::NoJira => no_jira += 1,
                 }
@@ -7594,6 +7634,32 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
              'pr create'*) echo https://github.com/me/repo/pull/52; exit 0;;\n\
              esac\nexit 0",
         ),
+        // El CASO MIXTO del corte: las ramas `feat/news-*` contestan un review de
+        // verdad AL INSTANTE y todas las demas se cuelgan. Es lo que hace falta
+        // para medir el recuento de las que no se preguntaron CUANDO COMPITE con
+        // otras poblaciones en la barra, que es el caso frecuente — el ciclo que
+        // corta es el que tiene muchas stories, y con muchas es probable que
+        // alguna traiga noticia.
+        //
+        // Se discrimina por la RAMA (`$3` de `pr view <rama> --json reviews,url`)
+        // y no por el `$PWD`, porque el corte se mide con todas las stories sobre
+        // el mismo worktree: es lo unico que distingue a quien se le pregunta.
+        (
+            "gh-review-news-or-hang",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*)\n\
+             case \"$3\" in\n\
+             *news-changes*) echo '{\"url\":\"https://github.com/me/repo/pull/61\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"CHANGES_REQUESTED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             *news-approved*) echo '{\"url\":\"https://github.com/me/repo/pull/62\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             *) exec sleep 30;;\n\
+             esac;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/60; exit 0;;\n\
+             esac\nexit 0",
+        ),
         // Publica bien, pero la LECTURA de los reviews falla. Es la sonda de "si
         // el polling falla, la tarjeta NO se mueve".
         (
@@ -11120,6 +11186,283 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn restarting_ckan_does_not_starve_the_tail_of_the_board() {
+        // EL MAYOR M2: LA INANICION VUELVE POR EL REINICIO.
+        //
+        // El reparto se arreglo rotando una lista ORDENADA por clave, y ese
+        // determinismo —que es lo que arregla la inanicion DENTRO de un proceso— la
+        // EMPEORA ENTRE procesos si el cursor no llega al disco: cada arranque
+        // empieza siempre por la misma cabeza y la cola no se pregunta nunca. El
+        // `HashMap` de antes al menos variaba entre ejecuciones.
+        //
+        // ESTO SE MIDE CON ARRANQUES REALES y no con una simulacion: una simulacion
+        // del uso "normal" no sustituye a arrancar el producto varias veces, y de
+        // hecho una simulacion de esto concluyo que el caso no era realista. Aqui
+        // se construyen SEIS `App` distintos sobre EL MISMO `StateDir`, con un
+        // ciclo cada uno, que es exactamente lo que hace un usuario que abre y
+        // cierra ckan.
+        //
+        // MEDIDO antes de persistir el cursor, seis arranques y siete stories:
+        //
+        //   reparto [(0,6),(1,6),(2,0),(3,0),(4,0),(5,0),(6,0)]
+        //
+        // o sea LAS MISMAS DOS las seis veces y cinco a cero, que es el reparto que
+        // el commit del arreglo documenta como el defecto de ANTES.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-restart-fairness") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let path = repo.to_string_lossy().into_owned();
+        let stories = 7usize;
+
+        // EL MISMO `StateDir` para los seis arranques: es lo que convierte esto en
+        // reinicios del producto y no en seis productos distintos.
+        //
+        // No se usa `scratch_app`: su guarda BORRA el directorio al soltarse, y
+        // aqui el directorio tiene que sobrevivir a los seis `App`. Se compone a
+        // mano y se recoge por RUTA EXACTA al final.
+        let state = StateDir::at(std::env::temp_dir().join(format!(
+            "ckan-restart-fairness-{}",
+            std::process::id()
+        )));
+
+        // La primera escritura del board: las siete stories publicadas, con UNA
+        // RAMA DISTINTA cada una para poder saber A QUIEN se pregunto por el log
+        // del `gh` falso.
+        {
+            let mut seed = Store::load(&state);
+            for i in 0..stories {
+                seed.set_published(
+                    &format!("RM-{}", 100 + i),
+                    &path,
+                    &format!("feat/branch-{}", i),
+                );
+            }
+            seed.save_without_pruning(&state);
+        }
+
+        // SEIS ARRANQUES, UN CICLO CADA UNO. Cada `App::empty` vuelve a leer el
+        // board del disco, que es donde tiene que estar el cursor.
+        let restarts = 6usize;
+        for _ in 0..restarts {
+            let gh = crate::github::Gh::at(fake_gh_script("gh-review-always-hangs"))
+                .with_timeout(Duration::from_millis(120));
+            let mut a = App::empty(
+                state.clone(),
+                Source::Jira(Jira {
+                    board: board_with("In Progress"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: base.clone(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments::default(),
+                    gh,
+                }),
+            );
+            a.tmux_answered = true;
+            a.poll_reviews_every(Duration::from_millis(0));
+            // Presupuesto para DOS lecturas: con siete stories hacen falta varios
+            // ciclos, que es el escenario donde la cola se muere de hambre.
+            a.review_budget_of(Duration::from_millis(200));
+            assert!(a.poll_reviews(), "el ciclo del arranque corre");
+        }
+
+        // A QUIEN SE PREGUNTO, contado desde el log del `gh` falso —la unica fuente
+        // que no viene del propio ckan— y no desde el estado en memoria.
+        let log = gh_log(&repo);
+        let asked_per_story: Vec<(usize, usize)> = (0..stories)
+            .map(|i| {
+                let b = format!("feat/branch-{}", i);
+                (
+                    i,
+                    log.iter()
+                        .filter(|l| l.contains("reviews") && l.contains(&b))
+                        .count(),
+                )
+            })
+            .collect();
+        // SONDA DE CONTROL: el corte OCURRIO. Sin corte no hay cola que morirse de
+        // hambre y el test mediria el montaje.
+        let total_reads: usize = asked_per_story.iter().map(|(_, n)| n).sum();
+        assert!(
+            total_reads < stories * restarts,
+            "sonda: no se corto nada, el presupuesto no esta mordiendo: {:?}",
+            asked_per_story
+        );
+        // LO QUE SE MIDE: NINGUNA se queda a cero. Con el cursor en memoria, cinco
+        // de siete se quedaban sin preguntar por muchos arranques que hubiera.
+        let starved: Vec<usize> = asked_per_story
+            .iter()
+            .filter(|(_, n)| *n == 0)
+            .map(|(i, _)| *i)
+            .collect();
+        assert!(
+            starved.is_empty(),
+            "hay stories que NO se preguntaron en {} arranques: {:?} — reparto {:?}",
+            restarts,
+            starved,
+            asked_per_story
+        );
+        // Y EL CURSOR LLEGO AL DISCO: es el estado que decide el reparto, y sin el
+        // en el board el arreglo dependeria de que el proceso siga vivo.
+        let on_disk = Store::load(&state);
+        assert!(
+            on_disk.review_cursor > 0,
+            "el cursor no se persistio: {:?}",
+            on_disk.review_cursor
+        );
+
+        // Por RUTA EXACTA y solo lo que este test creo.
+        let _ = std::fs::remove_dir_all(state.root());
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_budget_population_carries_its_own_number() {
+        // EL RECUENTO TIENE QUE SER EL MISMO SE JUNTE CON QUIEN SE JUNTE.
+        //
+        // EL DEFECTO: `review_all` conoce cuantas se quedaron sin preguntar
+        // —`total - done`— y lo metia SOLO en el texto del evento. `Kind::
+        // ReviewBudget` no llevaba el dato, asi que el agregado —que RECONSTRUYE
+        // la linea desde los `Kind`— solo podia contar EVENTOS, y un ciclo produce
+        // como mucho uno. MEDIDO antes del arreglo, 20 publicadas y 2 preguntadas:
+        //
+        //   corte SOLO      -> "18 stories not checked this minute"   VERAZ
+        //   corte MEZCLADO  -> "… · 1 not checked yet"                MENTIRA
+        //
+        // Y el caso mixto es EL FRECUENTE: el ciclo que corta es el que tiene
+        // muchas stories, y con muchas es probable que alguna traiga noticia.
+        //
+        // Este test recorre el CAMINO ENTERO —`poll_reviews` con `gh` de verdad
+        // colgandose— y no construye el evento a mano: una sonda que arma el
+        // estado prueba el dibujado, no el camino que lo produce. Y comprueba EL
+        // NUMERO, no la presencia: fijar el aviso a `1` deja verde cualquier test
+        // que solo mire `contains("not checked yet")`.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-budget-number") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let path = repo.to_string_lossy().into_owned();
+
+        // ---- BRAZO 1: EL CORTE MEZCLADO con las otras poblaciones ----
+        //
+        // 20 stories: DOS contestan un review de verdad (una pide cambios, otra
+        // aprueba) y las 18 restantes se cuelgan. El presupuesto solo da para las
+        // dos primeras, asi que el corte deja 18 sin preguntar y la barra tiene
+        // que decir DIECIOCHO.
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-news-or-hang"))
+            .with_timeout(Duration::from_millis(150));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+        let total = 20usize;
+        // Las dos que contestan van PRIMERAS en el orden por clave (`RM-100`,
+        // `RM-101`), que es el que `review_all` impone: asi son ellas las que
+        // caben en el presupuesto y las 18 lentas las que quedan fuera.
+        a.store.set_published("RM-100", &path, "feat/news-changes");
+        a.store.set_published("RM-101", &path, "feat/news-approved");
+        for i in 2..total {
+            a.store
+                .set_published(&format!("RM-{}", 100 + i), &path, &format!("feat/slow-{}", i));
+        }
+        // Presupuesto para las dos rapidas y NADA MAS: las lentas cuestan el tope
+        // entero cada una, asi que la tercera ya no cabe.
+        a.review_budget_of(Duration::from_millis(60));
+        assert!(a.poll_reviews(), "el ciclo corre");
+        let mixed = a.status.clone();
+
+        // SONDA DE CONTROL 1: el corte OCURRIO de verdad. Sin esto el test mediria
+        // el montaje —un ciclo que no corta no tiene poblacion que contar— y
+        // pasaria por el motivo equivocado.
+        assert!(
+            mixed.contains("not checked yet"),
+            "sonda: el ciclo no llego a cortarse: {}",
+            mixed
+        );
+        // SONDA DE CONTROL 2: y de verdad se MEZCLO con las otras poblaciones. Si
+        // el corte fuera el unico evento, el agregado ni se construiria y este
+        // brazo estaria midiendo el brazo de un solo evento.
+        assert!(
+            mixed.contains("review changes") && mixed.contains("approved"),
+            "sonda: el caso mixto no se dio, no hay con quien competir: {}",
+            mixed
+        );
+        // EL NUMERO. Cuantas se preguntaron lo dice el log del `gh` falso, que es
+        // la unica fuente que no viene del propio agregado: contarlo desde `a`
+        // seria comparar el codigo consigo mismo.
+        let asked = review_reads(&repo);
+        let left = total - asked;
+        assert!(
+            left >= 2,
+            "sonda: el corte tiene que dejar varias fuera para que un `1` se note: {} de {}",
+            left,
+            total
+        );
+        assert!(
+            mixed.contains(&format!("{} not checked yet", left)),
+            "la barra cuenta EVENTOS y no STORIES: {} preguntadas de {} dejan {} sin preguntar, y dice: {}",
+            asked,
+            total,
+            left,
+            mixed
+        );
+        // Y CABE: la barra no hace wrap y lo que no cabe se descarta en silencio.
+        assert!(
+            mixed.chars().count() <= STATUS_COLS,
+            "{} columnas para {}: {}",
+            mixed.chars().count(),
+            STATUS_COLS,
+            mixed
+        );
+
+        // ---- BRAZO 2: EL CORTE COMO UNICO EVENTO ----
+        //
+        // El MISMO reparto, pero sin ninguna story que traiga noticia: aqui el
+        // agregado ni se construye —un solo evento se dice con su mensaje tal
+        // cual— y el numero SIEMPRE fue veraz. Es la sonda que acota el defecto:
+        // si los dos brazos no coinciden, lo que se pierde es el dato al pasar por
+        // el agregado.
+        let Some((repo2, _bare2)) = scratch_repo_with_remote("e2e-budget-number-alone") else {
+            return;
+        };
+        let path2 = repo2.to_string_lossy().into_owned();
+        let gh2 = crate::github::Gh::at(fake_gh_script("gh-review-always-hangs"))
+            .with_timeout(Duration::from_millis(150));
+        let mut b = publishing_app(&base, &repo2, "feat/rm-9", gh2);
+        b.poll_reviews_every(Duration::from_millis(0));
+        for i in 0..total {
+            b.store
+                .set_published(&format!("RM-{}", 100 + i), &path2, &format!("feat/slow-{}", i));
+        }
+        b.review_budget_of(Duration::from_millis(60));
+        assert!(b.poll_reviews(), "el ciclo corre");
+        let alone = b.status.clone();
+        let asked2 = review_reads(&repo2);
+        let left2 = total - asked2;
+        assert!(
+            alone.contains(&format!("{} stories not checked", left2)),
+            "el brazo de un solo evento tambien tiene que decir la cifra: {} de {}, y dice: {}",
+            left2,
+            total,
+            alone
+        );
+        // LA MISMA CLASE MEDIDA EN LOS DOS SITIOS: el numero que sale del corte no
+        // puede depender de con quien comparta la linea. Se compara la RELACION
+        // —cada brazo contra SU log— y no las dos cifras entre si: los dos ciclos
+        // cortan donde les toca y no tienen por que preguntar exactamente lo
+        // mismo.
+        assert_eq!(
+            left, total - asked, "el brazo mixto se cuenta contra su propio log");
+        assert_eq!(
+            left2, total - asked2, "el brazo solo se cuenta contra su propio log");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+        let _ = std::fs::remove_dir_all(repo2.parent().unwrap_or(&repo2));
+    }
+
+    #[test]
     fn the_cycle_budget_fits_inside_the_polling_period() {
         // LA ARITMETICA, ESCRITA Y COMPROBADA contra las constantes de verdad. El
         // test de arriba mide el MECANISMO a escala; este mide que los NUMEROS de
@@ -11186,7 +11529,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             ev(Kind::PollingStopped {
                 key: "PROJECT-1236".into(),
             }),
-            ev(Kind::ReviewBudget),
+            // CON DOS DIGITOS y no con uno: el numero es de longitud variable y el
+            // caso que trae la poblacion es justo el de MUCHAS stories. Medir el
+            // corte con `1` mediria el mas estrecho, que es el que siempre cabe.
+            ev(Kind::ReviewBudget { left: 15 }),
         ];
         let msg = refresh_summary(&[], &published).expect("cuatro eventos dan agregado");
         // 1. CABE. Es lo que la barra puede pintar sin descartar nada.
@@ -11197,9 +11543,12 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             STATUS_COLS,
             msg
         );
-        // 2. LA POBLACION NUEVA SE VE, que es lo que la separa de un descarte
-        //    silencioso: si el ciclo se corto, tiene que decirse aunque compita.
-        assert!(msg.contains("not checked yet"), "{}", msg);
+        // 2. LA POBLACION NUEVA SE VE Y CON SU CIFRA. Que APAREZCA no prueba que
+        //    CUENTE BIEN: mientras el `Kind` no llevaba el numero, el agregado
+        //    contaba EVENTOS —siempre uno— y este assert pasaba con `1 not checked
+        //    yet` de quince. El camino entero se mide en
+        //    `the_budget_population_carries_its_own_number`.
+        assert!(msg.contains("15 not checked yet"), "{}", msg);
         // 3. Y CON SU PROPIO VOCABULARIO: ni "blocked" ni "approved" ni "review
         //    changes" describen a una story que NO SE PREGUNTO. Etiquetar una
         //    poblacion con el vocabulario de otra es mentir.
@@ -11288,7 +11637,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             without
         );
         let mut five = four;
-        five.push(ev(Kind::ReviewBudget));
+        five.push(ev(Kind::ReviewBudget { left: 15 }));
         let with = refresh_summary(&[], &five).expect("agregado");
         // Y la poblacion nueva NO la crea: solo la alarga.
         assert!(
