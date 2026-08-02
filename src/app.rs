@@ -230,6 +230,59 @@ pub struct Start {
     pub description: String,
     /// Si esa descripcion venia recortada por pasar del tope.
     pub description_truncated: bool,
+    /// Que le va a pasar al Pull Request de esta story al arrancarla. Ver
+    /// `PrEffect`.
+    ///
+    /// Se resuelve en `start_selected` y viaja aqui con lo demas por el mismo
+    /// motivo que el estado y los adjuntos: lo que el usuario acepta tiene que ser
+    /// EXACTAMENTE lo que se ejecuta, y un ciclo de polling entre la pregunta y la
+    /// respuesta cambiaria la respuesta bajo sus pies.
+    pub pr_effect: PrEffect,
+}
+
+/// Lo que arrancar una story le hace a su Pull Request abierto.
+///
+/// Existe porque `run_start` trata a DOS POBLACIONES distintas y el usuario tiene
+/// que saber en cual esta ANTES de aceptar: el efecto de mayor consecuencia del
+/// comando era el unico que pasaba en silencio, mientras la confirmacion si
+/// avisaba de matices menores (`(existing worktree, not feat/rm-9)`, `description
+/// none`, `(truncated)`, `stays in In Progress`).
+///
+/// Es un enum y no un `bool` porque los tres casos dicen cosas distintas al
+/// usuario y con un `bool` "no hay PR" y "el PR se conserva" acabarian
+/// compartiendo mensaje.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PrEffect {
+    /// La story no tiene Pull Request registrado: arrancar no abandona nada.
+    None,
+    /// Tiene PR y ckan lo va a SOLTAR: deja de vigilarlo y la tarjeta pierde su
+    /// marca. Es la story sana, cuyo trabajo nuevo va a sustituir a ese PR.
+    Dropped,
+    /// Tiene PR y ckan lo CONSERVA porque lo que falta es el worktree: es la
+    /// story cuyo polling se paro, y arrancarla es justo lo que ckan le dijo que
+    /// hiciera para recuperarlo.
+    Resumed,
+}
+
+/// Lo que sale de mirar las stories publicadas antes de un ciclo de polling: a
+/// cuales se les pregunta, a cuales se les acaba de parar, y si hay que guardar.
+///
+/// Es un struct y no una tupla de tres porque los tres campos se leen en sitios
+/// distintos de `review_all`, y en una tupla el orden es algo que hay que
+/// recordar. `wrote` viaja con ellos y no se recalcula fuera: quien decide que se
+/// escribio es el mismo que escribio.
+///
+/// Las paradas se DEVUELVEN en vez de anunciarse dentro, por el mismo criterio
+/// por el que `review_one` devuelve su evento: resolver no es redactar la barra,
+/// y el agregado de la barra es uno solo para todos los eventos del ciclo.
+#[derive(Default)]
+struct AwaitingReview {
+    /// A las que hay que preguntarle a `gh`: clave, worktree y rama.
+    waiting: Vec<(String, PathBuf, String)>,
+    /// Las que ACABAN de perder el worktree y todavia no se han anunciado.
+    stopped: Vec<String>,
+    /// Si se toco el store —una marca puesta o retirada— y hay que persistir.
+    wrote: bool,
 }
 
 pub struct App {
@@ -894,7 +947,13 @@ impl App {
         if self.last_review_poll.elapsed() < self.review_period {
             return None;
         }
-        let n = self.stories_awaiting_review().len();
+        // Cuenta a las que se les VA A PREGUNTAR, con el mismo criterio que
+        // `stories_awaiting_review` —el worktree tiene que estar usable— pero SIN
+        // tocar el store: esto solo mira. Anunciar "checking reviews · 2 stories"
+        // y preguntar por una sola seria afirmar algo que no ocurre, y las que no
+        // se pueden pollear no gastan proceso ni espera, que es lo unico que este
+        // aviso existe para explicar.
+        let n = self.published_with_usable_worktree();
         if n == 0 {
             return None;
         }
@@ -925,8 +984,29 @@ impl App {
         //
         // SOLO LAS QUE ESPERAN REVIEW. Una story sin Pull Request no se toca: no
         // hay nada que leer y seria un proceso por ciclo a cambio de nada.
-        let waiting = self.stories_awaiting_review();
-        let mut events: Vec<Published> = Vec::new();
+        //
+        // Y esa resolucion puede ESCRIBIR en las dos direcciones: pone la marca a
+        // las que perdieron el worktree y la RETIRA a las que lo recuperaron. Las
+        // dos son escritura y no pueden quedarse en memoria — al reabrir ckan la
+        // tarjeta volveria a pintar `⚑ polling stopped` sobre un worktree
+        // presente. Por eso su `wrote` arranca el de abajo en vez de ignorarse: un
+        // estado que decide si algo se vuelve a procesar TIENE que llegar al
+        // disco.
+        let scan = self.stories_awaiting_review();
+        // El aviso de las que acaban de pararse va con los demas eventos del
+        // ciclo: es el mismo agregado, y darlo aparte pondria dos frases a
+        // pelearse por la unica linea de barra.
+        let mut events: Vec<Published> = scan
+            .stopped
+            .into_iter()
+            .map(|key| Published {
+                // `Kind::PollingStopped` y no `Kind::Story`: no es un bloqueo ni
+                // una peticion de cambios, y el agregado nombraria esta poblacion
+                // con el vocabulario de otra.
+                msg: polling_stopped_summary(&key),
+                kind: Kind::PollingStopped { key },
+            })
+            .collect();
         // QUE HAY QUE ESCRIBIR y QUE HAY QUE CONTAR son dos preguntas distintas, y
         // por eso van en dos variables. Mientras la escritura se decidia con
         // `events`, un `COMMENTED` —que avanza la marca de agua y NO produce
@@ -934,8 +1014,8 @@ impl App {
         // memoria: el ciclo siguiente releia el mismo review para volver a no hacer
         // nada, para siempre. Es la misma familia del `persist()` que faltaba en
         // este mismo bucle, pero por el camino que no cuenta nada.
-        let mut wrote = false;
-        for (key, worktree_path, branch) in waiting {
+        let mut wrote = scan.wrote;
+        for (key, worktree_path, branch) in scan.waiting {
             let (event, touched) = self.review_one(&key, &worktree_path, &branch);
             wrote |= touched;
             if let Some(e) = event {
@@ -984,20 +1064,92 @@ impl App {
     ///
     /// El orden no es estable —viene de un `HashMap`— y da igual: cada story se
     /// procesa por su cuenta y ninguna depende de las demas.
-    fn stories_awaiting_review(&self) -> Vec<(String, PathBuf, String)> {
+    /// # El flag NO decide solo: se vuelve a MIRAR EL DISCO
+    ///
+    /// La marca de polling parado es un FLAG QUE SUSTITUYO A UNA COMPROBACION, y
+    /// un flag asi se queda pegado en cuanto el hecho que lo motivo deja de ser
+    /// cierto. Aqui deja de serlo por el camino MAS NATURAL que hay: el usuario
+    /// restaura el worktree —la propia ayuda presenta el worktree como lo
+    /// reversible frente a una transicion de Jira, que es permanente— y ckan
+    /// seguia con la tarjeta diciendo `⚑ polling stopped · worktree gone` sobre un
+    /// worktree que estaba ahi. MEDIDO antes de esto: con el directorio en disco,
+    /// cero `pr view` en dos ciclos y la marca puesta tras reiniciar.
+    ///
+    /// Por eso son DOS preguntas y no una:
+    ///
+    ///   1. `is_usable` decide si SE POLLEA. La existencia y la validez se
+    ///      preguntan a la MISMA fuente (ver `worktree::is_usable`); decidir una
+    ///      por `is_dir()` y la otra por el registro de git las hace discrepar.
+    ///   2. El flag solo se RETIRA cuando el worktree vuelve, que es el hecho que
+    ///      lo motivo dejando de ser cierto. Retirarlo aqui y no en un sitio
+    ///      aparte es lo que hace el estado AUTO-REPARABLE sin que el usuario
+    ///      tenga que pulsar nada: la salida que tenia era `s`, y `s` es
+    ///      DESTRUCTIVO —abandona el Pull Request registrado y la marca de agua—
+    ///      para quien solo queria recuperar el polling.
+    ///
+    /// El flag sigue haciendo falta y no es redundante con el disco: es lo que
+    /// distingue "parado y YA AVISADO" de "parado y hay que avisar", o sea lo que
+    /// hace que el aviso se diga UNA vez (`Store::stop_polling`), y es el rastro
+    /// durable que la tarjeta pinta.
+    ///
+    /// # Y AQUI se decide el aviso, no en el fallo de `gh`
+    ///
+    /// El aviso se daba antes al fallar el spawn de `gh` (`GhError::WorktreeGone`),
+    /// y esa deteccion no cubre la clase entera: un directorio VACIADO deja al
+    /// `gh` ARRANCAR —el binario existe y el `cwd` es valido, MEDIDO con
+    /// `gh --version` en el hueco: rc=0— y fallar por stderr, o sea que no pasa
+    /// por la clasificacion del spawn en absoluto. Preguntando por el worktree
+    /// ANTES de lanzar nada, las dos formas del mismo hecho —no esta, o esta pero
+    /// no sirve— entran por la misma puerta y ademas no se gasta un proceso en
+    /// preguntarle a `gh` algo que ya se sabe.
+    ///
+    /// El brazo permanente de `review_one` se queda igualmente: entre esta
+    /// comprobacion y el spawn cabe que el worktree desaparezca, y ahi el aviso
+    /// tiene que salir por donde salga el fallo.
+    fn stories_awaiting_review(&mut self) -> AwaitingReview {
         let Source::Jira(_) = &self.source else {
-            return Vec::new();
+            return AwaitingReview::default();
+        };
+        let mut out = AwaitingReview::default();
+        for (key, pr) in self.store.published_stories() {
+            let path = PathBuf::from(&pr.worktree_path);
+            // SE MIRA EL DISCO, siempre y aunque el flag este puesto. Sin esto no
+            // habia forma de volver: el filtro miraba solo el flag, y el flag solo
+            // lo quitaba republicar.
+            if !crate::worktree::is_usable(&path) {
+                // `stop_polling` devuelve si el aviso es NUEVO: el estado es
+                // estable, asi que sin eso la barra repetiria la frase cada
+                // ciclo. Y si no es nuevo tampoco hay nada que escribir, porque
+                // la marca ya estaba en disco.
+                if self.store.stop_polling(&key) {
+                    out.wrote = true;
+                    out.stopped.push(key);
+                }
+                continue;
+            }
+            if self.store.clear_polling_stopped(&key) {
+                out.wrote = true;
+            }
+            out.waiting.push((key, path, pr.branch));
+        }
+        out
+    }
+
+    /// Cuantas stories publicadas tienen HOY un worktree usable, sin tocar nada.
+    ///
+    /// Es la mitad que se puede preguntar desde `&self`: `stories_awaiting_review`
+    /// escribe —pone y retira la marca— y por eso no sirve para un aviso que solo
+    /// mira. Comparte el criterio con ella (`worktree::is_usable`) y no lo
+    /// reinventa: dos formas de contar lo mismo acabarian dando dos numeros.
+    fn published_with_usable_worktree(&self) -> usize {
+        let Source::Jira(_) = &self.source else {
+            return 0;
         };
         self.store
             .published_stories()
             .into_iter()
-            // Las que ya tienen el polling parado NO se vuelven a lanzar: su
-            // worktree no existe, asi que cada ciclo seria un proceso `gh` que
-            // falla siempre. Es la mitad que convierte el aviso en un efecto — sin
-            // esto, ckan diria que paro el polling y seguiria polleando.
-            .filter(|(key, _)| !self.store.polling_stopped(key))
-            .map(|(key, pr)| (key, PathBuf::from(&pr.worktree_path), pr.branch))
-            .collect()
+            .filter(|(_, pr)| crate::worktree::is_usable(Path::new(&pr.worktree_path)))
+            .count()
     }
 
     /// Lee los reviews de UNA story y actua. Devuelve QUE CONTAR —`None` si no
@@ -1045,6 +1197,13 @@ impl App {
         // afirmando `⇧ PR open`: reintentar en silencio para siempre es no hacer
         // nada. Aqui se para el polling, se deja RASTRO DURABLE en la tarjeta y se
         // dice en la barra que hacer.
+        //
+        // La deteccion NORMAL ya no pasa por aqui sino por `stories_awaiting_
+        // review`, que pregunta por el worktree antes de gastar el proceso y ademas
+        // cubre el hueco que este camino NO ve —el directorio vaciado, donde `gh`
+        // arranca y falla por stderr—. Este brazo se queda para la carrera: entre
+        // aquella comprobacion y este spawn cabe que el worktree desaparezca, y el
+        // aviso tiene que salir por donde salga el fallo.
         let outcome = match orchestrator::read_reviews(&j.gh, &story) {
             Ok(o) => o,
             Err(e) if e.is_permanent() => {
@@ -2269,6 +2428,11 @@ impl App {
             attachments: story.attachments.clone(),
             description: story.description.clone(),
             description_truncated: story.description_truncated,
+            // El efecto sobre el Pull Request sale del MISMO dato con el que
+            // `run_start` decide (`polling_stopped` sobre una story publicada), y
+            // no de una regla paralela: la confirmacion tiene que anunciar lo que
+            // va a ocurrir, no algo parecido.
+            pr_effect: pr_effect(&self.store, &story.key),
         });
     }
 
@@ -2334,7 +2498,30 @@ impl App {
                 // Va aqui y no en la confirmacion porque solo es cierto si el
                 // arranque SALIO BIEN: en el camino de error la story sigue
                 // esperando exactamente lo que el review pidio.
-                self.store.clear_published(&s.story_key);
+                //
+                // PERO SOLO PARA LA POBLACION QUE DESCRIBE. Ese razonamiento vale
+                // para quien vuelve a desarrollo —tipicamente tras un
+                // `CHANGES_REQUESTED`— porque ahi HAY trabajo nuevo que va a
+                // sustituir al Pull Request. NO vale para quien pulsa `s` porque
+                // ckan le acaba de ofrecer esa tecla al perder el worktree
+                // (`polling_stopped_summary`): ahi no hay PR que sustituir —solo faltaba un
+                // directorio— y `published` es LA PUERTA DE ENTRADA AL POLLING, asi
+                // que retirarla no lo "reanuda": lo hace dejar de existir para esa
+                // story. MEDIDO pulsando `s` por el camino real: `worktree created`
+                // en la barra, worktree en disco, y CERO lecturas de review cinco
+                // ciclos despues, con la tarjeta sin ninguna marca — o sea peor que
+                // antes, porque hasta el rastro durable que decia la verdad se
+                // habia perdido. Una regla correcta aplicada a la poblacion
+                // equivocada es el mismo defecto al reves.
+                //
+                // Las dos poblaciones se distinguen con `pr_effect`, que es la
+                // MISMA funcion con la que la confirmacion lo anuncio: si aqui se
+                // decidiera con una regla propia, el cuadro podria prometer una
+                // cosa y esto hacer otra. Y se lee ANTES de `clear_reviews`, que se
+                // lleva el flag del que sale.
+                if pr_effect(&self.store, &s.story_key) != PrEffect::Resumed {
+                    self.store.clear_published(&s.story_key);
+                }
                 self.store.clear_reviews(&s.story_key);
                 // Y AL DISCO. `assignments.save` de arriba guarda el registro, que
                 // es otro fichero: sin esto la retirada vivia solo en memoria.
@@ -2663,39 +2850,101 @@ fn approved_summary(key: &str) -> String {
     format!("{} · approved · card unchanged · nothing written to Jira", key)
 }
 
-/// Que contarle al usuario cuando el polling de una story SE PARA porque su
-/// worktree ya no existe.
+/// La parte FIJA del aviso de polling parado: todo menos la clave.
+///
+/// Vive aparte para que el tope de la clave (`POLLING_STOPPED_KEY`) se calcule de
+/// ella y no de un numero copiado a mano, que es lo que hace que la medida siga
+/// siendo cierta si alguien cambia la frase.
+const POLLING_STOPPED_TAIL: &str = " · polling stopped · no worktree · restore it or press s";
+
+/// Cuantos `·` lleva la parte fija. Cada uno son 2 bytes y UNA columna, asi que
+/// es lo que hay que descontarle a `.len()` para pasar de bytes a columnas.
+///
+/// Se cuenta a mano porque `chars().count()` no es `const`, y el test de la
+/// medida comprueba que este numero sigue siendo el de la frase: un descuento
+/// escrito a ojo es una premisa medible sin medir.
+const POLLING_STOPPED_DOTS: usize = 3;
+
+/// Lo mas ancha que puede ser la clave sin que la frase pierda nada.
+///
+/// Sale de restar: `STATUS_COLS` (78) menos la parte fija (56 columnas) son 22.
+///
+/// Se mide en COLUMNAS y no en bytes, que es donde estaba la trampa: la parte
+/// fija son 59 bytes pero 56 columnas, porque sus tres `·` ocupan 2 bytes cada
+/// uno. Restando `.len()` a secas el presupuesto salia 19 y la clave se recortaba
+/// tres columnas antes de hacer falta — MEDIDO con `PROYECTO-ÑOÑO-1234567890`.
+const POLLING_STOPPED_KEY: usize =
+    STATUS_COLS - (POLLING_STOPPED_TAIL.len() - POLLING_STOPPED_DOTS);
+
+/// Que contarle al usuario cuando el polling de una story SE PARA porque no hay
+/// un worktree usable desde el que preguntar.
 ///
 /// Se dice UNA vez —lo decide `Store::stop_polling`— y el rastro que dura es el
 /// de la tarjeta (`⚑ polling stopped`): la barra se sobrescribe en el siguiente
-/// refresco, y este es un estado permanente que el usuario tiene que poder
-/// encontrar despues.
+/// refresco, y este es un estado que el usuario tiene que poder encontrar
+/// despues.
 ///
 /// Lo que ckan HIZO va delante —paro el polling—, la causa en medio y QUE HACER
-/// al final, con LA TECLA LITERAL, que es el estandar de `RETRY`. La instruccion
-/// es `s` y no "publish again": publicar no es una accion del usuario sino un
-/// EFECTO de que la sesion escriba su senal de `done`, asi que decirle "publish"
-/// le deja adivinando la secuencia. `s` reabre el worktree y la sesion, que es lo
-/// unico que devuelve un directorio desde el que preguntarle a `gh`.
+/// al final, con LA TECLA LITERAL, que es el estandar de `RETRY`.
+///
+/// # Por que `no worktree` y no `worktree gone`
+///
+/// Porque `gone` solo describe una de las dos formas. La otra es un directorio
+/// que SIGUE AHI y ya no es un worktree —el contenido borrado, un disco
+/// desmontado, un `rm -rf` a medias—, y decirle "gone" a un directorio que el
+/// usuario ve en su `ls` es un aviso que miente sobre el estado que describe.
+/// `no worktree` es cierto en las dos.
+///
+/// # Por que DOS salidas y no solo la tecla
+///
+/// Porque las dos funcionan, y la primera es la que no pierde nada. Desde esta
+/// ronda el polling se REANUDA SOLO en cuanto el worktree vuelve a estar usable
+/// (`stories_awaiting_review` mira el disco en cada ciclo), asi que restaurarlo
+/// —el camino natural, y el que la ayuda presenta como lo reversible— basta.
+/// `s` tambien vale y ademas lo reconstruye, pero abre una sesion nueva, que es
+/// mas de lo que pidio quien solo queria recuperar el polling.
+///
+/// La version anterior decia `press s to start it again` a secas, y era FALSA por
+/// partida doble: `s` retiraba la marca de publicada —la puerta de entrada al
+/// polling— asi que el polling no volvia, y ademas se callaba la salida que no
+/// cuesta nada. Una instruccion que no funciona es peor que ninguna instruccion.
+///
+/// # La medida, y el peor caso DE VERDAD
+///
+/// La barra no hace wrap: lo que no cabe se DESCARTA, y lo que se caeria por el
+/// borde es justo la instruccion, que va al final. La parte fija son 56 columnas,
+/// asi que **la clave mas ancha que cabe entera son 22** (`POLLING_STOPPED_KEY`).
+/// MEDIDO con las claves del usuario y con una que las pasa:
+///
+///   60 · `RM-9 · polling stopped · no worktree · restore it or press s`
+///   68 · `PROJECT-1234 · polling stopped · no worktree · restore it or press s`
+///   77 · `INFRAESTRUCTURA-98765 · polling stopped · no worktree · restore it or press s`
+///
+/// Las tres caben. La anterior no: con `INFRAESTRUCTURA-98765` median 83 para 78,
+/// y lo que se perdia era `again` MAS LA LEYENDA DE TECLAS ENTERA, dejando "press
+/// s to start it" — gramaticalmente incompleta, que se lee como OTRA instruccion.
+///
+/// Y una clave mas ancha aun se RECORTA A ELLA, no a la frase: un recuento sin
+/// instruccion no dice que hacer, mientras que una clave recortada con `…` sigue
+/// senalando la tarjeta, que es donde esta el rastro durable. El doc de antes
+/// decia "MEDIDO con `PROJECT-1234`, la clave mas ancha DEL USUARIO" y lo trataba
+/// como si fuera el peor caso posible: cierto el dato, falsa la conclusion.
 ///
 /// No lleva la RUTA del worktree, que es el campo de longitud libre: es un dato
-/// que no cambia lo que hay que hacer, y con el la linea se pasa de largo de las
-/// `STATUS_COLS`. MEDIDO con `PROJECT-1234`, que es la clave mas ancha del
-/// usuario:
-///
-///   74 · `PROJECT-1234 · polling stopped · worktree gone · press s to start it again`
-///   56 · `PROJECT-1234 · polling stopped · worktree gone · press s`
-///
-/// Cabe la larga, y es la que va: `press s` a secas no dice QUE hace la tecla, y
-/// una instruccion a medias obliga a comprobarla en la ayuda.
-///
-/// La ruta si va en el error de `gh` (`GhError::WorktreeGone`), que es donde se
-/// puede permitir el campo libre.
+/// que no cambia lo que hay que hacer. La ruta si va en el error de `gh`
+/// (`GhError::WorktreeGone`), que es donde se puede permitir el campo libre.
 fn polling_stopped_summary(key: &str) -> String {
-    format!(
-        "{} · polling stopped · worktree gone · press s to start it again",
-        key
-    )
+    let mut shown = key.to_string();
+    if shown.chars().count() > POLLING_STOPPED_KEY {
+        // Se corta por el FINAL y se marca con `…`: una clave a medias sin marcar
+        // se leeria como la clave de otra story.
+        shown = shown
+            .chars()
+            .take(POLLING_STOPPED_KEY.saturating_sub(1))
+            .collect();
+        shown.push('…');
+    }
+    format!("{}{}", shown, POLLING_STOPPED_TAIL)
 }
 
 /// El Pull Request en corto: `PR #1234`, sacado del final de su url.
@@ -3294,6 +3543,27 @@ fn key_list(keys: &[&str], used: usize) -> String {
     list
 }
 
+/// Que le va a pasar al Pull Request de esa story si se arranca ahora.
+///
+/// Vive fuera de `App` y toma el `Store` suelto para poder resolverse mientras
+/// `self.source` esta prestado por la story seleccionada, que es donde hace falta.
+///
+/// La regla es LA MISMA que aplica `run_start`, escrita una sola vez: sin PR
+/// registrado no hay nada que abandonar; con PR y el polling PARADO se conserva
+/// —arrancar es la instruccion que ckan dio para recuperar el worktree, y ahi no
+/// hay trabajo nuevo que vaya a sustituir al PR—; con PR y el polling vivo se
+/// suelta, porque la story vuelve a desarrollo.
+fn pr_effect(store: &Store, key: &str) -> PrEffect {
+    if !store.is_published(key) {
+        return PrEffect::None;
+    }
+    if store.polling_stopped(key) {
+        PrEffect::Resumed
+    } else {
+        PrEffect::Dropped
+    }
+}
+
 /// Que contarle al usuario tras un arranque con exito.
 ///
 /// Dice las cosas por separado — worktree, imagenes, pane y tarjeta — porque
@@ -3463,6 +3733,8 @@ mod tests {
             attachments: Vec::new(),
             description: String::new(),
             description_truncated: false,
+            // Ninguna de estas stories tiene Pull Request registrado.
+            pr_effect: crate::app::PrEffect::None,
         });
         assert!(a.status.contains("RM-9"));
         assert!(a.status.contains("starting"));
@@ -5352,6 +5624,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             attachments: Vec::new(),
             description: String::new(),
             description_truncated: false,
+            // Ninguna de estas stories tiene Pull Request registrado.
+            pr_effect: crate::app::PrEffect::None,
         });
         // Se recoge ANTES de afirmar: una asercion que falle corta el test ahi
         // mismo, y con la limpieza detras dejaria la sesion de tmux viva y el
@@ -5457,6 +5731,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             attachments: Vec::new(),
             description: String::new(),
             description_truncated: false,
+            // Ninguna de estas stories tiene Pull Request registrado.
+            pr_effect: crate::app::PrEffect::None,
         });
         // Se recoge ANTES de afirmar, por lo mismo que en el test de al lado:
         // una asercion roja cortaria el test y dejaria viva la sesion de tmux.
@@ -8987,6 +9263,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             attachments: Vec::new(),
             description: String::new(),
             description_truncated: false,
+            // Ninguna de estas stories tiene Pull Request registrado.
+            pr_effect: crate::app::PrEffect::None,
         };
 
         let mut a = scratch_app(|s| {
@@ -9619,76 +9897,492 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
 
+    /// Un repo con remoto Y CON WORKTREE HERMANO, publicado y listo para pollear.
+    ///
+    /// Existe porque `published_and_ready_to_poll` publica usando EL PROPIO REPO
+    /// como worktree, y ahi borrar el worktree se lleva el `.git` por delante: no
+    /// queda desde donde llamar a git, asi que ningun test podia medir lo que pasa
+    /// al ARRANCAR la story despues. Esta es la forma real —repo principal y
+    /// worktree al lado, que es lo que crea `worktree::ensure_for_key`— y es la
+    /// unica en la que se puede pulsar `s` de verdad.
+    ///
+    /// Devuelve la app, la ruta del worktree y la del repo principal.
+    ///
+    /// El log del `gh` falso vive en el PADRE del repo (ver `gh_log`), o sea FUERA
+    /// del worktree que estos tests borran: un log dentro del worktree seria
+    /// fisicamente inregistrable en cuanto el test lo borrase, y la sonda mediria
+    /// 0 pase lo que pase.
+    fn published_with_a_sibling_worktree(
+        base: &str,
+        name: &str,
+        gh_name: &str,
+    ) -> Option<(ScratchApp, PathBuf, PathBuf)> {
+        let (repo, _bare) = scratch_repo_with_remote(name)?;
+        // El repo principal vuelve a `main` ANTES de nada. `scratch_repo_with_
+        // remote` lo deja en `feat/rm-9`, y git se niega a poner esa rama en dos
+        // worktrees a la vez: MEDIDO, `fatal: 'feat/rm-9' is already used by
+        // worktree at ...`. Sin esto el fixture no se monta y los tests de abajo
+        // se saltan enteros diciendo que pasan — que es la trampa del fixture, y
+        // ya ha caido seis veces.
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git(&["checkout", "-q", "main"]) {
+            return None;
+        }
+        // El worktree hermano, con el MISMO nombre que `path_for_slug` calcula:
+        // `<padre>/<nombre-del-repo>-<slug>`. Si no coincidiera, `s` crearia otro
+        // en otra ruta y el test mediria dos worktrees en vez de uno.
+        let wt = crate::worktree::path_for_slug(&repo, "rm-9");
+        let wt_str = wt.to_string_lossy().into_owned();
+        if !git(&["worktree", "add", "-q", &wt_str, "feat/rm-9"]) {
+            return None;
+        }
+        let gh = crate::github::Gh::at(fake_gh_script(gh_name));
+        // La app publica desde EL WORKTREE, no desde el repo: es lo que deja la
+        // marca de publicada apuntando ahi, que es la ruta que el polling usa.
+        let mut a = publishing_app(base, &wt, "feat/rm-9", gh);
+        // El repo del proyecto, que es de donde `start_selected` saca la ruta del
+        // worktree y desde donde `ensure_for_key` lo rehace.
+        if let Source::Jira(j) = &mut a.source {
+            j.repos.insert("RM".to_string(), repo.clone());
+        }
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+        a.poll_reviews_every(Duration::from_millis(0));
+        Some((a, wt, repo))
+    }
+
+    /// Pulsa `s` DE VERDAD sobre la story seleccionada: el camino entero que
+    /// recorre el usuario, `start_selected` -> `confirm_start` -> `run_start`.
+    ///
+    /// Existe para que ningun test pueda decir que mide la instruccion llamando a
+    /// la ULTIMA funcion de la cadena: ese atajo —`set_published` a mano— es lo
+    /// que dejo pasar el bloqueante de esta ronda, porque construia a mano el
+    /// estado final y se saltaba justo el paso que lo rompia.
+    ///
+    /// Devuelve el `Start` que la confirmacion enseno, para poder medir TAMBIEN lo
+    /// que el usuario leyo antes de aceptar.
+    fn press_s(a: &mut App) -> Option<Start> {
+        a.start_selected();
+        let Mode::StartConfirm(s) = std::mem::replace(&mut a.mode, Mode::Board) else {
+            return None;
+        };
+        // Lo que se le va a ensenar al usuario, copiado antes de consumirlo: el
+        // `Start` viaja entero hasta `run_start` y no se puede clonar.
+        let shown = Start {
+            story_key: s.story_key.clone(),
+            summary: s.summary.clone(),
+            status: s.status.clone(),
+            project_key: s.project_key.clone(),
+            repo: s.repo.clone(),
+            worktree_path: s.worktree_path.clone(),
+            branch: s.branch.clone(),
+            nominal_branch: s.nominal_branch.clone(),
+            target: s.target.clone(),
+            attachments: s.attachments.clone(),
+            description: s.description.clone(),
+            description_truncated: s.description_truncated,
+            pr_effect: s.pr_effect,
+        };
+        // `confirm_start` deja el arranque PEDIDO y es `main.rs` quien lo ejecuta:
+        // el test hace lo mismo, y asi pasa por los dos pasos y no por uno.
+        a.confirm_start(s);
+        // El mismo `take` que hace `main.rs` al servir el arranque: si el test lo
+        // llamara directo se saltaria el paso que `confirm_start` existe para
+        // separar, y volveria a medir menos cadena de la que dice medir.
+        let pending = a.start_pending.take()?;
+        a.run_start(pending);
+        Some(shown)
+    }
+
     #[test]
-    fn the_instruction_works_republishing_clears_the_stop_and_polls_again() {
-        // UNA INSTRUCCION QUE NO FUNCIONA ES PEOR QUE NINGUNA INSTRUCCION. El
-        // aviso dice "press s to start it again", asi que hay que medir que
-        // seguirlo DEVUELVE EL POLLING — no solo que la frase se imprima.
+    fn pressing_s_on_a_stopped_story_really_brings_the_polling_back() {
+        // EL BLOQUEANTE B1-BIS, PULSANDO LA TECLA. Una instruccion que no funciona
+        // es peor que ninguna instruccion, asi que esto NO llama a `set_published`
+        // —el ultimo paso de la cadena, que es como el test anterior se engano a
+        // si mismo— sino que recorre `start_selected` -> `confirm_start` ->
+        // `run_start`, que es lo que hace el usuario.
         //
-        // Lo que `s` hace al final es republicar, y la retirada cuelga de ahi:
-        // `set_published` se lleva `clear_reviews` consigo, y `clear_reviews`
-        // ahora se lleva tambien esta marca. Se mide POR EL EFECTO —vuelve a
-        // haber invocaciones a `gh`— y no mirando el campo, porque el campo puede
-        // limpiarse sin que la puerta de entrada al polling se reabra.
-        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-worktree-gone-fixed") else {
+        // Lo que pasaba, MEDIDO por ese camino: la barra decia `RM-9 started ·
+        // worktree created · pane opened`, el worktree existia de verdad, y CERO
+        // lecturas de review cinco ciclos despues. La causa es que el camino de
+        // exito hacia `clear_published`, y `published` es LA PUERTA DE ENTRADA al
+        // polling: no lo "reanudaba", lo hacia dejar de existir para esa story. Y
+        // la tarjeta quedaba SIN NINGUNA MARCA, o sea que se perdia hasta el
+        // rastro durable que decia la verdad.
+        let Some((pane_id, session)) = disposable_pane("resume-poll") else {
             return;
         };
         let (base, _seen) = a_jira_that_reviews_and_reopens();
-        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-commented");
-        let worktree = a
-            .store
-            .published_stories()
-            .into_iter()
-            .find(|(k, _)| k == "RM-9")
-            .map(|(_, pr)| PathBuf::from(pr.worktree_path))
-            .expect("la story esta publicada");
+        let Some((mut a, worktree, repo)) =
+            published_with_a_sibling_worktree(&base, "e2e-press-s-resumes", "gh-review-commented")
+        else {
+            kill_session(&session);
+            return;
+        };
+        // El pane de la asignacion se reutiliza en vez de abrirse: sin esto el
+        // arranque partiria una ventana de la sesion del usuario.
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: pane_id.clone(),
+                worktree_path: worktree.to_string_lossy().into_owned(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+
+        // TODO LO QUE SE OBSERVA VA A VARIABLES Y NO A ASERCIONES TODAVIA: este
+        // test tiene una sesion de tmux viva, y una asercion roja cortaria aqui
+        // dejandola colgada en la maquina del usuario. Se mide primero, se limpia,
+        // y se afirma despues — que es el mismo orden que ya siguen los demas
+        // tests que abren un pane.
+        let ran_healthy = a.poll_reviews();
+        let reads_healthy = review_reads(&repo);
 
         // SE BORRA EL WORKTREE y el polling se para.
-        std::fs::remove_dir_all(&worktree).expect("el worktree es del test");
-        assert!(a.poll_reviews(), "el ciclo del fallo");
+        let deleted = std::fs::remove_dir_all(&worktree).is_ok();
+        let ran_failing = a.poll_reviews();
+        let stopped_before_fixing = a.store.polling_stopped("RM-9");
+        let reads_stopped = review_reads(&repo);
+        let ran_again = a.poll_reviews();
+        let reads_while_stopped = review_reads(&repo);
+
+        // Y AHORA SE PULSA `s`, POR EL CAMINO REAL.
+        let shown = press_s(&mut a);
+        kill_session(&session);
+
+        // SONDAS DE CONTROL: antes de nada el polling FUNCIONABA y con el `gh`
+        // falso. Sin esto, un ckan que no polleara nunca pasaria todo lo de abajo.
+        assert!(ran_healthy && ran_failing && ran_again, "los ciclos corren");
         assert!(
-            a.store.polling_stopped("RM-9"),
-            "sonda: el polling tiene que estar parado antes de arreglarlo: {}",
+            reads_healthy > 0,
+            "sonda: ckan tiene que estar usando el gh de mentira: {:?}",
+            gh_log(&repo)
+        );
+        assert!(deleted, "el worktree lo creo el test y tiene que poder borrarlo");
+        assert!(
+            stopped_before_fixing,
+            "sonda: parado antes de arreglarlo: {}",
             a.status
         );
-        let reads_while_stopped = review_reads(&repo);
-        assert!(a.poll_reviews(), "otro ciclo");
         assert_eq!(
-            review_reads(&repo),
-            reads_while_stopped,
+            reads_while_stopped, reads_stopped,
             "sonda: parado de verdad, no se pregunta"
         );
 
-        // Y AHORA SE SIGUE LA INSTRUCCION. Arrancar la story recrea el worktree y
-        // acaba republicando; lo que aqui se ejercita es el efecto de esa
-        // republicacion sobre el store, que es donde vive la retirada.
-        //
-        // LA OTRA MITAD DE LA INSTRUCCION —que `worktree::ensure_for_key` sepa de
-        // verdad rehacer un worktree BORRADO A MANO— se mide aparte, en
-        // `worktree::tests::a_worktree_the_user_deleted_by_hand_is_rebuilt_and_
-        // not_announced_as_reused`, y hace falta que este ahi y no aqui: en este
-        // fixture el worktree publicado ES el repo, asi que borrarlo se lleva el
-        // `.git` por delante y no queda desde donde llamar a git. Alli si hay
-        // repo principal y worktree hermano, que es la forma real. Y esa mitad
-        // era justo donde vivia el defecto: un `rm -rf` deja el worktree
-        // REGISTRADO en git, `ensure_for_key` devolvia `reused: true` sobre una
-        // ruta que no existe y `worktree add` se negaba con `missing but already
-        // registered`.
-        std::fs::create_dir_all(&worktree).expect("el temporal es nuestro");
-        a.store
-            .set_published("RM-9", &worktree.to_string_lossy(), "feat/rm-9");
-
-        // 1. LA MARCA SE VA, y no hace falta acordarse: cuelga de `set_published`.
-        assert!(
-            !a.store.polling_stopped("RM-9"),
-            "republicar es el hecho que hace que el aviso deje de ser cierto"
+        let shown = shown.expect("pulsar s tiene que abrir la confirmacion");
+        // 0. LO QUE EL USUARIO LEYO ANTES DE ACEPTAR: que el PR se conserva. Es la
+        //    otra mitad de M3 y aqui es el caso que NO pierde nada.
+        assert_eq!(
+            shown.pr_effect,
+            PrEffect::Resumed,
+            "sobre una story parada, `s` conserva el Pull Request y hay que decirlo"
         );
-        // 2. Y EL POLLING VUELVE, medido por el EFECTO.
-        assert!(a.poll_reviews(), "el ciclo de despues");
+
+        // 1. EL WORKTREE VUELVE A ESTAR, y usable: no basta con que exista.
         assert!(
-            review_reads(&repo) > reads_while_stopped,
+            crate::worktree::is_usable(&worktree),
+            "s tiene que rehacer el worktree: {}",
+            a.status
+        );
+        // 2. LA MARCA DE PUBLICADA SE CONSERVA. Es la puerta de entrada al
+        //    polling: sin ella lo de abajo no puede ocurrir por mucho que el
+        //    worktree este.
+        assert!(
+            a.store.is_published("RM-9"),
+            "no hay trabajo nuevo que sustituya al PR: solo faltaba un directorio: {}",
+            a.status
+        );
+        // 3. Y EL POLLING VUELVE, MEDIDO POR EL EFECTO: hay invocaciones nuevas a
+        //    `gh`. Mirar el campo no vale — el campo se puede limpiar sin que la
+        //    puerta de entrada se reabra, que es exactamente lo que pasaba.
+        assert!(a.poll_reviews(), "el ciclo de despues de la tecla");
+        assert!(
+            review_reads(&repo) > reads_stopped,
             "seguir la instruccion tiene que devolver el polling: {:?}",
             gh_log(&repo)
+        );
+        // 4. Y LA MARCA SE RETIRA, en memoria y EN DISCO: al reabrir ckan la
+        //    tarjeta no puede seguir diciendo `⚑ polling stopped`.
+        assert!(!a.store.polling_stopped("RM-9"), "en memoria");
+        assert!(
+            !Store::load(a.state()).polling_stopped("RM-9"),
+            "y en disco, que es lo que sobrevive a cerrar ckan"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_worktree_put_back_resumes_the_polling_with_no_key_at_all() {
+        // EL MAYOR M2: la marca se quedaba PEGADA aunque el worktree volviera. El
+        // filtro miraba SOLO el flag y no volvia a mirar el disco nunca, y el
+        // comentario de al lado afirmaba un invariante —"su worktree no existe"—
+        // que dejaba de ser cierto en cuanto el usuario restauraba el directorio,
+        // que es el camino MAS natural: la propia ayuda presenta el worktree como
+        // lo reversible frente a una transicion de Jira.
+        //
+        // MEDIDO antes de esto, con el worktree PRESENTE en disco: la tarjeta
+        // seguia con `⚑ polling stopped`, cero `pr view` en dos ciclos, y la barra
+        // al reiniciar ya no llevaba la instruccion. La unica salida era `s`, que
+        // es DESTRUCTIVA para quien solo queria recuperar el polling: tiraba el PR
+        // registrado y la marca de agua.
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let Some((mut a, worktree, repo)) = published_with_a_sibling_worktree(
+            &base,
+            "e2e-worktree-restored",
+            "gh-review-commented",
+        ) else {
+            return;
+        };
+
+        // Se para el polling borrando el worktree.
+        std::fs::remove_dir_all(&worktree).expect("el worktree lo creo el test");
+        assert!(a.poll_reviews(), "el ciclo del fallo");
+        assert!(
+            a.store.polling_stopped("RM-9"),
+            "sonda: parado antes de restaurar: {}",
+            a.status
+        );
+        let reads_stopped = review_reads(&repo);
+
+        // Y AHORA SE RESTAURA EL WORKTREE A MANO, sin tocar ninguna tecla de ckan:
+        // es lo que hace el usuario que solo quiere su polling de vuelta.
+        //
+        // El `prune` va delante porque un `rm -rf` deja el worktree REGISTRADO en
+        // git y `add` se niega (`missing but already registered`). Es lo mismo que
+        // hace `ensure_for_key`, y aqui es del fixture: el test restaura a mano
+        // porque lo que mide es que ckan lo NOTE, no que sepa rehacerlo.
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        assert!(git(&["worktree", "prune"]), "el registro se limpia");
+        assert!(
+            git(&[
+                "worktree",
+                "add",
+                "-q",
+                &worktree.to_string_lossy(),
+                "feat/rm-9",
+            ]),
+            "el test tiene que poder restaurarlo"
+        );
+        assert!(
+            crate::worktree::is_usable(&worktree),
+            "sonda: restaurado de verdad"
+        );
+
+        // 1. EL POLLING VUELVE SOLO, medido por el EFECTO y sin pulsar nada.
+        assert!(a.poll_reviews(), "el ciclo de despues");
+        assert!(
+            review_reads(&repo) > reads_stopped,
+            "el hecho que motivo el aviso dejo de ser cierto: el polling vuelve: {:?}",
+            gh_log(&repo)
+        );
+        // 2. Y LA MARCA SE RETIRA. Un aviso que miente es peor que ningun aviso:
+        //    `worktree gone` sobre un worktree que esta ahi.
+        assert!(!a.store.polling_stopped("RM-9"), "en memoria");
+        assert!(
+            !Store::load(a.state()).polling_stopped("RM-9"),
+            "y en disco: sin esto, al reabrir ckan la tarjeta volveria a mentir"
+        );
+        // 3. SIN COSTE: el Pull Request registrado y la marca de agua siguen, que
+        //    es justo lo que `s` se llevaba por delante.
+        assert!(
+            a.store.is_published("RM-9"),
+            "recuperar el polling no puede costar el PR"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_worktree_still_missing_keeps_the_mark_and_the_polling_stopped() {
+        // LA SONDA DE CONTROL de la de arriba, y es obligatoria: una prueba de que
+        // "la marca se retira cuando el worktree vuelve" no distingue por si sola
+        // ese comportamiento de "la marca no se pone nunca" o de "se retira
+        // siempre". Aqui el worktree SIGUE BORRADO y todo tiene que quedarse como
+        // estaba.
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let Some((mut a, worktree, repo)) =
+            published_with_a_sibling_worktree(&base, "e2e-still-missing", "gh-review-commented")
+        else {
+            return;
+        };
+
+        std::fs::remove_dir_all(&worktree).expect("el worktree lo creo el test");
+        assert!(a.poll_reviews(), "el ciclo del fallo");
+        assert!(a.store.polling_stopped("RM-9"), "sonda: parado");
+        let reads_stopped = review_reads(&repo);
+        let status_after_notice = a.status.clone();
+
+        // TRES ciclos mas SIN restaurar nada.
+        for i in 0..3 {
+            assert!(a.poll_reviews(), "el ciclo {}", i);
+        }
+
+        assert!(
+            a.store.polling_stopped("RM-9"),
+            "el hecho que motivo el aviso SIGUE siendo cierto: la marca se queda"
+        );
+        assert!(
+            Store::load(a.state()).polling_stopped("RM-9"),
+            "y en disco tambien"
+        );
+        assert_eq!(
+            review_reads(&repo),
+            reads_stopped,
+            "ni un proceso `gh` mas: {:?}",
+            gh_log(&repo)
+        );
+        assert_eq!(
+            a.status, status_after_notice,
+            "y el aviso se da UNA vez, no en cada ciclo"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_hollow_directory_stops_the_polling_just_like_a_deleted_one() {
+        // EL MAYOR M1: el directorio que EXISTE pero ya no es un worktree. Pasa
+        // cuando el usuario borra el CONTENIDO en vez de la carpeta, cuando se
+        // desmonta el disco (el mountpoint queda como directorio vacio) o cuando
+        // un `rm -rf` se interrumpe.
+        //
+        // Y NO ENTRA POR LA PUERTA DE `spawn_error`: MEDIDO, `gh` ARRANCA
+        // perfectamente dentro del hueco —el binario existe y el `cwd` es
+        // valido— y falla por STDERR, asi que caia en el brazo generico de
+        // `review_one` que se traga el error a proposito. Resultado: un proceso
+        // `gh` por ciclo que falla siempre, en silencio, indefinidamente, con la
+        // tarjeta afirmando `⇧ PR open`. Es B1 reabierto por la otra puerta.
+        //
+        // La raiz: la EXISTENCIA se decidia por `is_dir()` y la VALIDEZ se le
+        // preguntaba al registro de git, dos fuentes que pueden discrepar. La
+        // pregunta que faltaba —si el directorio sigue siendo un worktree
+        // USABLE— la contesta ahora `worktree::is_usable`.
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let Some((mut a, worktree, repo)) =
+            published_with_a_sibling_worktree(&base, "e2e-hollow-dir", "gh-review-commented")
+        else {
+            return;
+        };
+
+        // SONDA DE CONTROL: con el worktree sano el polling pregunta.
+        assert!(a.poll_reviews(), "el ciclo sano");
+        let reads_healthy = review_reads(&repo);
+        assert!(
+            reads_healthy > 0,
+            "sonda: el polling funciona antes de vaciar nada: {:?}",
+            gh_log(&repo)
+        );
+
+        // SE VACIA EL DIRECTORIO, que SIGUE EXISTIENDO. Es `rm -rf wt/* wt/.git`.
+        for entry in std::fs::read_dir(&worktree).expect("el worktree es del test") {
+            let path = entry.expect("entrada legible").path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        // SONDA DEL FIXTURE: el hueco es el que dice ser. Si esto no se cumpliera,
+        // lo de abajo estaria midiendo un worktree borrado y no un hueco.
+        assert!(worktree.is_dir(), "la carpeta SIGUE ahi");
+        assert!(!worktree.join(".git").exists(), "y sin `.git` dentro");
+        assert!(
+            !crate::worktree::is_usable(&worktree),
+            "y git no puede trabajar ahi"
+        );
+
+        assert!(a.poll_reviews(), "el ciclo del hueco");
+
+        // 1. SE DICE, con la tecla, igual que el borrado entero: es la misma clase
+        //    y tiene que entrar por la misma puerta.
+        assert!(
+            a.status.contains("polling stopped") && a.status.contains("press s"),
+            "un hueco no se puede tragar en silencio: {}",
+            a.status
+        );
+        assert!(a.status.contains("RM-9"), "y dice de que story habla: {}", a.status);
+        // 2. RASTRO DURABLE EN DISCO.
+        assert!(
+            Store::load(a.state()).polling_stopped("RM-9"),
+            "el rastro tiene que sobrevivir a cerrar ckan"
+        );
+        // 3. Y SE PARA DE VERDAD: ni un proceso mas. Antes era uno por ciclo, para
+        //    siempre.
+        let reads_stopped = review_reads(&repo);
+        for i in 0..3 {
+            assert!(a.poll_reviews(), "el ciclo {}", i);
+        }
+        assert_eq!(
+            review_reads(&repo),
+            reads_stopped,
+            "un `gh` por ciclo que falla siempre es el descarte silencioso con otro \
+             nombre: {:?}",
+            gh_log(&repo)
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn pressing_s_on_a_healthy_story_says_it_will_abandon_the_pull_request() {
+        // EL MAYOR M3: `s` sobre una story SANA mata su polling y suelta un Pull
+        // Request que sigue abierto en GitHub, y el dialogo de confirmacion no lo
+        // mencionaba. Ese dialogo SI avisa de matices menores —`(existing
+        // worktree, not feat/rm-9)`, `description none`, `(truncated)`, `stays in
+        // In Progress`—, cada uno justificado con "hay que saberlo ANTES de
+        // aceptar": el efecto de MAYOR consecuencia del comando era el unico que
+        // pasaba en silencio.
+        //
+        // El caso frecuente: el lunes por la mañana, varias tarjetas, panes
+        // cerrados, el usuario no recuerda cual estaba parada y la ayuda le acaba
+        // de decir que `s` arregla el polling. Pulsarlo sobre la equivocada rompe
+        // la unica que funcionaba.
+        //
+        // Se mide sobre el `Start` que la confirmacion recibe —el dato que decide
+        // lo que se pinta— y el DIBUJO a 80x24 lo mide `ui::tests`.
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let Some((mut a, worktree, repo)) =
+            published_with_a_sibling_worktree(&base, "e2e-s-on-healthy", "gh-review-commented")
+        else {
+            return;
+        };
+
+        // SONDA DE CONTROL: la story esta SANA — publicada, worktree en su sitio y
+        // polling vivo. Sin esto, lo de abajo no distinguiria esta poblacion de la
+        // otra.
+        assert!(a.poll_reviews(), "el ciclo sano");
+        assert!(review_reads(&repo) > 0, "sonda: se pregunta: {:?}", gh_log(&repo));
+        assert!(a.store.is_published("RM-9"), "sonda: publicada");
+        assert!(!a.store.polling_stopped("RM-9"), "sonda: y no esta parada");
+        assert!(crate::worktree::is_usable(&worktree), "sonda: worktree sano");
+
+        a.start_selected();
+        let Mode::StartConfirm(s) = &a.mode else {
+            panic!("pulsar s tiene que abrir la confirmacion: {}", a.status);
+        };
+        assert_eq!(
+            s.pr_effect,
+            PrEffect::Dropped,
+            "abandonar un PR abierto y dejar de vigilarlo hay que avisarlo ANTES de \
+             aceptar, con el mismo criterio que los matices que ya se avisan"
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
@@ -9759,23 +10453,84 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
-    fn the_polling_stopped_notice_fits_the_bar_with_the_widest_key() {
+    fn the_polling_stopped_notice_fits_the_bar_with_any_key_at_all() {
         // LA BARRA NO HACE WRAP: lo que no cabe se DESCARTA, y lo que se caeria
-        // por el borde es justo la instruccion, que va al final. Se mide con
-        // `PROJECT-1234`, que es la clave mas ancha de los datos del usuario — un
-        // dato medido con `RM-9` no es un dato universal.
-        let widest = polling_stopped_summary("PROJECT-1234");
-        assert!(
-            widest.chars().count() <= STATUS_COLS,
-            "{} columnas: {}",
-            widest.chars().count(),
-            widest
+        // por el borde es justo la instruccion, que va al final.
+        //
+        // EL DEFECTO M4: el doc decia "MEDIDO con `PROJECT-1234`, la clave mas
+        // ancha DEL USUARIO" y trataba ese dato como si fuera el peor caso
+        // POSIBLE. Con una clave de 17+ el mensaje anterior media 83 columnas para
+        // 78, y lo que se perdia era `again` MAS la leyenda de teclas entera,
+        // dejando "press s to start it" — gramaticalmente incompleta, que se lee
+        // como OTRA instruccion. Un recorte asi es peor que uno que corta por el
+        // final.
+        //
+        // Por eso este test ya no mide UNA clave sino la CLASE: las del usuario,
+        // una que se pasa de largo, y una que no es ASCII.
+        for key in [
+            "RM-9",
+            "PROJECT-1234",
+            "INFRAESTRUCTURA-98765",
+            "PROYECTO-ÑOÑO-1234567890",
+        ] {
+            let msg = polling_stopped_summary(key);
+            assert!(
+                msg.chars().count() <= STATUS_COLS,
+                "{} columnas con {}: {}",
+                msg.chars().count(),
+                key,
+                msg
+            );
+            // LA FRASE ENTERA sobrevive a la medida, sea cual sea la clave: es lo
+            // unico accionable que la linea lleva, y media instruccion obliga a ir
+            // a la ayuda.
+            assert!(
+                msg.ends_with("· polling stopped · no worktree · restore it or press s"),
+                "la instruccion no se recorta nunca: {}",
+                msg
+            );
+        }
+        // Las claves que CABEN salen enteras y sin marca de recorte.
+        for key in ["RM-9", "PROJECT-1234", "INFRAESTRUCTURA-98765"] {
+            let msg = polling_stopped_summary(key);
+            assert!(msg.starts_with(key), "sale entera: {}", msg);
+            assert!(!msg.contains('…'), "y sin marca de recorte: {}", msg);
+        }
+        // Y la que NO cabe se recorta POR LA CLAVE, con `…`: un recuento sin
+        // instruccion no dice que hacer, mientras que una clave marcada sigue
+        // senalando la tarjeta, que es donde esta el rastro durable. Sin la marca
+        // se leeria como la clave de OTRA story.
+        let huge = polling_stopped_summary(&"A".repeat(40));
+        assert!(huge.chars().count() <= STATUS_COLS, "{}", huge);
+        assert!(huge.contains('…'), "un recorte sin marcar miente: {}", huge);
+        // EL DESCUENTO DE BYTES A COLUMNAS, medido contra la frase de verdad: si
+        // alguien cambia el texto y le mete o le quita un `·`, la constante deja
+        // de ser cierta y el presupuesto se descuadra en silencio. Una premisa
+        // medible se MIDE.
+        assert_eq!(
+            POLLING_STOPPED_TAIL.len() - POLLING_STOPPED_TAIL.chars().count(),
+            POLLING_STOPPED_DOTS,
+            "los bytes de mas de la parte fija: {:?}",
+            POLLING_STOPPED_TAIL
         );
-        // LA TECLA LITERAL sobrevive a la medida: es lo unico accionable que la
-        // linea lleva.
-        assert!(widest.contains("press s"), "{}", widest);
-        // Y dice QUE PASO antes de que hacer, que es el reparto de siempre.
-        assert!(widest.starts_with("PROJECT-1234 · polling stopped"), "{}", widest);
+        assert_eq!(
+            POLLING_STOPPED_TAIL.chars().count() + POLLING_STOPPED_KEY,
+            STATUS_COLS,
+            "el presupuesto y la parte fija tienen que sumar la barra entera"
+        );
+        // EL UMBRAL, dicho y medido: 22 es la clave mas ancha que sale entera y
+        // 23 ya se recorta. Sin las dos mitades, la constante podria valer
+        // cualquier cosa y el test pasaria igual.
+        assert!(
+            !polling_stopped_summary(&"A".repeat(POLLING_STOPPED_KEY)).contains('…'),
+            "{} caracteres caben enteros",
+            POLLING_STOPPED_KEY
+        );
+        assert!(
+            polling_stopped_summary(&"A".repeat(POLLING_STOPPED_KEY + 1)).contains('…'),
+            "y {} ya no",
+            POLLING_STOPPED_KEY + 1
+        );
     }
 
     #[test]
@@ -10341,9 +11096,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         for _ in 0..5 {
             a.poll_reviews();
         }
+        let scan = a.stories_awaiting_review();
         assert!(
-            a.stories_awaiting_review().is_empty(),
-            "sin Jira no hay ninguna story que pollear"
+            scan.waiting.is_empty() && scan.stopped.is_empty() && !scan.wrote,
+            "sin Jira no hay ninguna story que pollear, ni que parar, ni nada que \
+             escribir"
         );
     }
 

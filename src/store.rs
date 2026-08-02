@@ -753,6 +753,28 @@ impl Store {
         true
     }
 
+    /// Retira el aviso de polling parado, y dice SI HABIA ALGO QUE RETIRAR.
+    ///
+    /// Existe aparte de `clear_reviews` —que se lo lleva junto a las demas
+    /// marcas— porque el hecho que lo retira es OTRO: aquella la llama republicar,
+    /// y esta la llama el polling al encontrar el worktree otra vez en su sitio.
+    /// Son dos poblaciones distintas y meterlas en la misma llamada pondria a este
+    /// camino a borrar tambien la marca de agua y el veredicto del review, que
+    /// aqui siguen siendo ciertos: el worktree ha vuelto, el review no ha
+    /// cambiado.
+    ///
+    /// Devuelve si retiro algo por lo mismo que `stop_polling` devuelve si anoto:
+    /// quien llama tiene que saber si hay que guardar, y `polling_stopped` es un
+    /// estado que decide si algo se vuelve a procesar, asi que tiene que llegar al
+    /// disco.
+    pub fn clear_polling_stopped(&mut self, story_key: &str) -> bool {
+        if !self.polling_stopped(story_key) {
+            return false;
+        }
+        self.polling_stopped.retain(|k| k != story_key);
+        true
+    }
+
     /// Deja lane_order como una permutacion valida de 0..N_LANES.
     ///
     /// Un fichero editado a mano o de otra version podria traer duplicados,

@@ -170,6 +170,46 @@ pub fn branch_preview(repo: &Path, path: &Path, nominal: &str) -> String {
     }
 }
 
+/// Si en esa ruta hay un worktree que git puede USAR de verdad.
+///
+/// Es la pregunta que ni `is_dir()` ni el registro de git contestan por separado,
+/// y por eso existe: decidir la EXISTENCIA por una fuente y la VALIDEZ por otra
+/// las hace discrepar. MEDIDO con `rm -rf wt/* wt/.git`, que es lo que deja un
+/// borrado del CONTENIDO, un disco desmontado (el mountpoint queda como
+/// directorio vacio) o un `rm -rf` interrumpido:
+///
+///   `is_dir()`                      -> true
+///   `wt/.git`                       -> no existe
+///   `worktree list --porcelain`     -> SIGUE registrando wt, con `prunable`
+///   `git status` dentro             -> fatal: not a git repository
+///   `gh` dentro                     -> ARRANCA (rc=0 con `--version`) y falla por stderr
+///
+/// O sea que el hueco no lo ve nadie: el spawn no falla —el binario existe y el
+/// `cwd` es valido— asi que no pasa por `spawn_error`, y `is_dir()` dice que si.
+/// Sin esta pregunta, el polling lanzaba un `gh` por ciclo que falla siempre, en
+/// silencio y para siempre, con la tarjeta afirmando `⇧ PR open`.
+///
+/// Se pregunta con `rev-parse --git-dir` DENTRO de la ruta y no leyendo la linea
+/// `prunable` del porcelain del repo, y la diferencia es medible: hay un segundo
+/// hueco —`.git` presente pero apuntando a un gitdir que ya no esta, lo que deja
+/// un `rm -rf .git/worktrees/<n>` en el repo principal— en el que git BORRA la
+/// entrada del porcelain entera, asi que no hay `prunable` que leer y el
+/// registro simplemente calla. Preguntar desde dentro cubre los dos huecos con
+/// una sola pregunta, y ademas no necesita saber cual es el repo principal: el
+/// polling solo tiene la ruta del worktree.
+///
+/// Un fallo de git —no esta instalado— devuelve `false`: sin git no hay worktree
+/// utilizable, que es exactamente lo que esta funcion contesta.
+pub fn is_usable(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    // `-C <ruta>` y no `--git-dir`: lo que se pregunta es si git, ENTRANDO ahi,
+    // encuentra un repositorio. Un codigo distinto de cero es la RESPUESTA "no",
+    // no un fallo, y por eso se mira el estado en vez de usar `run`.
+    status_ok(path, &["rev-parse", "--git-dir"]).unwrap_or(false)
+}
+
 /// Crea el worktree de una story, o devuelve el que ya hubiera.
 ///
 /// Reutilizar es deliberado y no un atajo: es el caso de RETOMAR una story que
@@ -200,10 +240,17 @@ pub fn ensure_for_key(repo: &Path, key: &str) -> Result<Worktree, WorktreeError>
     // `cd` a un directorio borrado y el polling de reviews no volvia nunca.
     //
     // Y ese borrado es el caso NORMAL, no uno raro: publicar es lo ultimo que hace
-    // la sesion, la ayuda sugiere borrar el worktree, y desde T13 ckan le dice al
-    // usuario `press s to start it again` justo cuando se lo han borrado. Una
-    // instruccion que no funciona es peor que ninguna instruccion.
-    if path.is_dir() {
+    // la sesion, la ayuda sugiere borrar el worktree, y ckan le ofrece al usuario
+    // `press s` para rehacerlo justo cuando se lo han borrado. Una instruccion que
+    // no funciona es peor que ninguna instruccion.
+    //
+    // Y la existencia no basta: tiene que ser un worktree USABLE (`is_usable`).
+    // Un directorio VACIADO —`rm -rf wt/* wt/.git`, o un disco desmontado— pasa
+    // el `is_dir()` y sigue REGISTRADO en git, asi que esto devolvia `reused:
+    // true` sobre un hueco desde el que ni git ni `gh` pueden trabajar: la misma
+    // avería que el borrado entero, entrando por la otra puerta. Con la
+    // comprobacion, `press s` lo rehace igual que rehace el borrado.
+    if path.is_dir() && is_usable(&path) {
         if let Some(real) = worktree_branch(repo, &path)? {
             return Ok(Worktree {
                 path,
@@ -212,8 +259,25 @@ pub fn ensure_for_key(repo: &Path, key: &str) -> Result<Worktree, WorktreeError>
                 branch_created: false,
             });
         }
-        // Existe en disco pero git no lo conoce: no es nuestro y no se toca.
+        // Existe en disco, git funciona ahi, pero no es un worktree que este
+        // registro conozca: no es nuestro y no se toca.
         return Err(WorktreeError::PathOccupied { path });
+    }
+    // Un directorio que existe pero NO es un worktree usable hay que quitarlo de
+    // en medio para poder rehacerlo: `worktree add` se niega si la ruta esta
+    // ocupada. Se retira SOLO SI ESTA VACIO, con `remove_dir`, que falla si no lo
+    // esta — y esa es toda la salvaguarda: el hueco tipico (un `rm -rf` del
+    // contenido, un disco desmontado) es un directorio vacio, mientras que uno
+    // con ficheros dentro guarda algo del usuario que ckan no ha creado y que
+    // NUNCA borra. Ese caso cae al `PathOccupied` de abajo, que dice que hacer.
+    //
+    // Su fallo no aborta a proposito: si no se pudo retirar, `worktree add` dira
+    // que la ruta sigue ocupada, con el mensaje de git y no con uno inventado.
+    if path.is_dir() {
+        let _ = std::fs::remove_dir(&path);
+        if path.exists() {
+            return Err(WorktreeError::PathOccupied { path });
+        }
     }
     // Lo que hay en la ruta y NO es un directorio tambien esta ocupandola, y se
     // dice con las MISMAS palabras: `PathOccupied` explica que hacer ("move it
@@ -845,11 +909,11 @@ mod tests {
 
     #[test]
     fn a_worktree_the_user_deleted_by_hand_is_rebuilt_and_not_announced_as_reused() {
-        // LA INSTRUCCION DE B1, MEDIDA. Desde T13 ckan le dice al usuario `press s
-        // to start it again` cuando le borran el worktree de una story publicada,
-        // y la ayuda promete que eso "recreates the worktree and the polling
-        // resumes". Una instruccion que no funciona es peor que ninguna
-        // instruccion, asi que hay que ejecutarla contra git DE VERDAD.
+        // LA INSTRUCCION DE B1, MEDIDA. ckan le ofrece al usuario `restore it or
+        // press s` cuando le borran el worktree de una story publicada, y la ayuda
+        // promete que `s` "rebuilds the worktree for you". Una instruccion que no
+        // funciona es peor que ninguna instruccion, asi que hay que ejecutarla
+        // contra git DE VERDAD.
         //
         // Y no funcionaba. Un `rm -rf` deja el worktree REGISTRADO en git —sigue
         // saliendo en `worktree list --porcelain`, con una linea `prunable`— asi
@@ -910,6 +974,116 @@ mod tests {
         );
 
         let _ = remove(&repo, &again);
+    }
+
+    #[test]
+    fn a_hollowed_out_worktree_is_rebuilt_and_never_announced_as_reused() {
+        // EL MAYOR M1, CONTRA GIT DE VERDAD. La clase que el test de arriba NO
+        // cubre: alli se borra el directorio ENTERO, y aqui se borra solo su
+        // CONTENIDO. Pasa cuando el usuario vacia la carpeta en vez de quitarla,
+        // cuando se desmonta el disco —el mountpoint queda como directorio
+        // vacio— o cuando un `rm -rf` se interrumpe.
+        //
+        // Lo que pasaba, MEDIDO: `is_dir()` decia `true`, `worktree list
+        // --porcelain` SEGUIA registrandolo (con una linea `prunable` que nadie
+        // leia) y `ensure_for_key` contestaba `reused: true` sobre un hueco desde
+        // el que `git status` responde `fatal: not a git repository`. `press s`
+        // no rescataba nada: devolvia la misma ruta inservible.
+        let repo = scratch_repo("wt-hollowed-out");
+        let Ok(first) = ensure_for_key(&repo, "RM-9") else {
+            return;
+        };
+        assert!(first.path.is_dir(), "sonda: {}", first.path.display());
+        assert!(is_usable(&first.path), "sonda: y usable antes de vaciarlo");
+
+        // SE VACIA, dejando la carpeta. Es `rm -rf wt/* wt/.git`.
+        let Ok(entries) = std::fs::read_dir(&first.path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        // SONDA DEL FIXTURE: el hueco es el que dice ser, y las dos fuentes
+        // DISCREPAN — que es justo la raiz del defecto.
+        assert!(first.path.is_dir(), "la carpeta SIGUE ahi");
+        assert!(!first.path.join(".git").exists(), "y sin `.git`");
+        assert!(
+            worktree_branch(&repo, &first.path).ok().flatten().is_some(),
+            "git SIGUE registrandolo: es la fuente que discrepa del disco"
+        );
+        assert!(!is_usable(&first.path), "y ya no es un worktree usable");
+
+        // SE SIGUE LA INSTRUCCION.
+        let again = match ensure_for_key(&repo, "RM-9") {
+            Ok(w) => w,
+            Err(e) => panic!("`s` tiene que poder rehacerlo: {}", e),
+        };
+        assert_eq!(again.path, first.path, "en la misma ruta");
+        assert!(
+            is_usable(&again.path),
+            "y usable de verdad, no solo existiendo: {}",
+            again.path.display()
+        );
+        assert_eq!(
+            worktree_branch(&repo, &again.path).ok().flatten(),
+            Some("feat/rm-9".to_string()),
+            "un worktree de git, en su rama"
+        );
+        // Y NO SE ANUNCIA COMO REUTILIZADO: no se reutilizo nada. Es el campo del
+        // que sale lo que la barra le dice al usuario, y un nombre no puede
+        // mentir sobre su efecto.
+        assert!(
+            !again.reused,
+            "un hueco que hubo que rehacer no es un worktree reutilizado"
+        );
+
+        let _ = remove(&repo, &again);
+    }
+
+    #[test]
+    fn a_directory_with_someone_elses_files_is_never_deleted_to_make_room() {
+        // LA SONDA DE CONTROL del arreglo de arriba, por el lado que puede
+        // destruir. Rehacer un hueco implica quitarlo de en medio, y eso NO puede
+        // convertirse en un `rm -rf` de lo que haya: si el directorio lleva
+        // ficheros dentro, son del usuario y ckan no los ha creado.
+        //
+        // La salvaguarda es `remove_dir`, que falla si no esta vacio, y este test
+        // es lo que la mantiene: con un `remove_dir_all` el codigo compilaria
+        // igual y se llevaria el trabajo por delante en silencio.
+        let repo = scratch_repo("wt-not-empty-not-ours");
+        let Ok(main) = main_worktree(&repo) else {
+            return;
+        };
+        let path = path_for_slug(&main, &slug_for_key("RM-9"));
+        if std::fs::create_dir_all(&path).is_err() {
+            return;
+        }
+        let mine = path.join("cosas-del-usuario.txt");
+        if std::fs::write(&mine, "trabajo sin commitear").is_err() {
+            return;
+        }
+        // SONDA: no es un worktree usable, o sea que cae por el camino nuevo y no
+        // por el de reutilizar.
+        assert!(!is_usable(&path), "sonda: git no puede trabajar ahi");
+
+        match ensure_for_key(&repo, "RM-9") {
+            Err(WorktreeError::PathOccupied { path: p }) => assert_eq!(p, path),
+            other => panic!("lo que ocupa la ruta se dice con su mensaje: {:?}", other),
+        }
+        // Y LO QUE HABIA SIGUE AHI, con su contenido: es lo unico que este test
+        // existe para proteger.
+        assert_eq!(
+            std::fs::read_to_string(&mine).ok().as_deref(),
+            Some("trabajo sin commitear"),
+            "ckan NUNCA borra ficheros que no ha creado el"
+        );
+
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     #[test]

@@ -275,16 +275,20 @@ impl std::fmt::Display for GhError {
                 "cannot run gh: {}. Install the GitHub CLI and make sure it is on your PATH.",
                 source
             ),
-            // Instruccion propia y con LA TECLA LITERAL, que es el estandar de
-            // `RETRY`: lo que devuelve el worktree es volver a arrancar la story,
-            // y eso es `s`. Decir solo "the worktree is gone" describiria el
-            // sintoma y dejaria al usuario adivinando la secuencia.
+            // Instruccion propia y con LAS DOS SALIDAS, en el mismo orden y con
+            // las mismas palabras que el aviso de la barra
+            // (`app::polling_stopped_summary`): restaurar el directorio devuelve
+            // el polling solo, y `s` tambien vale y ademas lo reconstruye. Dos
+            // textos del mismo binario no pueden contradecirse sobre el mismo
+            // flujo, y decir solo "the worktree is gone" describiria el sintoma
+            // dejando al usuario adivinando la secuencia.
             //
             // La ruta va AL FINAL porque es el unico campo de longitud libre de
             // la linea: lo que ckan sabe y que hacer van delante y no se recortan.
+            // Y aqui SI va: es el dato que dice QUE directorio restaurar.
             GhError::WorktreeGone { dir } => write!(
                 f,
-                "the worktree is gone, so gh cannot run; press s to start the story again: {}",
+                "no worktree, so gh cannot run; restore it or press s to rebuild it: {}",
                 dir
             ),
             GhError::NotAuthenticated { detail } => write!(

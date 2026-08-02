@@ -1415,17 +1415,29 @@ const JIRA_HELP: &str = "\
    still reaches the card. Starting the story again with s,
    or pressing c on a live session, clears the marks and
    stops the polling; publishing again replaces them with
-   the pull request you just opened.
+   the pull request you just opened. The one exception is a
+   story whose polling already stopped: there s keeps the
+   pull request and puts the polling back, because nothing
+   is going to replace that PR — only a directory was
+   missing. The confirmation says which of the two you are
+   about to do before you accept.
 
    The WORKTREE is the one thing the polling cannot do
-   without: gh is asked from inside it. Remove it and the
-   card reads ⚑ polling stopped, ckan stops asking, and it
-   says so once in the bar. That is deliberate — a deleted
-   directory does not come back, so retrying every minute
-   in silence would be doing nothing. Press s to start the
-   story again: that recreates the worktree and the polling
-   resumes. A network failure is the opposite case and is
-   never announced: it retries on its own next cycle.
+   without: gh is asked from inside it. Remove it — or
+   empty it, which is the same to git — and the card reads
+   ⚑ polling stopped, ckan stops asking, and it says so
+   once in the bar. That is deliberate: asking from a
+   directory that is not there would be one failed gh per
+   minute, in silence, for ever.
+
+   Put the worktree back and the polling RESUMES ON ITS
+   OWN: every cycle looks at the disk again, so the mark
+   clears itself and no key is needed. Pressing s also
+   works and rebuilds the worktree for you, but it opens a
+   new session, which is more than you asked for if all you
+   wanted was the polling back. A network failure is the
+   opposite case and is never announced: it retries on its
+   own next cycle.
 
    The pane of a story is looked up in the registry ckan
    writes when it opens it, so it is exact. For panes you
@@ -1779,6 +1791,36 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
         }
     }
 
+    // EL PULL REQUEST, cuando lo hay. Es el efecto de mayor consecuencia del
+    // comando —soltar un PR abierto y dejar de vigilarlo— y era el unico que
+    // pasaba en silencio, mientras el cuadro si avisaba de matices menores como
+    // `(existing worktree, not feat/rm-9)` o `description none`. El caso que lo
+    // hace frecuente: varias tarjetas, panes cerrados, el usuario no recuerda cual
+    // estaba parada y la ayuda le acaba de decir que `s` arregla el polling —
+    // pulsarlo sobre la equivocada rompia justo la que funcionaba.
+    //
+    // La linea DICE QUE PASA CON EL, no solo que lo hay: "pull request open" a
+    // secas dejaria al usuario suponiendo cual de las dos cosas ocurre. Y las dos
+    // se dicen con el mismo peso —amarillo la que abandona, normal la que
+    // conserva— porque solo una de ellas se pierde algo.
+    match s.pr_effect {
+        crate::app::PrEffect::Dropped => lines.push(Line::from(vec![
+            label("pull request"),
+            Span::styled(
+                "stays open on GitHub, ckan stops watching it",
+                Style::default().fg(Color::Yellow),
+            ),
+        ])),
+        crate::app::PrEffect::Resumed => lines.push(Line::from(vec![
+            label("pull request"),
+            value("kept, and ckan starts watching it again".to_string()),
+        ])),
+        // Sin Pull Request no hay nada que decir: una story que nunca se publico
+        // tiene que ver exactamente el mismo cuadro que antes de que esto
+        // existiera, y anunciar lo que no hay es ruido.
+        crate::app::PrEffect::None => {}
+    }
+
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "A Claude session opens in a new pane, in that worktree. The focus stays here.",
@@ -2047,6 +2089,10 @@ mod tests {
             attachments: Vec::new(),
             description: description.into(),
             description_truncated: truncated,
+            // Estas confirmaciones miden la descripcion, no el Pull Request: sin
+            // PR registrado el cuadro queda como estaba antes de que la fila
+            // existiera, que es justo lo que esos tests dan por supuesto.
+            pr_effect: crate::app::PrEffect::None,
         }
     }
 
@@ -2070,6 +2116,53 @@ mod tests {
         assert!(screen.contains("none"), "{}", screen);
         // Y NO puede anunciar lineas que no hay.
         assert!(!screen.contains("lines"), "{}", screen);
+    }
+
+
+    #[test]
+    fn the_confirmation_warns_that_starting_abandons_an_open_pull_request() {
+        // EL MAYOR M3, EN PANTALLA y al tamaño del usuario. El efecto de mayor
+        // consecuencia de `s` —soltar un Pull Request abierto y dejar de
+        // vigilarlo— era el UNICO que pasaba en silencio, mientras el cuadro si
+        // avisaba de matices menores. Un texto que no se renderiza no existe.
+        let mut s = confirm_with("", false);
+        s.pr_effect = crate::app::PrEffect::Dropped;
+        let screen = render_start_confirm(&s, 80, 24);
+        assert!(screen.contains("pull request"), "{}", screen);
+        // Dice QUE LE PASA, no solo que lo hay: "pull request open" a secas
+        // dejaria al usuario suponiendo cual de las dos cosas ocurre.
+        assert!(
+            screen.contains("stays open") && screen.contains("stops watching"),
+            "tiene que decir que el PR se queda abierto y ckan deja de mirarlo: {}",
+            screen
+        );
+    }
+
+    #[test]
+    fn the_confirmation_says_when_starting_keeps_the_pull_request_instead() {
+        // LA SONDA DE CONTROL: son DOS poblaciones y el cuadro tiene que
+        // distinguirlas. Sobre una story cuyo polling se paro, `s` es justo lo que
+        // ckan le dijo que hiciera y NO abandona nada — anunciar ahi el aviso de
+        // arriba seria un aviso que miente, que es peor que ninguno.
+        let mut s = confirm_with("", false);
+        s.pr_effect = crate::app::PrEffect::Resumed;
+        let screen = render_start_confirm(&s, 80, 24);
+        assert!(screen.contains("pull request"), "{}", screen);
+        assert!(screen.contains("kept"), "{}", screen);
+        assert!(
+            !screen.contains("stops watching"),
+            "esta poblacion no pierde nada: {}",
+            screen
+        );
+    }
+
+    #[test]
+    fn a_story_with_no_pull_request_sees_exactly_the_box_it_saw_before() {
+        // La fila solo aparece cuando hay algo que decir: una story que nunca se
+        // publico tiene que ver el mismo cuadro que antes de que esto existiera, y
+        // anunciar lo que no hay es ruido.
+        let screen = render_start_confirm(&confirm_with("", false), 80, 24);
+        assert!(!screen.contains("pull request"), "{}", screen);
     }
 
     #[test]
