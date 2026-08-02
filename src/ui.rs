@@ -2114,6 +2114,62 @@ mod tests {
         crate::store::StateDir::at(std::env::temp_dir().join("ckan-ui-tests"))
     }
 
+    /// Un repo git DE VERDAD y con la ruta LARGA, para los tests que atraviesan
+    /// `start_selected`: ese camino comprueba que el repo lo sea, asi que un
+    /// directorio inventado corta antes de llegar a la confirmacion y el test
+    /// mediria el fixture en vez del cuadro. `None` si no hay git, para que la
+    /// suite siga corriendo donde no lo haya — como hacen los de `app.rs`.
+    /// Ademas deja un WORKTREE HERMANO en la ruta que `path_for_slug` calcula y
+    /// en una rama DISTINTA de la nominal: es lo que hace que la confirmacion
+    /// pinte la fila `(existing worktree, not ...)`, que es una de las que el peor
+    /// caso real necesita. Sin ella el cuadro sale una fila mas corto y el test
+    /// mediria un caso mas facil que el que el usuario tiene.
+    fn a_deep_scratch_repo(name: &str, slug: &str) -> Option<std::path::PathBuf> {
+        let root = std::env::temp_dir()
+            .join(format!("ckan-ui-repos-{}", std::process::id()))
+            .join(name)
+            .join("work/proyectos/muy/larga")
+            .join("revolucionmusic.com");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).ok()?;
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git(&root, &["init", "-q", "-b", "main"]) {
+            return None;
+        }
+        // Un commit: `git worktree add` necesita algo a lo que apuntar.
+        std::fs::write(root.join("README.md"), "hi").ok()?;
+        if !git(&root, &["config", "user.email", "t@t.t"])
+            || !git(&root, &["config", "user.name", "t"])
+            || !git(&root, &["add", "-A"])
+            || !git(&root, &["commit", "-qm", "init"])
+        {
+            return None;
+        }
+        let wt = crate::worktree::path_for_slug(&root, slug);
+        if !git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/otra-rama-distinta",
+                &wt.to_string_lossy(),
+            ],
+        ) {
+            return None;
+        }
+        Some(root)
+    }
+
     /// Lo que la pista ocupa EN COLUMNAS de terminal, que es la unidad en la que
     /// se mide la seccion. Contar caracteres coincide hoy porque el texto es
     /// ASCII mas `·`, pero traducirlo con un caracter CJK (2 columnas) dejaria
@@ -2328,6 +2384,122 @@ mod tests {
 
 
     #[test]
+    fn the_pull_request_warning_survives_the_path_that_really_produces_it() {
+        // M1 POR EL CAMINO QUE LO PRODUCE, no con el `Start` escrito a mano. Una
+        // sonda que construye el estado a mano prueba el DIBUJADO y no el camino:
+        // los demas tests de esta fila fabrican el `Start`, asi que si
+        // `start_selected` dejara de calcular `pr_effect` —o lo calculara mal— se
+        // quedarian todos verdes mientras el usuario no ve el aviso.
+        //
+        // Aqui la story sale de un tablero, la marca de publicada se pone en el
+        // store, se PULSA `s` de verdad y se pinta lo que la confirmacion enseno,
+        // a 80x24 y con el caso real: descripcion larga, tres adjuntos con un PDF,
+        // un summary largo, una ruta larga y un worktree ya existente en otra rama.
+        //
+        // Lo que mide es LA CADENA, no el margen de alto: por este camino el `card`
+        // sale del estado real de la story (una linea corta) en vez de la lista de
+        // tres estados destino, asi que el cuadro pide 9 filas y no las 11 del peor
+        // caso. El margen lo guarda
+        // `the_confirm_interior_is_what_the_layout_really_gives_at_80x24`, que
+        // dibuja el peor caso a un alto de sobra y cuenta lo que PIDE. Los dos hacen
+        // falta: aquel mide el presupuesto, este mide que el dato llegue.
+        use crate::app::Jira;
+        use crate::jira::{Attachment, Story};
+        use crate::jira_board::{JiraBoard, ProjectLane};
+        let attach = |name: &str, mime: &str| Attachment {
+            filename: name.into(),
+            mime_type: mime.into(),
+            size: 1000,
+            content_url: "https://x/attachment/content/1".into(),
+        };
+        let board = JiraBoard {
+            lanes: vec![ProjectLane::new(
+                "RM".into(),
+                "revolucionmusic".into(),
+                // `PROJECT-1234`, la clave mas ancha del usuario real.
+                vec![Story {
+                    key: "PROJECT-1234".into(),
+                    summary: "Arreglar el reproductor cuando cambia de pista".into(),
+                    status: "In Progress".into(),
+                    status_category: "indeterminate".into(),
+                    attachments: vec![
+                        attach("requisitos-del-reproductor.pdf", "application/pdf"),
+                        attach("shot.png", "image/png"),
+                        attach("otra.png", "image/png"),
+                    ],
+                    description: "linea\n".repeat(900),
+                    description_truncated: true,
+                }],
+            )],
+        };
+        let mut a = App::empty(scratch_state(), Source::Jira(Jira {
+            board,
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: "https://example.atlassian.net".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: std::collections::HashMap::new(),
+            mappings: Vec::new(),
+            assignments: crate::store::Assignments::default(),
+            gh: crate::github::Gh::unusable(),
+        }));
+        // El repo tiene que ser un git DE VERDAD: `start_selected` lo comprueba, y
+        // un directorio inventado corta el camino antes de la confirmacion — que
+        // es justo la trampa del fixture que ya ha caido seis veces. Con la ruta
+        // LARGA, que es la que hace que el valor se recorte.
+        let Some(repo) = a_deep_scratch_repo("m1-real-path", "project-1234") else {
+            return;
+        };
+        if let Source::Jira(j) = &mut a.source {
+            j.repos.insert("RM".to_string(), repo.clone());
+        }
+        // LA MARCA DE PUBLICADA: es lo que hace que `pr_effect` valga `Dropped`, o
+        // sea lo que tiene que acabar pintando la fila del Pull Request.
+        a.store.set_published(
+            "PROJECT-1234",
+            &repo.to_string_lossy(),
+            "feat/otra-rama-distinta",
+        );
+        a.col = Col::InProgress;
+        a.row = 0;
+        // SE PULSA LA TECLA. Si el usuario pulsa una tecla, el test pulsa la tecla.
+        a.start_selected();
+        let Mode::StartConfirm(s) = &a.mode else {
+            panic!("`s` no abrio la confirmacion: {:?}", a.status);
+        };
+        // SONDA DE CONTROL: si el camino no hubiera visto la marca de publicada,
+        // no habria fila que pintar y el assert de abajo pasaria por vacio.
+        assert!(
+            matches!(s.pr_effect, crate::app::PrEffect::Dropped),
+            "el camino no calculo el efecto sobre el Pull Request: {:?}",
+            s.pr_effect
+        );
+        // Y SONDA DE QUE EL CASO ES EL PEOR: la rama del worktree que ya existe
+        // tiene que salir DISTINTA de la nominal, que es la fila de mas que el
+        // peor caso trae. Sin esto el fixture seria mas facil que el del usuario y
+        // el test se creeria a salvo con un cuadro mas bajo.
+        assert_ne!(
+            s.branch, s.nominal_branch,
+            "el fixture no reprodujo la rama distinta: {:?}",
+            s.branch
+        );
+        let screen = render_start_confirm(s, 80, 24);
+        assert!(
+            screen.contains("pull request"),
+            "el aviso del Pull Request no llego a la pantalla por el camino real:\n{}",
+            screen
+        );
+        assert!(
+            screen.contains("stops watching it"),
+            "el aviso no dice QUE PASA con el:\n{}",
+            screen
+        );
+        // Y a 80x24 el peor caso CABE: nada se cae por abajo.
+        assert!(!screen.contains("cut off"), "no cabe a 80x24:\n{}", screen);
+    }
+
+    #[test]
     fn the_confirmation_warns_that_starting_abandons_an_open_pull_request() {
         // EL MAYOR M3, EN PANTALLA y al tamaño del usuario. El efecto de mayor
         // consecuencia de `s` —soltar un Pull Request abierto y dejar de
@@ -2534,12 +2706,68 @@ mod tests {
     }
 
     #[test]
+    fn the_box_keeps_its_frame_with_a_non_ascii_story() {
+        // PRUEBA CON DATOS QUE NO SEAN ASCII, y en el DIBUJADO y no solo en
+        // `clip_value`: un recorte por caracteres dejaria las filas mas anchas que
+        // el marco y el cuadro saldria roto en pantalla, que es un fallo que la
+        // prueba de la funcion sola no ve.
+        let mut s = confirm_worst_case();
+        s.summary = "播放器在切换曲目时损坏需要尽快修复它以免影响用户".into();
+        s.branch = "feat/播放器-修复".into();
+        let screen = render_start_confirm(&s, 80, 24);
+        // El marco sigue CERRADO en todas las filas del cuadro: si el recorte se
+        // pasara, el `║` de la derecha se habria desplazado o comido.
+        let framed: Vec<&str> = screen
+            .lines()
+            .filter(|l| l.trim().starts_with('\u{2551}'))
+            .collect();
+        assert!(!framed.is_empty(), "no se pinto el cuadro:\n{}", screen);
+        for l in &framed {
+            assert!(
+                l.trim().ends_with('\u{2551}'),
+                "el marco quedo abierto: {:?}",
+                l
+            );
+        }
+        // EL EFECTO, que es lo que un recorte por caracteres rompe: el summary CJK
+        // no cabe, asi que se recorta — y el recorte SE MARCA. Contando caracteres
+        // la fila se llenaria igual pero ratatui la cortaria por el borde SIN `…`,
+        // o sea un descarte silencioso en el dibujado. Este assert falla en el
+        // EFECTO aunque el resto de los textos esten correctos.
+        let story_row = screen
+            .lines()
+            .find(|l| l.contains("story "))
+            .unwrap_or_else(|| panic!("no se pinto la fila:\n{}", screen));
+        assert!(
+            story_row.contains('…'),
+            "el summary no-ASCII se corto sin marca: {:?}",
+            story_row
+        );
+        // Y el aviso del Pull Request sigue estando: el caso no-ASCII no puede
+        // costar la fila que M1 vino a salvar.
+        assert!(screen.contains("pull request"), "\n{}", screen);
+    }
+
+    #[test]
     fn a_story_with_no_pull_request_sees_exactly_the_box_it_saw_before() {
         // La fila solo aparece cuando hay algo que decir: una story que nunca se
         // publico tiene que ver el mismo cuadro que antes de que esto existiera, y
         // anunciar lo que no hay es ruido.
         let screen = render_start_confirm(&confirm_with("", false), 80, 24);
         assert!(!screen.contains("pull request"), "{}", screen);
+        // UNA PRUEBA NEGATIVA NECESITA UNA SONDA DE CONTROL. Sin ella este test
+        // seguiria verde si la fila no se pintara NUNCA —que es exactamente el
+        // defecto M1 de esta ronda—: mediria que no esta lo que ya no podia estar.
+        // El mismo cuadro, con el unico cambio de que hay Pull Request, TIENE que
+        // pintarla.
+        let mut s = confirm_with("", false);
+        s.pr_effect = crate::app::PrEffect::Dropped;
+        let with = render_start_confirm(&s, 80, 24);
+        assert!(
+            with.contains("pull request"),
+            "sonda: la fila no se pinta ni cuando lo hay:\n{}",
+            with
+        );
     }
 
     #[test]

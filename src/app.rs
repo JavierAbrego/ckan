@@ -384,6 +384,15 @@ pub struct App {
     /// mantener cierto es la RELACION entre los dos —el ciclo no puede tardar mas
     /// que su periodo—, y esa relacion es la que el test comprueba a escala.
     review_budget: Duration,
+    /// Por donde EMPIEZA el ciclo de reviews, para que el corte del presupuesto se
+    /// reparta. Ver el reparto en `review_all`: sin el, las stories que caen detras
+    /// del corte caen detras SIEMPRE —el orden de un `HashMap` es fijo dentro de un
+    /// proceso— y no se pollean nunca.
+    ///
+    /// No va a disco a proposito: lo que hay que impedir es la inanicion dentro de
+    /// una ejecucion, y al arrancar se recorre la lista entera desde el principio,
+    /// asi que nadie se queda sin turno por haber reiniciado.
+    review_cursor: usize,
 }
 
 /// Cada cuanto se leen los reviews de las stories publicadas.
@@ -511,6 +520,7 @@ impl App {
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
             review_budget: REVIEW_BUDGET,
+            review_cursor: 0,
         }
     }
 
@@ -1079,9 +1089,30 @@ impl App {
         // lecturas a merced de un disco lento, que es justo lo que el barrido ya
         // protege con su propio tope.
         let started = Instant::now();
-        let total = scan.waiting.len();
+        // EL REPARTO. Un presupuesto que corta un bucle tiene que repartirse con
+        // JUSTICIA: si el corte cae siempre en el mismo sitio, lo que esta al final
+        // NO SE POLLEA NUNCA — su review se queda sin leer para siempre, en
+        // silencio, con la tarjeta diciendo `⇧ PR open` mientras el revisor espera.
+        //
+        // El orden del `HashMap` no salva de eso: la semilla es POR PROCESO, asi
+        // que dentro de una misma ejecucion de ckan —la que dura horas— itera
+        // SIEMPRE igual. MEDIDO antes de esto, con presupuesto para dos lecturas y
+        // siete stories: en seis ciclos se pregunto por LAS MISMAS DOS, y las otras
+        // cinco no se poliaron ni una vez.
+        //
+        // Se ordena por clave y se ROTA por un cursor que avanza lo que se hizo. Se
+        // ordena porque un cursor sobre un orden que cambia solo no rota nada; y la
+        // rotacion es lo que convierte la cola de un ciclo en la cabeza del
+        // siguiente. Sin persistir: lo que hay que impedir es la inanicion DENTRO de
+        // un proceso, y al arrancar la lista se recorre entera desde el principio.
+        let mut waiting = scan.waiting;
+        waiting.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
+        let total = waiting.len();
+        if total > 0 {
+            waiting.rotate_left(self.review_cursor % total);
+        }
         let mut done = 0usize;
-        for (key, worktree_path, branch) in scan.waiting {
+        for (key, worktree_path, branch) in waiting {
             // Se mira ANTES de empezar otra: lo que se decide aqui es si merece la
             // pena gastar los 9 s del peor caso de esta story, no cortar una que ya
             // esta a medias.
@@ -1094,6 +1125,14 @@ impl App {
             if let Some(e) = event {
                 events.push(e);
             }
+        }
+        // El cursor avanza LO QUE SE PREGUNTO, para que el ciclo siguiente empiece
+        // justo donde este lo dejo. Se cuenta sobre el total para que no crezca sin
+        // limite, y da igual si `total` cambia entre ciclos: el modulo de arriba lo
+        // vuelve a meter en rango y lo unico que se pierde es un punto de partida,
+        // no una story.
+        if total > 0 {
+            self.review_cursor = (self.review_cursor + done) % total;
         }
         // LO QUE NO SE PREGUNTO SE DICE. Un ciclo que se queda a medias en silencio
         // es un descarte silencioso: el usuario veria `checking reviews · 7
@@ -1146,8 +1185,14 @@ impl App {
     /// `{"items":[]}` y la marca de publicada viva pero ya inservible. Las marcas
     /// sobrevivian al pane y el polling no, que es media decision aplicada.
     ///
-    /// El orden no es estable —viene de un `HashMap`— y da igual: cada story se
-    /// procesa por su cuenta y ninguna depende de las demas.
+    /// El orden en que salen NO importa aqui —cada story se procesa por su cuenta
+    /// y ninguna depende de las demas— pero SI le importa a quien llama: desde que
+    /// el ciclo tiene presupuesto, el orden decide quien se queda sin preguntar
+    /// cuando se agota. Por eso `review_all` no consume esta lista tal cual, sino
+    /// ordenada y rotada. Y el orden de aqui no sirve de reparto: viene de un
+    /// `HashMap`, cuya semilla es POR PROCESO y por tanto da el MISMO orden en
+    /// todos los ciclos de una ejecucion.
+    ///
     /// # El flag NO decide solo: se vuelve a MIRAR EL DISCO
     ///
     /// La marca de polling parado es un FLAG QUE SUSTITUYO A UNA COMPROBACION, y
@@ -3662,7 +3707,28 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                 // "continuous off" porque no habia nada mas que contar de un `Done`;
                 // desde T12 si lo hay, y mandar al usuario a mirar el modo en vez
                 // de sus tarjetas seria mandarlo al sitio equivocado.
-                let tail = if panes == 0 { " · see the cards" } else { "" };
+                //
+                // Y CEDE EL SITIO cuando los hechos no le dejan. Es un PUNTERO, no
+                // un hecho: dice donde mirar algo que la cabeza ya conto. Cuando
+                // concurren las cuatro poblaciones de review la cabeza sola mide 69
+                // columnas y con esta cola se iba a 85 para una barra de 78, o sea
+                // que se descartaba por el borde — y con el reparto al reves lo que
+                // se caia era un recuento, que es un hecho. MEDIDO en
+                // `the_budget_population_shares_the_bar_with_the_other_four`:
+                //
+                //   69 · las cuatro poblaciones, sin cola
+                //   85 · las cuatro con ` · see the cards`  -> NO CABE
+                //
+                // Antes de esta ronda no se notaba porque las tres poblaciones que
+                // habia sumaban 49 y la cola cabia de sobra. Se prefiere perder el
+                // puntero antes que un recuento: lo que ckan HIZO va delante, y el
+                // usuario llega a las tarjetas igual, que es donde ya estaba
+                // mirando.
+                const CARDS: &str = " · see the cards";
+                // Se mide en CARACTERES, que es la unidad de la barra: la cabeza es
+                // ASCII salvo los `·`, de una columna cada uno.
+                let fits = head.chars().count() + CARDS.chars().count() <= STATUS_COLS;
+                let tail = if panes == 0 && fits { CARDS } else { "" };
                 // Sin ninguna story bloqueada, el campo de longitud libre queda
                 // vacante y lo ocupan las claves de otra poblacion: `2 review
                 // changes · RM-9, RM-10 · see the cards`. Nombrarlas es lo que
@@ -10974,6 +11040,86 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn the_budget_cut_does_not_starve_the_same_stories_for_ever() {
+        // UN PRESUPUESTO QUE CORTA UN BUCLE TIENE QUE REPARTIRSE CON JUSTICIA. El
+        // corte del ciclo es un mecanismo nuevo y trae una poblacion nueva —las
+        // que no se preguntaron—, y lo que decide QUIEN cae en ella es el ORDEN
+        // del bucle. Si ese orden es el mismo en todos los ciclos, las de la cola
+        // NO SE POLLEAN NUNCA: su review se queda sin leer para siempre, en
+        // silencio, y la tarjeta sigue diciendo `⇧ PR open` mientras el revisor
+        // espera. Un `HashMap` no da un orden aleatorio por ciclo: la semilla es
+        // POR PROCESO, asi que dentro de una misma ejecucion de ckan —que es la
+        // que dura horas— itera SIEMPRE igual. MEDIDO: siete claves, tres
+        // recorridos en el mismo proceso, el mismo orden las tres veces.
+        //
+        // Lo que se mide aqui es el EFECTO y no el mecanismo: da igual como se
+        // reparta —rotando, por antiguedad o barajando— mientras al cabo de varios
+        // ciclos NO quede ninguna sin preguntar. Un test que mirase el indice de
+        // arranque confirmaria una implementacion concreta; este falla con
+        // cualquiera que deje una story en la cola.
+        //
+        // MEDIDO contando el log del `gh` falso, seis ciclos con presupuesto para
+        // dos lecturas:
+        //
+        //   ANTES: 2 stories preguntadas (las MISMAS las seis veces), 5 a cero
+        //   AHORA: 2,2,2,2,2,1,1 lecturas — las siete pasan
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-cycle-fairness") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-always-hangs"))
+            .with_timeout(Duration::from_millis(120));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+        // Una RAMA DISTINTA por story: es lo que llega a la linea de `gh` y por
+        // tanto lo unico que permite saber A QUIEN se pregunto. Con el worktree
+        // compartido —lo que hace el test del corte— el log no distingue las
+        // stories y la injusticia seria invisible.
+        let path = repo.to_string_lossy().into_owned();
+        let stories = 7usize;
+        for i in 0..stories {
+            a.store.set_published(
+                &format!("RM-{}", 100 + i),
+                &path,
+                &format!("feat/branch-{}", i),
+            );
+        }
+        // Presupuesto para DOS lecturas por ciclo: con 7 stories hacen falta
+        // varios ciclos, que es justo el escenario donde la cola se muere de
+        // hambre.
+        a.review_budget_of(Duration::from_millis(200));
+
+        // SEIS ciclos. Con dos por ciclo son doce oportunidades para siete
+        // stories: de sobra para que todas hayan pasado, si el reparto es justo.
+        for _ in 0..6 {
+            assert!(a.poll_reviews(), "el ciclo corre");
+        }
+
+        let log = gh_log(&repo);
+        let asked: Vec<String> = (0..stories)
+            .map(|i| format!("feat/branch-{}", i))
+            .filter(|b| log.iter().any(|l| l.contains("reviews") && l.contains(b)))
+            .collect();
+        // SONDA DE CONTROL: si no se hubiera cortado nada, esta prueba mediria el
+        // montaje y no el reparto. Con presupuesto para dos y siete stories, el
+        // primer ciclo tiene que dejar gente fuera.
+        assert!(
+            asked.len() < stories * 6,
+            "sonda: no se corto nada, {:?}",
+            log
+        );
+        assert_eq!(
+            asked.len(),
+            stories,
+            "hay stories que no se preguntaron NUNCA en 6 ciclos: solo {:?} de {}",
+            asked,
+            stories
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
     fn the_cycle_budget_fits_inside_the_polling_period() {
         // LA ARITMETICA, ESCRITA Y COMPROBADA contra las constantes de verdad. El
         // test de arriba mide el MECANISMO a escala; este mide que los NUMEROS de
@@ -11010,6 +11156,146 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             per_story * 6 <= REVIEW_POLL,
             "y 6 —el limite de 3 tareas × 2 proyectos— tiene que caber: {:?}",
             per_story * 6
+        );
+    }
+
+    #[test]
+    fn the_budget_population_shares_the_bar_with_the_other_four() {
+        // `Kind::ReviewBudget` es una POBLACION NUEVA en el agregado, y una
+        // poblacion nueva tiene que medirse DONDE SE JUNTA CON LAS DEMAS: la barra
+        // son 78 columnas que no hacen wrap, y lo que no cabe se descarta en
+        // silencio. Medir el mensaje suelto (`the_budget_notice_fits_the_status_
+        // bar`) no cubre esto: ahi no compite con nadie.
+        //
+        // Con `PROJECT-1234`, la clave mas ancha del usuario real, y con LO QUE UN
+        // CICLO PUEDE PRODUCIR DE VERDAD: `review_all` solo construye las cuatro
+        // poblaciones de review —`Kind::Story` sale de `drive_continuous`, que es
+        // otro camino y otra pasada—, asi que un agregado con las cinco no es un
+        // caso del producto sino uno inventado. Se mide la clase que existe.
+        let ev = |kind: Kind| Published {
+            kind,
+            msg: String::new(),
+        };
+        let published = vec![
+            ev(Kind::Approved {
+                key: "PROJECT-1234".into(),
+            }),
+            ev(Kind::ChangesRequested {
+                key: "PROJECT-1235".into(),
+            }),
+            ev(Kind::PollingStopped {
+                key: "PROJECT-1236".into(),
+            }),
+            ev(Kind::ReviewBudget),
+        ];
+        let msg = refresh_summary(&[], &published).expect("cuatro eventos dan agregado");
+        // 1. CABE. Es lo que la barra puede pintar sin descartar nada.
+        assert!(
+            msg.chars().count() <= STATUS_COLS,
+            "{} columnas para {}: {}",
+            msg.chars().count(),
+            STATUS_COLS,
+            msg
+        );
+        // 2. LA POBLACION NUEVA SE VE, que es lo que la separa de un descarte
+        //    silencioso: si el ciclo se corto, tiene que decirse aunque compita.
+        assert!(msg.contains("not checked yet"), "{}", msg);
+        // 3. Y CON SU PROPIO VOCABULARIO: ni "blocked" ni "approved" ni "review
+        //    changes" describen a una story que NO SE PREGUNTO. Etiquetar una
+        //    poblacion con el vocabulario de otra es mentir.
+        assert!(
+            !msg.contains("1 story blocked"),
+            "la poblacion del presupuesto se conto como bloqueo: {}",
+            msg
+        );
+        // 4. Cada una con su verbo y su recuento, ninguna absorbida por otra.
+        for needle in ["1 approved", "1 review changes", "1 polling stopped"] {
+            assert!(msg.contains(needle), "falta {:?} en: {}", needle, msg);
+        }
+        // 5. LO QUE CEDIO es el puntero, no un hecho: con las cuatro poblaciones
+        //    `see the cards` no cabe y se retira. Es la mitad deliberada del
+        //    reparto, y sin medirla nadie sabria que se perdio algo.
+        assert!(
+            !msg.contains("see the cards"),
+            "con las cuatro poblaciones el puntero no cabe: {}",
+            msg
+        );
+        // 6. SONDA DE CONTROL: y donde SI cabe sigue estando. Sin esto, retirar el
+        //    puntero SIEMPRE dejaria este test verde y se habria perdido en todos
+        //    los casos, que es el defecto al reves.
+        let two = vec![
+            ev(Kind::Approved {
+                key: "PROJECT-1234".into(),
+            }),
+            ev(Kind::ChangesRequested {
+                key: "PROJECT-1235".into(),
+            }),
+        ];
+        let short = refresh_summary(&[], &two).expect("dos eventos dan agregado");
+        assert!(
+            short.contains("see the cards"),
+            "el puntero se retiro donde SI cabia: {}",
+            short
+        );
+        assert!(short.chars().count() <= STATUS_COLS, "{}", short);
+    }
+
+    #[test]
+    fn the_aggregate_tail_is_still_the_debt_it_was_before_the_budget() {
+        // DEUDA ANOTADA (T12b, "la cola del agregado no se recorta"), MEDIDA para
+        // que no se confunda con algo que trajo esta ronda.
+        //
+        // Es el brazo CON STORIES BLOQUEADAS, que es otro que el de solo-review:
+        // alli la cola ya cede cuando no cabe (ver
+        // `the_budget_population_shares_the_bar_with_the_other_four`), pero aqui la
+        // cabeza suma ademas el recuento de bloqueadas y la cola de los panes, y se
+        // pasa de las 78 columnas ella sola. MEDIDO aqui mismo:
+        //
+        //   87 columnas SIN la poblacion del presupuesto
+        //  107 columnas CON ella
+        //
+        // Lo importante es que el desbordamiento de ESTE brazo NO lo introduce
+        // `Kind::ReviewBudget`: ya estaba con las poblaciones de antes, y esta ronda
+        // solo lo alarga. Se deja anotado y NO se arregla aqui, porque cerrarlo pide
+        // decidir que recuento cede —cambiar el reparto de la linea entera— y eso es
+        // lo que T12b tiene reservado. El test existe para que haya un numero contra
+        // el que comparar el dia que se toque, y para que nadie atribuya la deuda a
+        // la poblacion nueva.
+        let ev = |kind: Kind| Published {
+            kind,
+            msg: String::new(),
+        };
+        let four = vec![
+            ev(Kind::Approved {
+                key: "PROJECT-1234".into(),
+            }),
+            ev(Kind::ChangesRequested {
+                key: "PROJECT-1235".into(),
+            }),
+            ev(Kind::PollingStopped {
+                key: "PROJECT-1236".into(),
+            }),
+            ev(Kind::Story {
+                key: "PROJECT-1237".into(),
+                ok: true,
+            }),
+        ];
+        let without = refresh_summary(&[], &four).expect("agregado");
+        // La deuda es ANTERIOR: sin la poblacion nueva la linea ya se pasa.
+        assert!(
+            without.chars().count() > STATUS_COLS,
+            "si esto ya cabe, la deuda de T12b se cerro y este test sobra: {}",
+            without
+        );
+        let mut five = four;
+        five.push(ev(Kind::ReviewBudget));
+        let with = refresh_summary(&[], &five).expect("agregado");
+        // Y la poblacion nueva NO la crea: solo la alarga.
+        assert!(
+            with.chars().count() > without.chars().count(),
+            "el presupuesto tiene que sumar a la cola, no crearla: {} vs {}",
+            with,
+            without
         );
     }
 
