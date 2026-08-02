@@ -384,6 +384,29 @@ pub struct App {
     /// mantener cierto es la RELACION entre los dos —el ciclo no puede tardar mas
     /// que su periodo—, y esa relacion es la que el test comprueba a escala.
     review_budget: Duration,
+    /// Corta el ciclo POR NUMERO de stories en vez de por reloj. SOLO tests, y
+    /// `None` siempre en produccion —no hay forma de ponerlo desde fuera del
+    /// modulo—: quien decide el corte de verdad es el presupuesto de tiempo, que
+    /// es lo unico que sabe si el ciclo se esta pasando de su periodo.
+    ///
+    /// Existe porque hay una clase de test que necesita fijar QUIEN entra en el
+    /// corte, no solo QUE se corte. Decidirlo con un presupuesto pequeño es
+    /// decidirlo con el reloj de pared, y eso depende de la maquina: cada story
+    /// paga un `spawn` de proceso, y bajo carga ese spawn se dispara. MEDIDO en
+    /// esta maquina con 72 procesos girando, 200 rondas: dos lecturas rapidas
+    /// seguidas llegan a 18,5 ms y un spawn suelto a 12,5 ms, contra un
+    /// presupuesto de 60 ms que ademas paga un `is_usable` por story. Con eso, el
+    /// test que fijaba "las dos primeras entran" fallaba 3 de 8 veces bajo carga
+    /// —y 0 de 6 en reposo—, siempre por la misma frontera: la segunda rapida caia
+    /// al otro lado del corte y la sonda de control reventaba.
+    ///
+    /// Subir el presupuesto no arregla eso, solo mueve el umbral: el corte sigue
+    /// decidiendose con el reloj y la maquina sigue votando. Lo que cierra la raiz
+    /// es que el test NO use el reloj para elegir la poblacion. El presupuesto de
+    /// TIEMPO se sigue midiendo donde lo que se mide es el tiempo
+    /// (`the_review_cycle_never_runs_longer_than_its_own_period`), que es su sitio.
+    #[cfg(test)]
+    review_cut: Option<usize>,
 }
 
 /// Cada cuanto se leen los reviews de las stories publicadas.
@@ -511,6 +534,8 @@ impl App {
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
             review_budget: REVIEW_BUDGET,
+            #[cfg(test)]
+            review_cut: None,
         }
     }
 
@@ -530,6 +555,17 @@ impl App {
     #[cfg(test)]
     pub(crate) fn review_budget_of(&mut self, budget: Duration) {
         self.review_budget = budget;
+    }
+
+    /// Corta el ciclo tras `max` stories, sin mirar el reloj. SOLO tests: ver
+    /// `review_cut`.
+    ///
+    /// Es para los tests que necesitan fijar QUIEN queda dentro del corte. Los que
+    /// miden el TIEMPO del ciclo siguen usando `review_budget_of`, que es lo que
+    /// corresponde: ahi lo medido es precisamente el reloj.
+    #[cfg(test)]
+    pub(crate) fn review_cut_after(&mut self, max: usize) {
+        self.review_cut = Some(max);
     }
 
     /// ENVEJECE el reloj del polling: lo deja como si el ultimo ciclo hubiera
@@ -1120,6 +1156,11 @@ impl App {
             // pena gastar los 9 s del peor caso de esta story, no cortar una que ya
             // esta a medias.
             if started.elapsed() >= self.review_budget {
+                break;
+            }
+            // EL MISMO CORTE, PERO CONTADO. Solo tests: ver `review_cut_after`.
+            #[cfg(test)]
+            if self.review_cut.is_some_and(|max| done >= max) {
                 break;
             }
             done += 1;
@@ -11350,9 +11391,9 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // ---- BRAZO 1: EL CORTE MEZCLADO con las otras poblaciones ----
         //
         // 20 stories: DOS contestan un review de verdad (una pide cambios, otra
-        // aprueba) y las 18 restantes se cuelgan. El presupuesto solo da para las
-        // dos primeras, asi que el corte deja 18 sin preguntar y la barra tiene
-        // que decir DIECIOCHO.
+        // aprueba) y las 18 restantes se cuelgan. El corte solo deja pasar a las
+        // dos primeras, asi que deja 18 sin preguntar y la barra tiene que decir
+        // DIECIOCHO.
         let gh = crate::github::Gh::at(fake_gh_script("gh-review-news-or-hang"))
             .with_timeout(Duration::from_millis(150));
         let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
@@ -11367,9 +11408,16 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             a.store
                 .set_published(&format!("RM-{}", 100 + i), &path, &format!("feat/slow-{}", i));
         }
-        // Presupuesto para las dos rapidas y NADA MAS: las lentas cuestan el tope
-        // entero cada una, asi que la tercera ya no cabe.
-        a.review_budget_of(Duration::from_millis(60));
+        // El corte deja entrar a las DOS rapidas y a nadie mas. Se corta POR
+        // NUMERO y no con un presupuesto de 60 ms, que es lo que hacia antes: con
+        // el reloj, quien entra lo decide la maquina —cada story paga un spawn, y
+        // bajo carga ese spawn se dispara—, asi que RM-101 caia al otro lado del
+        // corte y la sonda de control 2 reventaba. MEDIDO: 3 fallos de 8 pasadas
+        // con 72 procesos girando, 0 de 6 en reposo, siempre con el mismo mensaje
+        // (`1 review changes · 19 not checked yet`). Ver `review_cut`. Que el
+        // ciclo respeta su presupuesto de TIEMPO se mide donde toca, en
+        // `the_review_cycle_never_runs_longer_than_its_own_period`.
+        a.review_cut_after(2);
         assert!(a.poll_reviews(), "el ciclo corre");
         let mixed = a.status.clone();
 
@@ -11436,7 +11484,12 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             b.store
                 .set_published(&format!("RM-{}", 100 + i), &path2, &format!("feat/slow-{}", i));
         }
-        b.review_budget_of(Duration::from_millis(60));
+        // EL MISMO CORTE que el brazo mixto, y por lo mismo contado y no
+        // cronometrado: aqui todas se cuelgan, asi que con reloj el numero de
+        // preguntadas dependia de cuantos topes de 150 ms cupieran en 60 ms, que
+        // bajo carga no es una cifra fija. Los dos brazos tienen que cortar IGUAL
+        // para que comparar sus recuentos signifique algo.
+        b.review_cut_after(2);
         assert!(b.poll_reviews(), "el ciclo corre");
         let alone = b.status.clone();
         let asked2 = review_reads(&repo2);
