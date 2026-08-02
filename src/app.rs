@@ -3577,21 +3577,81 @@ const POLLING_STOPPED_KEY: usize = STATUS_COLS - POLLING_STOPPED_TAIL_COLS;
 /// decia "MEDIDO con `PROJECT-1234`, la clave mas ancha DEL USUARIO" y lo trataba
 /// como si fuera el peor caso posible: cierto el dato, falsa la conclusion.
 ///
+/// El recorte se hace POR COLUMNAS (`clip_cols`) y no por caracteres, que es la
+/// misma unidad con la que se mide la parte fija. Contando caracteres, una clave
+/// CJK de 9 caracteres y 16 columnas pasaba el filtro y el mensaje salia de 79
+/// columnas para 78: ver `clip_cols` para la medida.
+///
 /// No lleva la RUTA del worktree, que es el campo de longitud libre: es un dato
 /// que no cambia lo que hay que hacer. La ruta si va en el error de `gh`
 /// (`GhError::WorktreeGone`), que es donde se puede permitir el campo libre.
 fn polling_stopped_summary(key: &str) -> String {
-    let mut shown = key.to_string();
-    if shown.chars().count() > POLLING_STOPPED_KEY {
-        // Se corta por el FINAL y se marca con `…`: una clave a medias sin marcar
-        // se leeria como la clave de otra story.
-        shown = shown
-            .chars()
-            .take(POLLING_STOPPED_KEY.saturating_sub(1))
-            .collect();
-        shown.push('…');
+    format!(
+        "{}{}",
+        clip_cols(key, POLLING_STOPPED_KEY),
+        POLLING_STOPPED_TAIL
+    )
+}
+
+/// Recorta `text` a `budget` COLUMNAS, marcando con `…` lo que se cae.
+///
+/// # Por que columnas, y no caracteres
+///
+/// Porque un recorte se hace por columnas, y si la parte FIJA de una frase se
+/// mide asi —`POLLING_STOPPED_TAIL_COLS` lo hace, y tiene su test— el campo
+/// VARIABLE tiene que medirse igual. Medirlo en caracteres era la mitad de la
+/// medida hecha bien: un CJK ocupa DOS columnas y UNO solo cuenta, asi que una
+/// clave de 9 caracteres y 16 columnas pasaba el filtro entera. MEDIDO en
+/// pantalla, con el tope de 78:
+///
+///   `日日日日日日日-1`  chars=9  cols=16  ->  mensaje de 79 columnas: SE CORTA
+///                                            la instruccion, que va al final
+///   `PROJECT-1234`      chars=12 cols=12  ->  75 columnas, cabe
+///
+/// Y lo que se perdia era justo lo unico accionable de la linea, que es el
+/// defecto que el presupuesto existe para evitar. Ver
+/// `the_variable_key_is_clipped_by_columns_and_not_by_characters`.
+///
+/// Las claves de Jira son ASCII, asi que el caso es acotado —por eso esto se
+/// arregla y no se reescribe nada mas—, pero la clase es la misma que ya costo
+/// una ronda con los bytes: si mides la parte fija en columnas, mide TAMBIEN el
+/// campo variable.
+///
+/// # Por que vive aqui y no se llama al de `ui.rs`
+///
+/// Porque `ui.rs` DIBUJA y `app.rs` no puede depender de el: la frontera va en
+/// esa direccion, no al reves. `ui::clip_value` hace lo mismo para el cuadro de
+/// confirmacion, y son dos por la misma razon por la que el divisor duplica un
+/// numero en vez de cruzar un modulo: cruzar la frontera por una comodidad es
+/// peor que duplicar, si la duplicacion queda atada por un test. Aqui lo ata
+/// `the_two_column_clips_agree`, que compara las dos contra los mismos datos.
+fn clip_cols(text: &str, budget: usize) -> String {
+    use ratatui::text::Span;
+    if Span::raw(text).width() <= budget {
+        return text.to_string();
     }
-    format!("{}{}", shown, POLLING_STOPPED_TAIL)
+    // Se corta por el FINAL y se marca con `…`: una clave a medias sin marcar se
+    // leeria como la clave de otra story.
+    //
+    // El `…` ocupa UNA columna y se reserva su sitio antes de copiar, no despues:
+    // anadirlo a un recorte que ya lleno el presupuesto lo dejaria en `budget + 1`,
+    // que es la misma columna de mas que este arreglo viene a quitar.
+    let room = budget.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let w = Span::raw(c.to_string()).width();
+        // `>` y no `>=`: un caracter que llena el hueco EXACTO cabe. Y con `w`
+        // sumado entero, un CJK que solo tiene una columna libre NO entra a
+        // medias.
+        if used + w > room {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 /// Que contarle al usuario cuando el ciclo se queda SIN PRESUPUESTO y no llega a
@@ -13617,19 +13677,33 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // final.
         //
         // Por eso este test ya no mide UNA clave sino la CLASE: las del usuario,
-        // una que se pasa de largo, y una que no es ASCII.
+        // una que se pasa de largo, y varias que no son ASCII.
+        //
+        // Y SE MIDE EN COLUMNAS, no en caracteres. Medirlo con `chars().count()`
+        // era la misma trampa por la que el recorte se colaba: con `日日日日日日日-1`
+        // —9 caracteres, 16 columnas— el mensaje salia de 79 columnas para 78 y
+        // este assert lo daba por bueno contando 72 caracteres. Un test que mide
+        // en la unidad equivocada no mide.
         for key in [
             "RM-9",
             "PROJECT-1234",
             "INFRAESTRUCTURA-98765",
             "PROYECTO-ÑOÑO-1234567890",
+            // CJK: dos columnas por caracter, que es el caso que se colaba.
+            "日日日日日日日-1",
+            "プロジェクト-12345",
+            // Hangul y emoji, por si alguien cambia el recorte pensando solo en CJK.
+            "프로젝트-1234567",
+            "RM-🎉🎉🎉🎉🎉🎉🎉🎉",
         ] {
             let msg = polling_stopped_summary(key);
+            let cols = ratatui::text::Span::raw(&msg).width();
             assert!(
-                msg.chars().count() <= STATUS_COLS,
-                "{} columnas con {}: {}",
-                msg.chars().count(),
+                cols <= STATUS_COLS,
+                "{} columnas con {} ({} caracteres): {}",
+                cols,
                 key,
+                msg.chars().count(),
                 msg
             );
             // LA FRASE ENTERA sobrevive a la medida, sea cual sea la clave: es lo
@@ -13654,7 +13728,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // senalando la tarjeta, que es donde esta el rastro durable. Sin la marca
         // se leeria como la clave de OTRA story.
         let huge = polling_stopped_summary(&"A".repeat(40));
-        assert!(huge.chars().count() <= STATUS_COLS, "{}", huge);
+        assert!(
+            ratatui::text::Span::raw(&huge).width() <= STATUS_COLS,
+            "{}",
+            huge
+        );
         assert!(huge.contains('…'), "un recorte sin marcar miente: {}", huge);
         assert_eq!(
             POLLING_STOPPED_TAIL.chars().count() + POLLING_STOPPED_KEY,
@@ -13674,6 +13752,119 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "y {} ya no",
             POLLING_STOPPED_KEY + 1
         );
+    }
+
+    #[test]
+    fn the_variable_key_is_clipped_by_columns_and_not_by_characters() {
+        // SI MIDES LA PARTE FIJA EN COLUMNAS, MIDE TAMBIEN EL CAMPO VARIABLE.
+        //
+        // EL DEFECTO: `POLLING_STOPPED_TAIL_COLS` —la parte FIJA— se mide en
+        // columnas y tiene su test, pero la CLAVE, que es el unico campo variable
+        // de la linea, se filtraba con `chars().count()`. Un CJK ocupa DOS
+        // columnas y cuenta UNO, asi que una clave que no cabia pasaba entera.
+        // MEDIDO en pantalla, con el tope de 78:
+        //
+        //   ANTES: `日日日日日日日-1` (9 chars, 16 cols) -> 79 columnas: se cae la
+        //          ultima columna de la instruccion, que es lo unico accionable
+        //   AHORA: 78 columnas, la instruccion entera
+        //   CONTROL: `PROJECT-1234` (12 chars, 12 cols) -> 75, cabe, sin cambio
+        //
+        // Es preexistente y acotado —las claves de Jira son ASCII— pero la clase
+        // es la que ya costo una ronda con los bytes, y el arreglo es aplicar a la
+        // clave el criterio que ya se usaba para la cola.
+
+        // 1. EL CASO QUE SE COLABA. Se compara con `Span::width`, que es la medida
+        //    con la que ratatui pinta, y NO con `chars().count()`: medirlo en la
+        //    unidad del defecto seria repetirlo.
+        let cjk = "日日日日日日日-1";
+        assert_eq!(cjk.chars().count(), 9, "sonda: el fixture es el que se cree");
+        assert_eq!(
+            ratatui::text::Span::raw(cjk).width(),
+            16,
+            "sonda: y ocupa el DOBLE de columnas que caracteres"
+        );
+        let msg = polling_stopped_summary(cjk);
+        assert!(
+            ratatui::text::Span::raw(&msg).width() <= STATUS_COLS,
+            "{} columnas: {}",
+            ratatui::text::Span::raw(&msg).width(),
+            msg
+        );
+        // 2. Y LO QUE SE CONSERVA ES LA INSTRUCCION, no la clave: es lo unico
+        //    accionable de la linea, y media instruccion obliga a ir a la ayuda.
+        assert!(
+            msg.ends_with(POLLING_STOPPED_TAIL),
+            "la instruccion no se recorta nunca: {}",
+            msg
+        );
+        assert!(msg.contains('…'), "un recorte sin marcar miente: {}", msg);
+        // 3. SONDA DE CONTROL: el caso ASCII no cambia. Un arreglo que recortara de
+        //    mas —midiendo bytes, por ejemplo— dejaria `PROJECT-1234` marcada, y
+        //    recortar la clave normal del usuario seria pagar por el arreglo con el
+        //    caso frecuente.
+        let ascii = polling_stopped_summary("PROJECT-1234");
+        assert!(ascii.starts_with("PROJECT-1234"), "entera: {}", ascii);
+        assert!(!ascii.contains('…'), "y sin marca: {}", ascii);
+        assert_eq!(ratatui::text::Span::raw(&ascii).width(), 75, "{}", ascii);
+        // 4. EL UMBRAL EN COLUMNAS, por los dos lados: lo que mide exactamente el
+        //    presupuesto cabe entero, y una columna mas ya se recorta. Con CJK, que
+        //    es donde columnas y caracteres discrepan: 7 caracteres son 14 columnas
+        //    y caben; 8 son 16 y no.
+        let fits = "日".repeat(POLLING_STOPPED_KEY / 2);
+        assert!(
+            !polling_stopped_summary(&fits).contains('…'),
+            "{} columnas justas tienen que caber: {}",
+            POLLING_STOPPED_KEY,
+            polling_stopped_summary(&fits)
+        );
+        let over = "日".repeat(POLLING_STOPPED_KEY / 2 + 1);
+        assert!(
+            polling_stopped_summary(&over).contains('…'),
+            "y una columna mas ya no: {}",
+            polling_stopped_summary(&over)
+        );
+    }
+
+    #[test]
+    fn the_two_column_clips_agree() {
+        // LA DUPLICACION, ATADA. `clip_cols` (aqui) y `ui::clip_value` hacen el
+        // MISMO recorte por columnas para dos sitios distintos, y son dos porque
+        // `app.rs` no puede depender de `ui.rs` —la frontera va en un solo
+        // sentido—. Cruzarla por una comodidad es peor que duplicar, PERO solo si
+        // la duplicacion queda atada por un test: sin esto, arreglar el recorte en
+        // un sitio y no en el otro es exactamente el defecto "la instancia, no la
+        // clase" que ya costo cinco rondas.
+        for text in [
+            "RM-9",
+            "PROJECT-1234",
+            "日日日日日日日-1",
+            "プロジェクト-12345",
+            "프로젝트-1234567",
+            "RM-🎉🎉🎉🎉",
+            "PROYECTO-ÑOÑO-1234567890",
+            "",
+        ] {
+            for budget in [1usize, 2, 5, 12, 15, 16, 40] {
+                let mine = clip_cols(text, budget);
+                let theirs = crate::ui::clip_value_for_test(text, budget);
+                assert_eq!(
+                    mine, theirs,
+                    "los dos recortes tienen que coincidir con {:?} a {} columnas",
+                    text, budget
+                );
+                // Y LOS DOS TIENEN QUE RESPETAR EL PRESUPUESTO, que es lo que
+                // ninguno de los dos comprobaria por su cuenta si solo se
+                // compararan entre si: dos copias del mismo error coinciden.
+                assert!(
+                    ratatui::text::Span::raw(&mine).width() <= budget,
+                    "{:?} recortado a {} columnas mide {}: {:?}",
+                    text,
+                    budget,
+                    ratatui::text::Span::raw(&mine).width(),
+                    mine
+                );
+            }
+        }
     }
 
     #[test]
