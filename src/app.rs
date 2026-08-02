@@ -3,7 +3,7 @@
 use crate::jira::JiraClient;
 use crate::jira_board::JiraBoard;
 use crate::orchestrator::{self, StoryRef};
-use crate::store::{now, Assignments, Note, Prompt, StateDir, Store};
+use crate::store::{now, Assignments, Dropped, Note, Prompt, StateDir, Store};
 use crate::tmux::{self, Pane, State};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -366,12 +366,29 @@ impl App {
         // El aviso del descarte se redacta AQUI y se pone de estado inicial. Es el
         // unico sitio donde puede estar: `Store::load` es quien lo detecta, pero
         // `store.rs` es persistencia y no conoce la barra; y mas abajo ya no se
-        // sabria, porque el primer guardado deja el board en el formato nuevo y
-        // borra la unica evidencia. Que sea el estado inicial y no un mensaje
-        // aparte es lo que lo hace naturalmente UNICO: los refrescos siguientes lo
-        // pisan, y el board ya guardado no vuelve a producirlo.
+        // sabria, porque el guardado deja el board en el formato nuevo y borra la
+        // unica evidencia.
         let status = dropped_published_notice(store.dropped_published)
             .unwrap_or_else(|| "ready".to_string());
+        // Y la conversion se MATERIALIZA aqui mismo, para que el aviso sea de
+        // verdad una sola vez. Arrancar NO escribia el board —los guardados cuelgan
+        // de acciones del usuario—, asi que mientras no tocara una tecla el fichero
+        // seguia en el formato viejo y el aviso volvia en CADA arranque. MEDIDO
+        // antes de cerrarlo: tres arranques seguidos sobre el mismo board, las tres
+        // veces el aviso y las tres veces `published` seguia siendo la lista vieja
+        // en disco. Un aviso que se repite es ruido, y ademas afirmaba en su
+        // comentario una unicidad que no tenia.
+        //
+        // Se escribe SIN PODAR y no con `save`: aqui todavia no se ha hablado con
+        // tmux —`tmux_answered` es false—, asi que la lista de panes vivos esta
+        // vacia por ignorancia y podar contra ella borraria las notas, el
+        // continuous y los bloqueos de sesiones que siguen ahi.
+        //
+        // Solo cuando hay algo que convertir: un board que ya esta en el formato
+        // nuevo no se reescribe por arrancar.
+        if store.dropped_published != Dropped::Nothing {
+            store.save_without_pruning(&state);
+        }
         App {
             store,
             state,
@@ -2731,13 +2748,20 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
 /// dos cosas.
 ///
 /// El mensaje va aqui y no en `store.rs` a proposito: alli es persistencia y no
-/// sabe de la barra. Lo que cruza la frontera es el HECHO —cuantas— y la frase la
-/// escribe la interfaz, que es la que sabe que hay 78 columnas.
+/// sabe de la barra. Lo que cruza la frontera es el HECHO —`Dropped`— y la frase
+/// la escribe la interfaz, que es la que sabe que hay 78 columnas.
 ///
 /// Lo que ckan HIZO va delante (el recuento) y el texto libre detras, con un solo
 /// campo de longitud libre en la linea. Y dice QUE HACER, no solo que paso:
 /// republicar es lo unico que devuelve la marca y el polling, y es un paso que el
 /// usuario ya da de todas formas.
+///
+/// DOS frases y no una plantilla con un numero, porque hay un caso en el que el
+/// numero no se sabe: `published` escrito con una forma que no reconocemos se
+/// tira igual, pero cuantas stories habia dentro no consta. Ahi el aviso NO
+/// cuenta —un recuento inventado seria un aviso que miente— y dice lo unico que
+/// es cierto: que se perdieron marcas. La instruccion es la misma porque el
+/// remedio es el mismo.
 ///
 /// MEDIDO a `STATUS_COLS`. La frase se recorto por la medida, no por gusto: la
 /// version con el motivo dentro no cabia.
@@ -2745,6 +2769,7 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
 ///   87 · `1 published story dropped · older board format · publish again to resume review polling`
 ///   66 · `1 published story dropped · publish again to resume review polling`
 ///   70 · `999 published stories dropped · publish again to resume review polling`
+///   64 · `published marks dropped · publish again to resume review polling`
 ///
 /// Aqui no hay clave de story que medir —el aviso no nombra ninguna, porque
 /// precisamente lo que se perdio es cual era—, asi que lo que se midio es el caso
@@ -2752,15 +2777,18 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
 ///
 /// `None` cuando no se tiro nada: un board del formato nuevo, o uno viejo con la
 /// lista vacia, no tienen nada que contar y un aviso sin motivo es ruido.
-fn dropped_published_notice(n: usize) -> Option<String> {
-    if n == 0 {
-        return None;
+fn dropped_published_notice(d: Dropped) -> Option<String> {
+    match d {
+        Dropped::Nothing => None,
+        Dropped::Marks(n) => Some(format!(
+            "{} published {} dropped · publish again to resume review polling",
+            n,
+            plural(n, "story", "stories")
+        )),
+        Dropped::Unknown => {
+            Some("published marks dropped · publish again to resume review polling".to_string())
+        }
     }
-    Some(format!(
-        "{} published {} dropped · publish again to resume review polling",
-        n,
-        plural(n, "story", "stories")
-    ))
 }
 
 /// Lo que se escribe en la barra tras procesar los eventos de UN refresco.
@@ -4410,6 +4438,138 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn a_published_written_in_an_unknown_shape_is_not_silent_either() {
+        // La otra forma del MISMO descarte, por el mismo camino real. El lector
+        // tira cualquier `published` que no sea un objeto, no solo las listas, y
+        // mientras el recuento solo miraba listas este caso se perdia en silencio.
+        // Aqui no hay cifra que dar, asi que el aviso no la da — pero avisa.
+        let a = scratch_app(|s| {
+            let _ = std::fs::create_dir_all(s.file("x").parent().expect("tiene padre"));
+            std::fs::write(
+                s.file("board.json"),
+                r#"{"lane_names":["MIS LANES CON Ñ","","","","","","","",""],
+                    "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],"pane_lane":{},"notes":{},
+                    "continuous":["%17"],"published":"%17"}"#,
+            )
+            .expect("el test necesita escribir su board");
+            App::empty(s, Source::Tmux)
+        });
+        assert!(
+            a.status.contains("published marks dropped"),
+            "esta forma tambien se tira, asi que tambien se dice: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("publish again"),
+            "un aviso sin instruccion deja al usuario a medias: {}",
+            a.status
+        );
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            a.status.chars().count(),
+            a.status
+        );
+        // Y el board del test PARSEA: sin esta sonda, un JSON mal escrito daria
+        // "todo vacio" y el aviso saldria por el motivo equivocado.
+        assert_eq!(a.store.lane_names[0], "MIS LANES CON Ñ");
+        assert!(a.store.is_continuous("%17"));
+    }
+
+    #[test]
+    fn the_drop_notice_does_not_come_back_on_the_next_start() {
+        // "Una sola vez, no en cada refresco". Esto mide el caso DESFAVORABLE, que
+        // es el que estaba roto: arrancar SIN pulsar ninguna tecla. Los guardados
+        // del board cuelgan de acciones del usuario, asi que mientras no tocara
+        // nada el fichero seguia en el formato viejo y el aviso volvia en el
+        // siguiente arranque, y el arranque siguiente, indefinidamente. MEDIDO con
+        // el binario release antes de cerrarlo: tres arranques, tres avisos.
+        //
+        // El arreglo es cerrar la raiz —materializar la conversion en disco al
+        // detectarla— y no documentar la trampa. Aqui se comprueba EL EFECTO: dos
+        // `App` consecutivos sobre el MISMO directorio, sin ninguna accion entre
+        // medias.
+        let a = scratch_app(|s| {
+            let _ = std::fs::create_dir_all(s.file("x").parent().expect("tiene padre"));
+            std::fs::write(
+                s.file("board.json"),
+                r#"{"lane_names":["MIS LANES CON Ñ","","","","","","","",""],
+                    "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],
+                    "pane_lane":{"%17":2},"notes":{},"continuous":["%17"],"blocked":["%18"],
+                    "published":["%17","%18"],"reviews":{"RM-9":"r1"},
+                    "changes_requested":["RM-9"],"approved":[]}"#,
+            )
+            .expect("el test necesita escribir su board");
+
+            let first = App::empty(s.clone(), Source::Tmux);
+            assert!(
+                first.status.contains("dropped"),
+                "el primer arranque si avisa: {}",
+                first.status
+            );
+            // Ni un refresco, ni una tecla: exactamente lo que hace un usuario que
+            // abre ckan, lo mira y lo cierra.
+            let second = App::empty(s.clone(), Source::Tmux);
+            assert!(
+                !second.status.contains("dropped"),
+                "el aviso no puede repetirse en cada arranque: {}",
+                second.status
+            );
+            second
+        });
+
+        // Y el efecto EN DISCO, que es la raiz: el board ya esta en el formato
+        // nuevo, leido del fichero y no de memoria.
+        let raw = std::fs::read_to_string(a.state.file("board.json"))
+            .expect("la conversion tiene que haber escrito");
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).expect("y lo escrito tiene que PARSEAR");
+        assert!(
+            v.get("published").map(|p| p.is_object()).unwrap_or(false),
+            "la lista vieja ya no puede estar en disco: {}",
+            raw
+        );
+        // Y la conversion no se cobra el resto del board. Se escribe SIN podar
+        // justamente por esto: al arrancar nadie ha preguntado a tmux todavia.
+        assert_eq!(v["lane_names"][0], "MIS LANES CON Ñ");
+        assert_eq!(v["continuous"][0], "%17");
+        assert_eq!(v["blocked"][0], "%18");
+        assert_eq!(v["reviews"]["RM-9"], "r1");
+        assert_eq!(v["changes_requested"][0], "RM-9");
+        assert_eq!(v["pane_lane"]["%17"], 2);
+    }
+
+    #[test]
+    fn a_board_already_in_the_new_format_is_not_rewritten_just_by_starting() {
+        // SONDA DE CONTROL de la de arriba: si la conversion se escribiera SIEMPRE,
+        // aquel test pasaria igual y esto seria una escritura en cada arranque sobre
+        // el board del usuario sin que nada hubiera cambiado. Se mide por el
+        // fichero: el texto en disco tiene que quedar BYTE A BYTE como estaba.
+        let a = scratch_app(|s| {
+            let _ = std::fs::create_dir_all(s.file("x").parent().expect("tiene padre"));
+            std::fs::write(
+                s.file("board.json"),
+                r#"{"lane_names":["Ñ","","","","","","","",""],
+                    "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],"pane_lane":{},"notes":{},
+                    "published":{"RM-9":{"worktree_path":"/wt","branch":"feat/rm-9"}}}"#,
+            )
+            .expect("el test necesita escribir su board");
+            App::empty(s, Source::Tmux)
+        });
+        assert_eq!(
+            a.store.published_stories().len(),
+            1,
+            "el board del test tiene que PARSEAR"
+        );
+        let raw = std::fs::read_to_string(a.state.file("board.json")).expect("sigue ahi");
+        assert!(
+            raw.starts_with(r#"{"lane_names":["Ñ""#),
+            "arrancar no reescribe un board que ya estaba en el formato nuevo: {}",
+            raw
+        );
+    }
+
+    #[test]
     fn a_board_with_nothing_to_drop_says_nothing() {
         // SONDA DE CONTROL de la prueba de arriba. Sin ella, un aviso que se
         // emitiera SIEMPRE pasaria aquel test: un aviso que aparece sin motivo es
@@ -4473,7 +4633,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // que medir —el aviso no nombra ninguna, porque lo que se perdio es
         // precisamente cual era—, asi que el dato mas ancho posible es el
         // recuento. Se mide el plural con tres cifras.
-        let widest = dropped_published_notice(999).expect("999 se avisa");
+        let widest = dropped_published_notice(Dropped::Marks(999)).expect("999 se avisa");
         assert!(
             widest.chars().count() <= STATUS_COLS,
             "{} columnas: {}",
@@ -4482,11 +4642,28 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
         assert!(widest.contains("publish again"), "{}", widest);
         // Y el singular no delata la plantilla con un "1 stories".
-        let one = dropped_published_notice(1).expect("uno se avisa");
+        let one = dropped_published_notice(Dropped::Marks(1)).expect("uno se avisa");
         assert!(one.contains("1 published story dropped"), "{}", one);
         assert!(
-            dropped_published_notice(0).is_none(),
+            dropped_published_notice(Dropped::Nothing).is_none(),
             "sin descarte no hay aviso"
+        );
+
+        // El caso sin cifra: se dice que se perdieron marcas, se dice que hacer, y
+        // NO se inventa un numero. Que no cuente es justamente lo que lo hace
+        // cierto.
+        let unknown = dropped_published_notice(Dropped::Unknown).expect("tambien se avisa");
+        assert!(
+            unknown.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            unknown.chars().count(),
+            unknown
+        );
+        assert!(unknown.contains("publish again"), "{}", unknown);
+        assert!(
+            !unknown.chars().any(|c| c.is_ascii_digit()),
+            "no hay recuento que dar, asi que no se da ninguno: {}",
+            unknown
         );
     }
 

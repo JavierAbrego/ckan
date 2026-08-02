@@ -119,7 +119,7 @@ pub struct Store {
     /// pasaba de `"a"` a `""`, `continuous` a `[]` y `reviews` a `{}`.
     #[serde(default, deserialize_with = "published_compat")]
     pub published: HashMap<String, PublishedPr>,
-    /// CUANTAS entradas del formato viejo se descartaron al leer este board.
+    /// QUE marcas del formato viejo se descartaron al leer este board.
     ///
     /// Es un dato de la LECTURA, no del tablero: por eso no se serializa. En
     /// cuanto el board se vuelva a guardar ya estara en el formato nuevo y no
@@ -129,11 +129,11 @@ pub struct Store {
     /// Existe porque el descarte de `published_compat` era SILENCIOSO, y un
     /// descarte silencioso es peor que no hacer nada: la story perdia su badge y
     /// dejaba de poleearse sin que el usuario se enterara de ninguna de las dos
-    /// cosas. Aqui se guarda el HECHO —cuantas— y no el mensaje: redactarlo es de
-    /// la interfaz, y este modulo es persistencia y no sabe de la barra. Quien lo
-    /// cuenta es `App::empty`, que es donde se llama a `Store::load`.
+    /// cosas. Aqui se guarda el HECHO y no el mensaje: redactarlo es de la
+    /// interfaz, y este modulo es persistencia y no sabe de la barra. Quien lo
+    /// convierte en aviso es `App::empty`, que es donde se llama a `Store::load`.
     #[serde(skip)]
-    pub dropped_published: usize,
+    pub dropped_published: Dropped,
     /// LA MARCA DE AGUA del ciclo de review: `story_key` -> id del ultimo review
     /// que ya se proceso.
     ///
@@ -210,29 +210,61 @@ where
     }
 }
 
-/// CUANTAS entradas descarto `published_compat` sobre este mismo texto.
+/// QUE tiro `published_compat` sobre este mismo texto.
 ///
 /// Va aparte del lector y no dentro porque un `deserialize_with` solo puede
-/// devolver SU campo: el recuento es un dato del fichero entero y tiene que
+/// devolver SU campo: el descarte es un dato del fichero entero y tiene que
 /// llegar a un campo hermano. Se mira el JSON en crudo, que es exactamente lo que
-/// el lector recibe, y se aplica la MISMA regla —solo una lista es el formato
-/// viejo— para que las dos no puedan divergir: si una cambiara de criterio, este
-/// modulo avisaria de un descarte que no ocurrio, o callaria uno que si.
+/// el lector recibe.
 ///
-/// Cuenta ELEMENTOS y no ficheros porque el aviso dice cuantas stories se
-/// perdieron. Una lista VACIA da 0 y por tanto no avisa de nada: un aviso que
-/// aparece sin motivo es ruido.
-fn dropped_published_in(raw: &str) -> usize {
+/// Las dos funciones deciden LO MISMO —hay descarte si y solo si `published`
+/// existe y no es un objeto—, y el reparto es a proposito: alli se decide QUE se
+/// devuelve y aqui CUANTO se perdio. Antes divergian, y el comentario afirmaba lo
+/// contrario: el lector tiraba cualquier forma no-objeto mientras esto solo
+/// contaba las listas, asi que un `"published":"%17"` se descartaba EN SILENCIO —
+/// justo el defecto que este recuento existe para cerrar.
+///
+/// Lo que NO se puede unificar es el numero, y por eso `Dropped` tiene dos
+/// variantes: de una lista se sabe cuantas stories habia; de un escalar no se
+/// sabe, y decir "1" seria inventar el dato. Un aviso que miente es peor que
+/// ningun aviso, asi que ese caso se cuenta como descarte SIN cifra y la frase lo
+/// dice de otra manera.
+///
+/// `published` AUSENTE o ya en forma de objeto no tira nada: no hay nada que
+/// contar y un aviso sin motivo es ruido. Una lista VACIA tampoco: existia, pero
+/// no llevaba ninguna story dentro.
+fn dropped_published_in(raw: &str) -> Dropped {
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(serde_json::Value::Object(o)) => match o.get("published") {
-            Some(serde_json::Value::Array(a)) => a.len(),
-            // Un `published` que ya es un objeto es el formato nuevo y no descarta
-            // nada. Cualquier otra forma tampoco se cuenta: no sabemos cuantas
-            // stories habia, y un recuento inventado seria un aviso que miente.
-            _ => 0,
+            None | Some(serde_json::Value::Object(_)) => Dropped::Nothing,
+            Some(serde_json::Value::Array(a)) if a.is_empty() => Dropped::Nothing,
+            Some(serde_json::Value::Array(a)) => Dropped::Marks(a.len()),
+            // Ni objeto ni lista: `published_compat` tambien lo tira, asi que
+            // callarlo seria el descarte silencioso de siempre. `null` entra aqui
+            // igual que un escalar: el campo estaba escrito y ya no esta.
+            Some(_) => Dropped::Unknown,
         },
-        _ => 0,
+        _ => Dropped::Nothing,
     }
+}
+
+/// Que se perdio al leer el `published` de un board de otra version.
+///
+/// No es un `usize` porque hay un caso en el que el numero NO SE SABE, y en un
+/// `usize` ese caso solo se puede representar mintiendo —un 0 lo callaria, un 1
+/// afirmaria una cifra que nadie conto—. Aqui es inexpresable: quien redacta el
+/// aviso tiene que decidir que dice en cada caso.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dropped {
+    /// El board no perdio ninguna marca de publicada. Es el defecto porque un
+    /// `Store` que nadie leyo del disco no ha descartado nada.
+    #[default]
+    Nothing,
+    /// El formato anterior: una lista de `pane_id`, con tantas marcas dentro.
+    Marks(usize),
+    /// `published` estaba escrito con una forma que no reconocemos. Se tiro, pero
+    /// cuantas stories habia no consta.
+    Unknown,
 }
 
 impl Default for Store {
@@ -246,7 +278,7 @@ impl Default for Store {
             continuous: Vec::new(),
             blocked: Vec::new(),
             published: HashMap::new(),
-            dropped_published: 0,
+            dropped_published: Dropped::Nothing,
             reviews: HashMap::new(),
             changes_requested: Vec::new(),
             approved: Vec::new(),
@@ -341,11 +373,12 @@ impl Store {
         match std::fs::read_to_string(state.file(BOARD_NAME)) {
             Ok(s) => {
                 let mut st: Store = serde_json::from_str(&s).unwrap_or_default();
-                // Lo que el lector tolerante tiro, contado sobre el MISMO texto.
+                // Lo que el lector tolerante tiro, medido sobre el MISMO texto.
                 // Se anota aqui y no dentro del lector porque un `deserialize_with`
-                // solo puede devolver su campo; quien lo convierte en un aviso es
-                // `app.rs`, que es quien tiene barra. Este modulo es persistencia y
-                // no sabe de la interfaz.
+                // solo puede devolver su campo; quien lo convierte en un aviso —y
+                // quien materializa la conversion en disco para que el aviso no se
+                // repita— es `app.rs`, que es quien tiene barra. Este modulo es
+                // persistencia y no sabe de la interfaz.
                 st.dropped_published = dropped_published_in(&s);
                 // Defensivo: si el fichero viene de una version con otro N_LANES.
                 st.lane_names.resize(N_LANES, String::new());
@@ -1198,7 +1231,8 @@ mod tests {
 
         let st = Store::load(&state);
         assert_eq!(
-            st.dropped_published, 2,
+            st.dropped_published,
+            Dropped::Marks(2),
             "dos entradas viejas se tiraron y hay que poder decirlo"
         );
         // Y el resto del board, intacto: el recuento se lee del mismo texto y no
@@ -1217,7 +1251,11 @@ mod tests {
         )
         .expect("el test necesita escribir su board");
         let st = Store::load(&state);
-        assert_eq!(st.dropped_published, 0, "el formato nuevo no tira nada");
+        assert_eq!(
+            st.dropped_published,
+            Dropped::Nothing,
+            "el formato nuevo no tira nada"
+        );
         assert_eq!(st.published_stories().len(), 1, "y si se lee");
 
         // SONDA DE CONTROL 2: una lista VACIA del formato viejo tampoco. No se
@@ -1231,9 +1269,70 @@ mod tests {
         .expect("el test necesita escribir su board");
         assert_eq!(
             Store::load(&state).dropped_published,
-            0,
+            Dropped::Nothing,
             "una lista vacia no perdio ninguna story"
         );
+
+        // SONDA DE CONTROL 3: `published` AUSENTE. El `#[serde(default)]` ni
+        // siquiera llama al lector, asi que no hay descarte que contar.
+        std::fs::write(
+            state.file("board.json"),
+            r#"{"lane_names":["","","","","","","","",""],
+                "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],"pane_lane":{},"notes":{}}"#,
+        )
+        .expect("el test necesita escribir su board");
+        assert_eq!(
+            Store::load(&state).dropped_published,
+            Dropped::Nothing,
+            "un campo que no estaba no se perdio"
+        );
+    }
+
+    #[test]
+    fn a_published_that_is_neither_list_nor_object_is_dropped_out_loud_too() {
+        // La regla del lector y la del recuento tienen que decidir LO MISMO. No lo
+        // hacian: `published_compat` tira cualquier forma que no sea un objeto,
+        // mientras el recuento solo miraba las listas. Un `"published":"%17"` se
+        // descartaba EN SILENCIO — el mismo defecto que el aviso existe para
+        // cerrar, en la forma que nadie miro.
+        //
+        // El numero NO se puede saber aqui, y por eso el hecho tiene una variante
+        // propia en vez de un `usize`: decir "1" seria inventar una cifra que nadie
+        // conto, y un aviso que miente es peor que ningun aviso.
+        let dir = probe_root("dropped-scalar");
+        let state = StateDir::at(&*dir);
+        let _ = std::fs::create_dir_all(state.file("x").parent().expect("tiene padre"));
+
+        for raw in [
+            r#"{"lane_names":["Ñ","","","","","","","",""],
+                "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],"pane_lane":{},"notes":{},
+                "continuous":["%17"],"published":"%17"}"#,
+            r#"{"lane_names":["Ñ","","","","","","","",""],
+                "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],"pane_lane":{},"notes":{},
+                "continuous":["%17"],"published":3}"#,
+            r#"{"lane_names":["Ñ","","","","","","","",""],
+                "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],"pane_lane":{},"notes":{},
+                "continuous":["%17"],"published":null}"#,
+        ] {
+            std::fs::write(state.file("board.json"), raw)
+                .expect("el test necesita escribir su board");
+            let st = Store::load(&state);
+            assert_eq!(
+                st.dropped_published,
+                Dropped::Unknown,
+                "esta forma tambien se tira, asi que tambien se dice: {}",
+                raw
+            );
+            assert!(
+                st.published_stories().is_empty(),
+                "y se tira de verdad: {}",
+                raw
+            );
+            // La sonda de que el board del test PARSEA: sin esto, un JSON mal
+            // escrito daria "todo vacio" y el assert de arriba pasaria sin medir.
+            assert_eq!(st.lane_names[0], "Ñ", "el board del test tiene que PARSEAR");
+            assert!(st.is_continuous("%17"), "y el resto sobrevive: {}", raw);
+        }
     }
 
     #[test]
