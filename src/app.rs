@@ -837,23 +837,36 @@ impl App {
         // hay nada que leer y seria un proceso por ciclo a cambio de nada.
         let waiting = self.stories_awaiting_review();
         let mut events: Vec<Published> = Vec::new();
+        // QUE HAY QUE ESCRIBIR y QUE HAY QUE CONTAR son dos preguntas distintas, y
+        // por eso van en dos variables. Mientras la escritura se decidia con
+        // `events`, un `COMMENTED` —que avanza la marca de agua y NO produce
+        // evento, porque no hay nada que anunciar— dejaba esa marca solo en
+        // memoria: el ciclo siguiente releia el mismo review para volver a no hacer
+        // nada, para siempre. Es la misma familia del `persist()` que faltaba en
+        // este mismo bucle, pero por el camino que no cuenta nada.
+        let mut wrote = false;
         for (key, worktree_path, branch) in waiting {
-            if let Some(e) = self.review_one(&key, &worktree_path, &branch) {
+            let (event, touched) = self.review_one(&key, &worktree_path, &branch);
+            wrote |= touched;
+            if let Some(e) = event {
                 events.push(e);
             }
         }
-        if events.is_empty() {
-            return;
+        if wrote {
+            // Lo local a disco: la marca de agua y las marcas de la tarjeta las
+            // escribio `review_one`, y sin esto durarian hasta cerrar ckan — o sea
+            // que no serian un rastro durable de nada, que es el defecto que ya
+            // costo una ronda con el badge de publicada.
+            self.persist();
         }
-        // Lo local a disco: la marca de agua y las marcas de la tarjeta las
-        // escribio `review_one`, y sin esto durarian hasta cerrar ckan — o sea que
-        // no serian un rastro durable de nada, que es el defecto que ya costo una
-        // ronda con el badge de publicada.
-        self.persist();
         // El agregado es el MISMO que el de `drive_continuous` y no otro: un
         // review procesado es un evento con tarjeta, exactamente como un bloqueo,
         // y solo hay una linea de barra. Duplicar la logica daria dos respuestas
         // que divergirian.
+        //
+        // Y sigue mirando `events` y no `wrote`: un ciclo que solo avanzo la marca
+        // de agua de un `COMMENTED` no tiene nada que anunciar, y pisar la barra
+        // ahi seria el mismo aviso vacio que un polling fallido.
         if let Some(msg) = refresh_summary(&[], &events) {
             self.status = msg;
         }
@@ -891,8 +904,13 @@ impl App {
             .collect()
     }
 
-    /// Lee los reviews de UNA story y actua. Devuelve que contar, o `None` si no
-    /// habia nada nuevo.
+    /// Lee los reviews de UNA story y actua. Devuelve QUE CONTAR —`None` si no
+    /// hay nada que anunciar— y SI ESCRIBIO ALGO en el store, que no es la misma
+    /// pregunta.
+    ///
+    /// Son dos cosas y no una porque divergen justo en `COMMENTED`: avanza la
+    /// marca de agua (escribe) y no anuncia nada (no cuenta). Devolver solo el
+    /// evento hacia que quien llama tuviera que adivinar lo otro, y adivinaba mal.
     ///
     /// # El orden: LOCAL PRIMERO, REMOTO DESPUES
     ///
@@ -906,9 +924,14 @@ impl App {
     /// falla por red le borraria la barra una y otra vez sin que el hubiera hecho
     /// nada. Lo que no se hace tampoco se afirma: la tarjeta se queda como estaba
     /// y el siguiente ciclo lo vuelve a intentar.
-    fn review_one(&mut self, key: &str, worktree_path: &Path, branch: &str) -> Option<Published> {
+    fn review_one(
+        &mut self,
+        key: &str,
+        worktree_path: &Path,
+        branch: &str,
+    ) -> (Option<Published>, bool) {
         let Source::Jira(j) = &self.source else {
-            return None;
+            return (None, false);
         };
         let story = orchestrator::ReviewRef {
             worktree_path,
@@ -917,22 +940,31 @@ impl App {
         };
         // Un error se traga a proposito: ver arriba. Es la unica salida silenciosa
         // de esta funcion, y la que garantiza que un polling fallido no mueva
-        // nada.
-        let outcome = orchestrator::read_reviews(&j.gh, &story).ok()?;
+        // nada. Sin lectura no hay escritura, asi que tampoco hay nada que guardar.
+        let Ok(outcome) = orchestrator::read_reviews(&j.gh, &story) else {
+            return (None, false);
+        };
         // La marca de agua avanza para los TRES desenlaces con submit, `COMMENTED`
         // incluido: es decision tomada, y sin ella ese review se releeria en cada
         // ciclo para volver a no hacer nada. Se escribe ANTES de hablar con Jira
         // —local primero— y por eso vale tambien si el comentario falla: la marca
         // dice HASTA DONDE SE LEYO, no que se lograra escribir.
-        let review_id = outcome.watermark()?.to_string();
+        //
+        // El `true` de "hay que guardar" sale de ESTA MISMA rama y no de un flag
+        // aparte: escribir la marca y decir que se escribio son la misma linea, asi
+        // que no pueden separarse mas adelante.
+        let Some(review_id) = outcome.watermark().map(|s| s.to_string()) else {
+            return (None, false);
+        };
         self.store.set_last_review(key, &review_id);
-        match outcome {
-            // Ya cubierto por el `?` de arriba, pero el `match` lo nombra para que
-            // anadir un desenlace nuevo no compile hasta que alguien decida aqui
-            // que hacer con el.
+        let event = match outcome {
+            // Ya cubierto por el `let ... else` de arriba —sin marca de agua no se
+            // llega— pero el `match` lo nombra para que anadir un desenlace nuevo
+            // no compile hasta que alguien decida aqui que hacer con el.
             orchestrator::ReviewOutcome::Nothing => None,
             // Se VE y no ACTUA: ni mueve la tarjeta ni comenta. La marca de agua
-            // ya avanzo arriba, que es lo unico que este caso hace.
+            // ya avanzo arriba, que es lo unico que este caso hace — y por eso este
+            // camino devuelve `None` como evento pero `true` como escritura.
             orchestrator::ReviewOutcome::Commented { .. } => None,
             orchestrator::ReviewOutcome::Approved { .. } => {
                 // La marca DURABLE, y NADA en Jira: ver `ReviewOutcome::Approved`
@@ -953,8 +985,11 @@ impl App {
                 // le han pedido cambios — al reves, una tarjeta movida sin marca
                 // perderia el aviso en cuanto la barra se sobrescriba.
                 self.store.set_changes_requested(key);
+                // `(None, true)` y no `(None, false)`: la marca de agua y la de
+                // cambios pedidos YA estan escritas dos lineas mas arriba, y salir
+                // diciendo que no se escribio nada las dejaria solo en memoria.
                 let Source::Jira(j) = &self.source else {
-                    return None;
+                    return (None, true);
                 };
                 let out = orchestrator::apply_changes_requested(&j.client, key, &pr_url);
                 let msg = changes_summary(key, &out);
@@ -978,7 +1013,11 @@ impl App {
                     msg,
                 })
             }
-        }
+        };
+        // `true` fijo: aqui solo se llega habiendo escrito la marca de agua, que
+        // es lo que pasa en los TRES desenlaces con submit. Los caminos que NO
+        // escriben salen antes, cada uno con su `false`.
+        (event, true)
     }
 
     /// El summary que el tablero tiene de una story, para el titulo del Pull
@@ -5810,6 +5849,33 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
              'pr create'*) echo https://github.com/me/repo/pull/44; exit 0;;\n\
              esac\nexit 0",
         ),
+        // Publica, el revisor PIDE CAMBIOS (`r1`) y luego —en cuanto exista
+        // `../.gh-second-review`— llega un SEGUNDO review, este `COMMENTED`
+        // (`r2`). Es el caso que reproduce el defecto de la marca de agua: el
+        // primero actua y deja marca, y el segundo NO actua, asi que solo la marca
+        // de agua distingue "leido" de "sin leer".
+        //
+        // El estado va en un fichero junto al worktree y no en una variable de
+        // entorno por lo mismo que `.gh-broken`: la suite corre en HILOS del mismo
+        // proceso y una variable la verian todos los tests a la vez.
+        (
+            "gh-review-changes-then-commented",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*)\n\
+             if [ -f ../.gh-second-review ]; then\n\
+             echo '{\"url\":\"https://github.com/me/repo/pull/46\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"CHANGES_REQUESTED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"},\
+             {\"id\":\"r2\",\"state\":\"COMMENTED\",\"submittedAt\":\"2026-01-02T11:00:00Z\"}]}'\n\
+             else\n\
+             echo '{\"url\":\"https://github.com/me/repo/pull/46\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"CHANGES_REQUESTED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'\n\
+             fi\n\
+             exit 0;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/46; exit 0;;\n\
+             esac\nexit 0",
+        ),
         // Publica bien, pero la LECTURA de los reviews falla. Es la sonda de "si
         // el polling falla, la tarjeta NO se mueve".
         (
@@ -7232,6 +7298,144 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             Some("r1"),
             "la marca de agua avanza tambien con un COMMENTED"
         );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_commented_review_watermark_reaches_the_disk_too() {
+        // EL MISMO ENGANCHE QUE `the_review_marks_reach_the_disk_and_not_just_memory`,
+        // pero por el camino de `COMMENTED`, que es el que NO produce evento. Va
+        // aparte y no como una assercion mas del test de arriba porque aquel mide
+        // sobre `a.store` —la memoria— y aqui lo que se mide es el DISCO: un
+        // `persist()` que solo corriera cuando hay algo que contar dejaria pasar
+        // aquel y caeria aqui.
+        //
+        // Sin esto la marca de agua muere al cerrar ckan y el mismo COMMENTED se
+        // relee en cada ciclo de 60 s para siempre: el invariante que hace segura
+        // la idempotencia deja de cumplirse justo en el desenlace que no actua.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-commented-disk") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-commented");
+        // SONDA DE CONTROL: el disco empieza sin marca de agua. Sin esto, un board
+        // que ya la trajera pasaria el assert de abajo sin que el polling hiciera
+        // nada.
+        assert_eq!(
+            Store::load(a.state()).last_review("RM-9"),
+            None,
+            "sonda: el disco tiene que empezar limpio"
+        );
+
+        assert!(a.poll_reviews(), "primer ciclo");
+
+        // Se relee con `Store::load`, que es lo que `App` hace al arrancar.
+        let back = Store::load(a.state());
+        assert_eq!(
+            back.last_review("RM-9"),
+            Some("r1"),
+            "la marca de agua de un COMMENTED tiene que llegar al DISCO, o el \
+             mismo review se releeria en cada ciclo para siempre"
+        );
+        // Y sigue sin actuar: lo que persiste es HASTA DONDE SE LEYO, no una
+        // accion. Se comprueba en el disco por lo mismo que arriba.
+        assert!(
+            !back.wants_changes("RM-9"),
+            "un COMMENTED no puede dejar la marca de cambios pedidos"
+        );
+        assert!(!back.is_approved("RM-9"), "ni la de aprobada");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_commented_review_after_an_acted_one_still_advances_the_watermark() {
+        // EL CLICK-PATH DE `COMMENTED` DE PUNTA A PUNTA, y el caso que de verdad
+        // ocurre en produccion: el revisor pide cambios (`r1`, que SI actua) y
+        // despues deja un comentario suelto (`r2`, que NO actua).
+        //
+        // Es el caso que el test de arriba no puede cubrir: alli el COMMENTED es el
+        // PRIMER review, asi que la marca de agua pasa de nada a algo. Aqui la
+        // marca YA VALIA `r1`, y lo que se mide es que AVANZA a `r2` — sin eso, el
+        // ciclo de 60 s releeria `r2` para siempre. Un test cuyo caso limite no
+        // puede ocurrir en produccion no prueba el caso limite.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-then-commented") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a =
+            published_and_ready_to_poll(&base, &repo, "gh-review-changes-then-commented");
+
+        // PRIMER CICLO: solo esta `r1`, y actua.
+        assert!(a.poll_reviews(), "primer ciclo");
+        let transitions_after_first = transitions_posted(&seen);
+        let comments_after_first = comments(&seen).len();
+        // Sonda de control: el primero SI actuo. Sin esto, un polling que no
+        // hiciera nada pasaria todo lo de abajo.
+        assert_eq!(comments_after_first, 2, "publicar + pedir cambios");
+        assert_eq!(
+            a.store.last_review("RM-9"),
+            Some("r1"),
+            "sonda: la marca de agua se quedo en el primero"
+        );
+        assert!(a.store.wants_changes("RM-9"), "sonda");
+
+        // LLEGA EL SEGUNDO REVIEW, un COMMENTED. El `gh` falso lo sirve a partir de
+        // ahora.
+        let flag = repo.parent().unwrap_or(&repo).join(".gh-second-review");
+        std::fs::write(&flag, "x").expect("el temporal es nuestro");
+
+        assert!(a.poll_reviews(), "segundo ciclo");
+
+        // 1. LA MARCA DE AGUA AVANZO a `r2`. Es EL efecto de este test.
+        assert_eq!(
+            a.store.last_review("RM-9"),
+            Some("r2"),
+            "la marca de agua tiene que avanzar tambien con un COMMENTED"
+        );
+        // 2. Y LLEGO AL DISCO, que es donde el defecto vivia: en memoria avanzaba
+        // ya, pero el `persist()` no corria porque este desenlace no cuenta nada.
+        assert_eq!(
+            Store::load(a.state()).last_review("RM-9"),
+            Some("r2"),
+            "y al DISCO, o al reiniciar ckan se releeria el mismo COMMENTED"
+        );
+        // 3. Y NO ACTUO: ni movio la tarjeta ni comento.
+        assert_eq!(
+            transitions_posted(&seen),
+            transitions_after_first,
+            "un COMMENTED no mueve la tarjeta"
+        );
+        assert_eq!(
+            comments(&seen).len(),
+            comments_after_first,
+            "un COMMENTED no escribe en Jira: {:?}",
+            comments(&seen)
+        );
+        // La marca del primer review sigue: `r2` no la retira ni la sustituye.
+        assert!(
+            a.store.wants_changes("RM-9"),
+            "el COMMENTED no borra lo que el review anterior pidio"
+        );
+        assert!(!a.store.is_approved("RM-9"));
+
+        // 4. Y UN TERCER CICLO ya no encuentra nada nuevo: es lo que la marca de
+        // agua avanzada compra, y la sonda que distingue "avanzo" de "da igual".
+        let reads_before = review_reads(&repo);
+        assert!(a.poll_reviews(), "tercer ciclo");
+        assert!(
+            review_reads(&repo) > reads_before,
+            "se sigue preguntando cada ciclo: {:?}",
+            gh_log(&repo)
+        );
+        assert_eq!(
+            transitions_posted(&seen),
+            transitions_after_first,
+            "y sigue sin mover nada"
+        );
+        assert_eq!(comments(&seen).len(), comments_after_first, "ni comentar");
+        assert_eq!(a.store.last_review("RM-9"), Some("r2"), "ni retroceder");
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
