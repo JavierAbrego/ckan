@@ -2132,8 +2132,9 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
         )));
     }
 
-    // SIN `wrap`. Cada fila se recorta ya a `CONFIRM_VALUE` con marca (ver
-    // `clip_value`), y dejar el wrap puesto reintroduciria el defecto por la
+    // SIN `wrap`. Cada fila se recorta ya al presupuesto del ancho QUE HAY —
+    // `confirm_value_for(inner.width)`, no una constante de 80 columnas— con marca
+    // (ver `clip_value`), y dejar el wrap puesto reintroduciria el defecto por la
     // puerta de atras: una fila que se partiera en dos volveria a empujar el aviso
     // del Pull Request fuera del cuadro, esta vez despues de haber contado el
     // sobrante.
@@ -3044,6 +3045,53 @@ mod tests {
                 assert!(
                     screen.contains("stays open on GitHub"),
                     "a 80x{} con {} adjuntos el aviso del PR no esta:\n{}",
+                    h,
+                    n,
+                    screen
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_skipped_rows_yield_to_the_pull_request_and_not_at_the_contrary() {
+        // EL ORDEN, MEDIDO POR SU EFECTO. Las filas `skipped:` van DETRAS del aviso
+        // del Pull Request, y esta es la mitad de B2 que la cota de `SKIPPED_ROWS`
+        // NO cubre: con la cota puesta el cuadro cabe entero a 80x24 pase lo que
+        // pase, asi que mover las filas delante no rompe NINGUN test del rango
+        // soportado — MEDIDO, la suite entera sigue verde con el orden invertido.
+        //
+        // Donde se nota es cuando el cuadro SI tiene que recortar, que es por
+        // debajo del minimo declarado. Ahi el orden decide QUIEN cede, y la regla
+        // es que un dato IRREVERSIBLE no cede ante contenido REPETIDO: el aviso
+        // dice que un Pull Request se queda abierto y las filas `skipped:` dicen
+        // literalmente lo mismo cambiando el nombre del fichero.
+        //
+        // MEDIDO con las filas DELANTE (la mutacion), a 80 columnas:
+        //
+        //   h=16 n=3 -> aviso AUSENTE      h=20 n=6 -> aviso AUSENTE
+        //
+        // y con el orden correcto el aviso esta en los dos. Se mide con recorte
+        // ACTIVO a proposito: sin recorte caben las dos cosas y el orden daria
+        // igual, que es justo por lo que la suite no lo veia.
+        for h in [16u16, 18, 20] {
+            for n in [3usize, 4, 6, 14, 40] {
+                let screen = render_start_confirm(&confirm_with_attachments(n), 80, h);
+                // SONDA DE CONTROL: el cuadro tiene que estar recortando de verdad.
+                // Si cupiera entero, este test no estaria midiendo el orden.
+                assert!(
+                    screen.contains("cut off"),
+                    "sonda: a 80x{} con {} adjuntos no hay recorte, el orden no se \
+                     esta midiendo:\n{}",
+                    h,
+                    n,
+                    screen
+                );
+                // LO QUE SE MIDE: lo irreversible sobrevive al recorte.
+                assert!(
+                    screen.contains("stays open on GitHub"),
+                    "a 80x{} con {} adjuntos cedio el aviso del PR en vez de las filas \
+                     repetidas:\n{}",
                     h,
                     n,
                     screen
@@ -4223,4 +4271,3 @@ mod tests {
 
 
 }
-
