@@ -1728,6 +1728,28 @@ pub enum ReviewOutcome {
     /// Hubo submit, pero ni aprueba ni pide cambios (`COMMENTED`). No se actua y
     /// la marca de agua SI avanza, para no releerlo cada ciclo.
     Commented { review_id: String },
+    /// El ULTIMO pronunciamiento del tramo es un `DISMISSED`: el revisor RETIRO
+    /// lo que habia dicho, y sobre el Pull Request ya no consta ningun veredicto.
+    ///
+    /// Variante APARTE de `Commented` aunque las dos "no actuen", y la diferencia
+    /// es lo que hay que hacer con la marca que ya estaba PUESTA. Un `COMMENTED`
+    /// no retira nada —una nota general no anula una peticion de cambios— y por
+    /// eso la marca sigue. Un `DISMISSED` si: si la marca vino de ese review, lo
+    /// que la justificaba ha dejado de ser cierto.
+    ///
+    /// El caso que lo hace falta es el que ocurre EN CICLOS DISTINTOS, no el de
+    /// una sola respuesta: piden cambios (ciclo 1: tarjeta movida, Jira comentado,
+    /// marca escrita) y DESPUES descartan el review (ciclo 2). Ahi la marca ya
+    /// esta en disco, y mientras esto aterrizo en `Commented` no la retiraba nadie
+    /// — MEDIDO, `changes_requested` seguia puesto tras el segundo ciclo, y con
+    /// `APPROVED` igual: la tarjeta lucia `⇧ approved` sobre una aprobacion que
+    /// GitHub ya no tiene. Esa es la que miente de verdad, porque el merge de T14
+    /// va a decidir mirando esa marca.
+    ///
+    /// La otra mitad —descartar y que la tarjeta NO vuelva a desarrollo ni se
+    /// comente— la sigue decidiendo `read_reviews` con la regla del ultimo
+    /// pronunciamiento, y no cambia: un `DISMISSED` no pide trabajo a nadie.
+    Dismissed { review_id: String },
 }
 
 impl ReviewOutcome {
@@ -1742,7 +1764,8 @@ impl ReviewOutcome {
             ReviewOutcome::Nothing => None,
             ReviewOutcome::ChangesRequested { review_id, .. }
             | ReviewOutcome::Approved { review_id }
-            | ReviewOutcome::Commented { review_id } => Some(review_id),
+            | ReviewOutcome::Commented { review_id }
+            | ReviewOutcome::Dismissed { review_id } => Some(review_id),
         }
     }
 }
@@ -1830,18 +1853,22 @@ pub fn read_reviews(gh: &Gh, story: &ReviewRef) -> Result<ReviewOutcome, GhError
         Some(crate::github::Verdict::Approved) => ReviewOutcome::Approved {
             review_id: watermark,
         },
-        // Ni aprobaciones ni peticiones de cambios VIGENTES en el tramo. Tres
-        // caminos llegan aqui y los tres acaban igual —se ve, no se actua, la
-        // marca avanza— pero por motivos distintos:
+        // Un `DISMISSED` que manda: el revisor RETIRO lo que habia dicho. No se
+        // actua —no queda nada que pida trabajo, y este es el caso que antes
+        // resucitaba un `CHANGES_REQUESTED` descartado— pero SI hay que retirar la
+        // marca que ese review dejo puesta, que es lo que lo separa del brazo de
+        // abajo. Ver `ReviewOutcome::Dismissed`.
+        Some(crate::github::Verdict::Dismissed) => ReviewOutcome::Dismissed {
+            review_id: watermark,
+        },
+        // Ni aprobaciones ni peticiones de cambios ni descartes VIGENTES en el
+        // tramo. Dos caminos llegan aqui y los dos acaban igual —se ve, no se
+        // actua, la marca de agua avanza y LAS MARCAS DE LA TARJETA SE QUEDAN—:
         //
-        //   - solo comentarios,
-        //   - un `DISMISSED` que RETIRO la peticion de cambios de antes: no se
-        //     actua porque ya no hay nada que pida trabajo, y este es el caso que
-        //     antes resucitaba un `CHANGES_REQUESTED` descartado,
+        //   - solo comentarios: una nota general no retira una peticion de
+        //     cambios, solo la entierra,
         //   - el tramo vacio de pronunciamientos.
-        Some(crate::github::Verdict::Commented)
-        | Some(crate::github::Verdict::Dismissed)
-        | None => ReviewOutcome::Commented {
+        Some(crate::github::Verdict::Commented) | None => ReviewOutcome::Commented {
             review_id: watermark,
         },
     })

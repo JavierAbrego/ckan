@@ -121,6 +121,27 @@ const CHANGES_MARK: &str = "⚑ review changes";
 /// estrecha.
 const APPROVED_MARK: &str = "⇧ approved";
 
+/// Marca de una story cuyo polling de reviews SE PARO: su worktree ya no existe.
+///
+/// MISMA FAMILIA VISUAL que `⚑ needs you` y `⚑ review changes` —el `⚑` amarillo—
+/// porque significa lo mismo que ellas: ALGO ESPERA POR TI. Aqui lo que espera es
+/// arrancar la story otra vez, sin lo cual no vuelve a haber reviews nunca.
+///
+/// Es el RASTRO DURABLE de un estado permanente, y por eso esta marca existe: la
+/// barra se sobrescribe en el siguiente refresco, asi que un aviso que solo
+/// viviera alli se veria una vez y se perderia — mientras ckan seguia sin pollear
+/// y la tarjeta seguia diciendo `⇧ PR open`, que es lo contrario de lo que pasa.
+///
+/// Vive junto a las otras porque su longitud es el mismo supuesto fragil: tiene
+/// que caber en la seccion mas estrecha (23 columnas de texto a 80x24). MEDIDO:
+/// mide 17 columnas, y con el `⟳ ` de continuous delante 19 — las mismas que
+/// `CHANGES_MARK`, que es el peor caso conocido.
+///
+/// NO lleva la tecla dentro: no cabe (`⚑ polling stopped · s` son 21, y con `⟳ `
+/// 23 justas, que es el borde exacto de la seccion mas estrecha). La instruccion
+/// con la tecla literal va en la barra (`polling_stopped_summary`) y en la ayuda.
+const POLLING_STOPPED_MARK: &str = "⚑ polling stopped";
+
 /// Ancho de la seccion mas estrecha que llega a dibujarse, en columnas.
 ///
 /// A 80x24, que es el minimo que soportamos y el tamano tipico de un pane de
@@ -981,6 +1002,26 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
         ));
         return out;
     }
+    // El polling PARADO gana a las tres marcas de review que vienen detras, y el
+    // motivo es que las CONTRADICE: `⇧ PR open`, `⚑ review changes` y `⇧ approved`
+    // dicen lo que se sabe del Pull Request, y esto dice que ckan YA NO ESTA
+    // MIRANDO — o sea que ninguna de las tres se va a actualizar nunca mas. Dejar
+    // ganar a `⇧ PR open` era exactamente el defecto: la tarjeta afirmaba que
+    // habia PR abierto mientras el polling llevaba muerto desde que se borro el
+    // worktree.
+    //
+    // Solo pierde contra el bloqueo de la sesion, por lo mismo que las demas: eso
+    // es lo que esta parado AHORA. Y se resuelve por CLAVE DE STORY, no por el
+    // pane: aqui el pane no existe casi por definicion.
+    if app.store.polling_stopped(key) {
+        out.push(Span::styled(
+            POLLING_STOPPED_MARK,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        return out;
+    }
     // Cambios pedidos: pegado al bloqueo y con su MISMA familia visual, porque
     // para el usuario es la misma noticia —algo espera por ti— y por eso gana a
     // todo lo que viene detras. Solo pierde contra el bloqueo de la sesion, que es
@@ -1274,6 +1315,12 @@ const JIRA_HELP: &str = "\
    of inventing a state.
 
  PUBLISHING
+   Publishing is not a key: it is what happens when a
+   session signals 'done'. To publish a story again from
+   nothing, press s to start it (that recreates its
+   worktree and its pane), let the session work, and it
+   publishes itself when it finishes.
+
    When a session signals it is done, ckan closes the story
    for you, in this order:
 
@@ -1365,6 +1412,16 @@ const JIRA_HELP: &str = "\
    or pressing c on a live session, clears the marks and
    stops the polling; publishing again replaces them with
    the pull request you just opened.
+
+   The WORKTREE is the one thing the polling cannot do
+   without: gh is asked from inside it. Remove it and the
+   card reads ⚑ polling stopped, ckan stops asking, and it
+   says so once in the bar. That is deliberate — a deleted
+   directory does not come back, so retrying every minute
+   in silence would be doing nothing. Press s to start the
+   story again: that recreates the worktree and the polling
+   resumes. A network failure is the opposite case and is
+   never announced: it retries on its own next cycle.
 
    The pane of a story is looked up in the registry ckan
    writes when it opens it, so it is exact. For panes you
@@ -2402,7 +2459,92 @@ mod tests {
     }
 
     #[test]
-    fn both_review_marks_fit_the_narrowest_section() {
+    fn a_story_whose_polling_stopped_says_so_on_the_card() {
+        // EL RASTRO DURABLE del defecto B1, LEIDO DE LA PANTALLA a 80x24. La barra
+        // se sobrescribe en el siguiente refresco, asi que si esto no llega a la
+        // tarjeta el usuario ve el aviso una vez y lo pierde — mientras ckan sigue
+        // sin pollear y sin volver a decirlo.
+        //
+        // Y gana a `⇧ PR open`, que es la mentira que habia: la tarjeta afirmaba
+        // que hay un Pull Request VIGILADO cuando el polling llevaba muerto desde
+        // que se borro el worktree.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.polling_stopped.push("RM-9".into());
+        let screen = render_board(&a, 80, 24);
+        assert!(screen.contains("polling stopped"), "{}", screen);
+        assert!(
+            !screen.contains("PR open"),
+            "no puede seguir afirmando que hay un PR vigilado:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn the_polling_stopped_mark_beats_the_review_verdicts_it_contradicts() {
+        // LA PRECEDENCIA, con las dos poblaciones que puede tapar. Las tres marcas
+        // hablan del mismo Pull Request y esta dice que ckan YA NO ESTA MIRANDO, o
+        // sea que ninguna de las otras se va a actualizar nunca mas: dejarlas
+        // ganar pintaria un veredicto que puede estar rancio para siempre.
+        //
+        // Se prueban LAS DOS —`⚑ review changes` y `⇧ approved`— porque arreglar
+        // una y olvidarse de la otra es la instancia y no la clase, que es el
+        // defecto que ya costo cinco rondas en este proyecto.
+        let cases: [(fn(&mut crate::store::Store), &str); 2] = [
+            (
+                |s: &mut crate::store::Store| s.set_changes_requested("RM-9"),
+                "review changes",
+            ),
+            (
+                |s: &mut crate::store::Store| s.set_approved("RM-9"),
+                "approved",
+            ),
+        ];
+        for (set, hidden) in cases {
+            let mut a = board_with_assigned_pane("%260", true);
+            a.store.set_published("RM-9", "/x", "feat/rm-9");
+            set(&mut a.store);
+            // SONDA DE CONTROL: sin la marca de polling parado, el veredicto SI se
+            // ve. Sin esto, una tarjeta que no pintara nada pasaria el assert de
+            // abajo igual de bien.
+            let before = render_board(&a, 80, 24);
+            assert!(
+                before.contains(hidden),
+                "sonda: {} tiene que verse cuando el polling sigue vivo:\n{}",
+                hidden,
+                before
+            );
+
+            a.store.polling_stopped.push("RM-9".into());
+            let screen = render_board(&a, 80, 24);
+            assert!(screen.contains("polling stopped"), "{}", screen);
+            assert!(
+                !screen.contains(hidden),
+                "{} no puede ganar a un polling parado: es un veredicto que ya no \
+                 se actualiza:\n{}",
+                hidden,
+                screen
+            );
+        }
+    }
+
+    #[test]
+    fn a_blocked_session_still_wins_over_the_polling_stopped_mark() {
+        // Y ESTA pierde contra el bloqueo de la sesion, por el MISMO criterio que
+        // las demas marcas de review: un bloqueo es lo que esta parado AHORA
+        // esperando al usuario. La precedencia es una cadena y hay que medir el
+        // eslabon nuevo por los dos lados, no solo por el que se acaba de anadir.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.polling_stopped.push("RM-9".into());
+        a.store.set_blocked("%260");
+        let screen = render_board(&a, 80, 24);
+        assert!(screen.contains("needs you"), "{}", screen);
+        assert!(!screen.contains("polling stopped"), "{}", screen);
+    }
+
+    #[test]
+    fn every_review_mark_fits_the_narrowest_section() {
         // Su longitud es el mismo supuesto fragil que la de las otras marcas:
         // tienen que caber en la seccion mas estrecha que llega a dibujarse. El
         // ancho REAL sale del `Layout`, no de un numero cableado, para que la
@@ -2410,8 +2552,12 @@ mod tests {
         //
         // Con el `⟳ ` de continuous delante, que es el peor caso: las dos cosas
         // pueden verse a la vez.
+        //
+        // LAS TRES marcas y no dos: la del polling parado entra en la misma lista
+        // porque su longitud es el mismo supuesto fragil, y dejarla fuera seria
+        // volver a medir la instancia en vez de la clase.
         let text = NARROWEST_SECTION - 2; // la barra lateral y su espacio
-        for mark in [CHANGES_MARK, APPROVED_MARK] {
+        for mark in [CHANGES_MARK, APPROVED_MARK, POLLING_STOPPED_MARK] {
             let worst = format!("⟳ {}", mark);
             assert!(
                 worst.chars().count() <= text,

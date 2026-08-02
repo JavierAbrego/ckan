@@ -176,6 +176,21 @@ pub struct PrReviews {
 pub enum GhError {
     /// No se pudo lanzar `gh` (no esta instalado, o no esta en el PATH).
     Missing { source: String },
+    /// El directorio desde el que hay que ejecutar `gh` YA NO EXISTE.
+    ///
+    /// Variante APARTE de `Missing` y no un caso suyo, aunque el error del
+    /// sistema sea el mismo `ENOENT`: el que falta no es el CLI, es el worktree.
+    /// Mientras los dos compartieron variante, borrar el worktree de una story
+    /// publicada —lo normal: publicar es lo ultimo que hace la sesion, el
+    /// worktree ya no sirve y ocupa disco, y la propia ayuda lo sugiere— le decia
+    /// al usuario "Install the GitHub CLI and make sure it is on your PATH", o
+    /// sea que le mandaba a arreglar lo que no esta roto.
+    ///
+    /// Y su desenlace es el otro motivo, que pesa mas: esto es un fallo
+    /// PERMANENTE. Un directorio que no existe no vuelve a existir por esperar,
+    /// asi que reintentarlo en silencio cada ciclo es no hacer nada, para
+    /// siempre. Ver `GhError::is_permanent`.
+    WorktreeGone { dir: String },
     /// `gh` esta, pero no hay sesion iniciada.
     NotAuthenticated { detail: String },
     /// El repo no tiene remoto en GitHub, o `gh` no lo reconoce como tal.
@@ -226,6 +241,30 @@ impl GhError {
     pub fn pr_is_unconfirmed(&self) -> bool {
         matches!(self, GhError::NoUrl { .. } | GhError::TimedOut { .. })
     }
+
+    /// Si este error NO se va a arreglar solo por reintentar.
+    ///
+    /// Se decide con el error TIPADO y no mirando su texto, igual que
+    /// `pr_is_unconfirmed`, y existe por la misma razon: quien redacta el aviso
+    /// —y quien decide si callarse— necesita saber QUE clase de fallo tiene
+    /// delante.
+    ///
+    /// El polling de reviews se traga sus errores a proposito, y para un fallo
+    /// TRANSITORIO eso es correcto: un timeout de red o un 502 no pueden borrar
+    /// la barra cada minuto sin que el usuario haya pedido nada, y el ciclo
+    /// siguiente lo reintenta solo. Pero un worktree borrado no vuelve: ahi
+    /// "reintentar en silencio" es lanzar un proceso por ciclo que falla siempre
+    /// y no decir nada nunca, o sea el descarte silencioso con otro nombre.
+    ///
+    /// HOY solo `WorktreeGone` es permanente, y no es una lista provisional: los
+    /// demas son de red (`TimedOut`, `ReviewsFailed`), de sesion
+    /// (`NotAuthenticated`, que el usuario arregla sin tocar ckan) o de una
+    /// salida que puede venir bien la proxima vez. Un `Missing` de verdad —`gh`
+    /// desinstalado— tampoco entra: se arregla instalandolo, y entonces el ciclo
+    /// siguiente funciona sin que ckan haya tenido que apagar nada.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, GhError::WorktreeGone { .. })
+    }
 }
 
 impl std::fmt::Display for GhError {
@@ -235,6 +274,18 @@ impl std::fmt::Display for GhError {
                 f,
                 "cannot run gh: {}. Install the GitHub CLI and make sure it is on your PATH.",
                 source
+            ),
+            // Instruccion propia y con LA TECLA LITERAL, que es el estandar de
+            // `RETRY`: lo que devuelve el worktree es volver a arrancar la story,
+            // y eso es `s`. Decir solo "the worktree is gone" describiria el
+            // sintoma y dejaria al usuario adivinando la secuencia.
+            //
+            // La ruta va AL FINAL porque es el unico campo de longitud libre de
+            // la linea: lo que ckan sabe y que hacer van delante y no se recortan.
+            GhError::WorktreeGone { dir } => write!(
+                f,
+                "the worktree is gone, so gh cannot run; press s to start the story again: {}",
+                dir
             ),
             GhError::NotAuthenticated { detail } => write!(
                 f,
@@ -620,9 +671,7 @@ impl Gh {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| GhError::Missing {
-                source: e.to_string(),
-            })?;
+            .map_err(|e| spawn_error(dir, e))?;
         // Los dos hilos arrancan ANTES del bucle: si esperaran a que el proceso
         // terminase, no habria nadie vaciando la tuberia y el hijo no terminaria.
         let drain_out = child.stdout.take().map(drain);
@@ -698,6 +747,33 @@ impl Gh {
                 }
             }
         }
+    }
+}
+
+/// Por que no se pudo LANZAR `gh`: porque no esta, o porque el directorio desde
+/// el que habia que lanzarlo ya no existe.
+///
+/// Los dos llegan aqui con el MISMO `ErrorKind::NotFound` —`.current_dir()` de
+/// un directorio borrado da `ENOENT`, igual que un ejecutable que no esta en el
+/// PATH— y hasta con el mismo texto ("No such file or directory"). Distinguirlos
+/// mirando la cadena por dentro seria justo lo que este repo no hace; se
+/// distinguen PREGUNTANDO POR EL DIRECTORIO, que es el dato que decide.
+///
+/// Se pregunta SOLO cuando el lanzamiento ya fallo, no antes de cada invocacion:
+/// en el camino bueno el `stat` no aporta nada, y comprobar-y-luego-usar tampoco
+/// cierra la carrera —el directorio puede desaparecer entre las dos—. Aqui el
+/// fallo ya ocurrio y lo unico que queda por decidir es COMO se llama.
+///
+/// Si el directorio SI existe, el que falta es `gh`: se devuelve `Missing`, que
+/// es lo que era antes y sigue siendo correcto ahi.
+fn spawn_error(dir: &Path, e: std::io::Error) -> GhError {
+    if !dir.is_dir() {
+        return GhError::WorktreeGone {
+            dir: dir.display().to_string(),
+        };
+    }
+    GhError::Missing {
+        source: e.to_string(),
     }
 }
 

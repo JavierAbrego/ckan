@@ -168,6 +168,25 @@ pub struct Store {
     /// revisar) tiene que poder existir sin inventarse un tercer valor.
     #[serde(default)]
     pub approved: Vec<String>,
+    /// Stories cuyo polling de reviews se PARO porque su worktree ya no existe.
+    ///
+    /// Es un estado PERMANENTE y por eso llega al disco, al reves que un fallo de
+    /// red: sin esto, ckan lanzaba un `gh` por ciclo que fallaba siempre, se
+    /// tragaba el error en silencio y la tarjeta seguia diciendo `⇧ PR open`
+    /// indefinidamente. Un fallo permanente no se trata como uno transitorio.
+    ///
+    /// Va por `story_key` como las otras dos marcas de review, y por el mismo
+    /// motivo: la noticia es de la tarjeta y el pane de una story publicada suele
+    /// estar cerrado. Y tiene que sobrevivir al reinicio porque LA BARRA SE
+    /// SOBRESCRIBE — un estado del que solo queda rastro en la barra es un estado
+    /// que el usuario ve una vez y pierde.
+    ///
+    /// La retirada la decide `set_published`, via `clear_reviews`: republicar es
+    /// exactamente el hecho que hace que esto deje de ser cierto, porque escribe
+    /// un worktree nuevo. Es la regla de siempre — un aviso local solo se retira
+    /// cuando el hecho que lo motivo ha dejado de ser cierto.
+    #[serde(default)]
+    pub polling_stopped: Vec<String>,
 }
 
 fn default_order() -> Vec<usize> {
@@ -200,9 +219,35 @@ where
     // Aqui la lista vieja ni se materializa.
     let v = serde_json::Value::deserialize(d)?;
     match v {
-        serde_json::Value::Object(_) => {
-            serde_json::from_value(v).map_err(serde::de::Error::custom)
-        }
+        // ENTRADA A ENTRADA, y no `from_value` sobre el objeto entero.
+        //
+        // Con la conversion en bloque, UN valor que no encajara en `PublishedPr`
+        // devolvia `Err`, y ese `Err` tumbaba el `Deserialize` del `Store`
+        // COMPLETO — que `Store::load` degrada con `unwrap_or_default()`. O sea
+        // que la tolerancia de este lector cubria la forma EXTERIOR del campo y
+        // no lo de dentro, y ahi el precio era el board entero: MEDIDO con
+        // `{"RM-9":{"branch":"feat/rm-9"}}` (sin `worktree_path`), el tablero
+        // salia `1 · (unnamed)`, sin notas y sin prompts, y la barra decia
+        // `ready`. El caso cubierto avisaba y conservaba; el que no, callaba y
+        // destruia.
+        //
+        // Y el disparador mas probable no es un usuario editando JSON A MANO: es
+        // la ckan de la version SIGUIENTE. Un formato tiene DOS direcciones, y la
+        // que ocurre a todos los usuarios en cada release es la segunda —el board
+        // escrito hoy, leido por la version de manana—. En cuanto `PublishedPr`
+        // gane un campo obligatorio (T14 necesita la url del Pull Request), TODAS
+        // las entradas escritas por esta version dejan de encajar. Con la
+        // conversion en bloque eso se llevaba el board entero por delante y sin
+        // avisar; entrada a entrada se pierden las marcas —que es el precio
+        // acotado y ya aceptado— y el resto del estado sobrevive.
+        serde_json::Value::Object(o) => Ok(o
+            .into_iter()
+            .filter_map(|(k, v)| {
+                serde_json::from_value::<PublishedPr>(v)
+                    .ok()
+                    .map(|pr| (k, pr))
+            })
+            .collect()),
         // Una lista es el formato anterior; cualquier otra cosa es un fichero que
         // ya no reconocemos. Los dos degradan a vacio y NINGUNO tumba la lectura
         // del resto del board, que es lo que este lector existe para impedir.
@@ -217,26 +262,59 @@ where
 /// llegar a un campo hermano. Se mira el JSON en crudo, que es exactamente lo que
 /// el lector recibe.
 ///
-/// Las dos funciones deciden LO MISMO —hay descarte si y solo si `published`
-/// existe y no es un objeto—, y el reparto es a proposito: alli se decide QUE se
-/// devuelve y aqui CUANTO se perdio. Antes divergian, y el comentario afirmaba lo
-/// contrario: el lector tiraba cualquier forma no-objeto mientras esto solo
-/// contaba las listas, asi que un `"published":"%17"` se descartaba EN SILENCIO —
-/// justo el defecto que este recuento existe para cerrar.
+/// Las dos funciones tienen que decidir LO MISMO: hay descarte exactamente
+/// cuando `published_compat` deja fuera algo que el fichero traia. El reparto es
+/// a proposito —alli se decide QUE se devuelve y aqui CUANTO se perdio— y la
+/// equivalencia hay que mantenerla a mano en los TRES casos, que son estos:
+///
+///   - `published` NO es un objeto: se tira entero. Una lista es el formato
+///     anterior y se sabe cuantas entradas traia; cualquier otra forma (un
+///     escalar, un `null`) tambien se tira, pero cuantas habia no consta.
+///   - `published` ES un objeto y alguna entrada no encaja en `PublishedPr`: se
+///     tiran ESAS y el resto del board sobrevive. Aqui el numero SI se sabe,
+///     porque se cuentan las que no encajan una a una.
+///   - `published` es un objeto y todas encajan: no se tira nada.
+///
+/// El doc que habia aqui decia que "hay descarte si y solo si `published` existe
+/// y no es un objeto". Era una premisa MEDIBLE escrita sin medir, y era FALSA:
+/// una entrada mal formada DENTRO de un objeto tambien se descarta —antes se
+/// llevaba el board entero por delante— y esto devolvia `Nothing`, o sea que no
+/// avisaba de nada. MEDIDO con `{"RM-9":{"branch":"feat/rm-9"}}`: barra `ready`,
+/// tablero `1 · (unnamed)`, notas y prompts perdidos, ni una palabra.
 ///
 /// Lo que NO se puede unificar es el numero, y por eso `Dropped` tiene dos
-/// variantes: de una lista se sabe cuantas stories habia; de un escalar no se
-/// sabe, y decir "1" seria inventar el dato. Un aviso que miente es peor que
-/// ningun aviso, asi que ese caso se cuenta como descarte SIN cifra y la frase lo
-/// dice de otra manera.
+/// variantes: de una lista y de un objeto se sabe cuantas entradas se fueron; de
+/// un escalar no se sabe, y decir "1" seria inventar el dato. Un aviso que miente
+/// es peor que ningun aviso, asi que ese caso se cuenta como descarte SIN cifra y
+/// la frase lo dice de otra manera.
 ///
-/// `published` AUSENTE o ya en forma de objeto no tira nada: no hay nada que
-/// contar y un aviso sin motivo es ruido. Una lista VACIA tampoco: existia, pero
-/// no llevaba ninguna story dentro.
+/// `published` AUSENTE, o un objeto cuyas entradas encajan todas, no tira nada:
+/// no hay nada que contar y un aviso sin motivo es ruido. Una lista VACIA
+/// tampoco: existia, pero no llevaba ninguna story dentro.
 fn dropped_published_in(raw: &str) -> Dropped {
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(serde_json::Value::Object(o)) => match o.get("published") {
-            None | Some(serde_json::Value::Object(_)) => Dropped::Nothing,
+            None => Dropped::Nothing,
+            // El MISMO criterio que `published_compat`, entrada a entrada: se
+            // cuentan las que ese lector deja fuera. Es la unica forma de que las
+            // dos no vuelvan a divergir — se pregunta lo mismo, con el mismo tipo
+            // de destino, en vez de razonar aparte sobre que deberia encajar.
+            //
+            // Y por eso el recuento SOBREVIVE a que `PublishedPr` gane campos:
+            // cuando T14 le anada la url del Pull Request, las entradas escritas
+            // por esta version dejaran de encajar y esto las contara solas, sin
+            // que nadie tenga que acordarse de tocar aqui.
+            Some(serde_json::Value::Object(m)) => {
+                let bad = m
+                    .values()
+                    .filter(|v| serde_json::from_value::<PublishedPr>((*v).clone()).is_err())
+                    .count();
+                if bad == 0 {
+                    Dropped::Nothing
+                } else {
+                    Dropped::Marks(bad)
+                }
+            }
             Some(serde_json::Value::Array(a)) if a.is_empty() => Dropped::Nothing,
             Some(serde_json::Value::Array(a)) => Dropped::Marks(a.len()),
             // Ni objeto ni lista: `published_compat` tambien lo tira, asi que
@@ -282,6 +360,7 @@ impl Default for Store {
             reviews: HashMap::new(),
             changes_requested: Vec::new(),
             approved: Vec::new(),
+            polling_stopped: Vec::new(),
         }
     }
 }
@@ -620,8 +699,58 @@ impl Store {
     /// story — y el review que venga despues sera otro, con otro id.
     pub fn clear_reviews(&mut self, story_key: &str) {
         self.reviews.remove(story_key);
+        self.clear_review_marks(story_key);
+        // El aviso de polling parado se va POR AQUI, con las demas marcas, y no
+        // por su cuenta: `set_published` llama a esto, y republicar escribe un
+        // worktree nuevo — o sea que el hecho que motivo el aviso (no habia
+        // directorio desde el que preguntar) ha dejado de ser cierto. Tenerlo en
+        // la misma funcion es lo que hace inexpresable retirar unas marcas y
+        // dejarse esta, que es el defecto que `clear_reviews` existe para cerrar.
+        //
+        // Y va aqui y NO en `clear_review_marks`: aquella la llama tambien un
+        // `DISMISSED`, que solo retira lo que la tarjeta afirma del Pull Request.
+        // Un review descartado no devuelve un worktree borrado.
+        self.polling_stopped.retain(|k| k != story_key);
+    }
+
+    /// Retira las dos marcas VISIBLES del review —cambios pedidos y aprobada— sin
+    /// tocar la marca de agua.
+    ///
+    /// Va aparte de `clear_reviews` porque hay un caso que necesita justo esta
+    /// mitad: un `DISMISSED` que retira el ultimo pronunciamiento. Ahi lo que la
+    /// tarjeta AFIRMA ha dejado de ser cierto —el revisor retiro lo que dijo—
+    /// pero HASTA DONDE SE LEYO sigue siendo verdad, y borrar la marca de agua
+    /// haria que ese mismo review se releyera cada ciclo para volver a no hacer
+    /// nada.
+    ///
+    /// Las dos se retiran JUNTAS y no una segun el caso: son el veredicto del
+    /// ultimo review y se excluyen entre si (ver `set_changes_requested`), asi que
+    /// cuando ese veredicto se retira no queda ninguna de las dos en pie. Que
+    /// vayan en una funcion y no en dos lineas sueltas es lo que hace inexpresable
+    /// retirar la que se recuerda y dejarse la otra — y la que se olvidaba era
+    /// justo `approved`, la que miente.
+    pub fn clear_review_marks(&mut self, story_key: &str) {
         self.changes_requested.retain(|k| k != story_key);
         self.approved.retain(|k| k != story_key);
+    }
+
+    /// Si el polling de esa story esta PARADO porque su worktree desaparecio.
+    pub fn polling_stopped(&self, story_key: &str) -> bool {
+        self.polling_stopped.iter().any(|k| k == story_key)
+    }
+
+    /// Anota que el polling de esa story se paro, y dice SI ES NUEVO.
+    ///
+    /// Devuelve `false` cuando ya estaba anotado, y eso es lo que hace que el
+    /// aviso se diga UNA vez y no en cada ciclo: el estado es estable, asi que
+    /// sin esto la barra repetiria la misma frase cada minuto para siempre. La
+    /// tarjeta, que es el rastro durable, la lleva igual desde la primera.
+    pub fn stop_polling(&mut self, story_key: &str) -> bool {
+        if self.polling_stopped(story_key) {
+            return false;
+        }
+        self.polling_stopped.push(story_key.to_string());
+        true
     }
 
     /// Deja lane_order como una permutacion valida de 0..N_LANES.
