@@ -364,6 +364,16 @@ fn run<B: Backend>(
             last = Instant::now();
         }
 
+        // El polling de los reviews va APARTE del refresco y con su propio
+        // periodo, que se mira dentro de `poll_reviews`: cada ciclo lanza un
+        // proceso `gh` por story publicada, y meterlo en los 2 s del tablero
+        // serian N procesos cada dos segundos. Ver `app::REVIEW_POLL`.
+        //
+        // Se llama en cada vuelta y no cada `REFRESH` a proposito: quien decide
+        // si toca es el reloj de `App`, que es donde vive el estado que lo
+        // implementa. Colgarlo del `if` de arriba ataria los dos periodos.
+        app.poll_reviews();
+
         if app.should_quit {
             app.persist();
             return Ok(());

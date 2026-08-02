@@ -1676,6 +1676,199 @@ fn move_to_review(client: &JiraClient, key: &str) -> Result<String, JiraError> {
     }))
 }
 
+/// Lo que hay que saber de una story para leer sus reviews. Se pasa junta por el
+/// mismo motivo que `PublishRef` y `StoryRef`: una fila de `&str` se puede
+/// intercambiar sin que el compilador diga nada.
+///
+/// NO lleva la clave de la story, al reves que sus dos hermanas: leer los reviews
+/// es una pregunta a GitHub, y GitHub no sabe de Jira. Lo que hace falta es donde
+/// mirar (worktree y rama) y hasta donde se leyo. Llevarla solo para no usarla
+/// seria un campo que miente sobre lo que la operacion necesita.
+pub struct ReviewRef<'a> {
+    /// El worktree desde el que se pregunta a `gh`. Sale del REGISTRO, igual que
+    /// al publicar: es el que la story tiene de verdad.
+    pub worktree_path: &'a Path,
+    /// La rama cuyo Pull Request se consulta. Del registro por lo mismo.
+    pub branch: &'a str,
+    /// El id del ultimo review ya procesado, o `None` si no se ha leido ninguno.
+    /// ES LA MARCA DE AGUA, y viene del store: el orchestrator no guarda estado
+    /// propio.
+    pub last_seen: Option<&'a str>,
+}
+
+/// Lo que hay que hacer con una story tras leer sus reviews.
+///
+/// Es un enum y no un `Option<Review>` porque los cuatro desenlaces piden cosas
+/// distintas de quien llama —mover la tarjeta, solo pintar, avanzar la marca de
+/// agua y ya, o no tocar nada— y con un tipo abierto olvidarse de uno
+/// compilaria. Aqui NO se ha escrito nada todavia: esto solo dice que paso.
+#[derive(Debug)]
+pub enum ReviewOutcome {
+    /// No hay nada nuevo: ni reviews, o todos por debajo de la marca de agua.
+    /// NO se toca ni la tarjeta ni el disco.
+    Nothing,
+    /// El ultimo review con submit pide CAMBIOS. Lleva su id para que la marca
+    /// de agua avance con lo que de verdad se proceso, y la url del Pull Request
+    /// para que el comentario de Jira pueda enlazarlo.
+    ChangesRequested { review_id: String, pr_url: String },
+    /// El ultimo review con submit APRUEBA.
+    ///
+    /// NO TIENE FUNCION HERMANA DE `apply_changes_requested`, Y ESO ES
+    /// DELIBERADO: al aprobar no se comenta en Jira. La asimetria con la peticion
+    /// de cambios no es un olvido ni una simplificacion — "me han pedido cambios"
+    /// es un hito que CAMBIA lo que hay que hacer, y por eso merece una linea en
+    /// el historial de la tarjeta; "me han aprobado" no cambia nada todavia,
+    /// porque el hito real es el merge (T14) y ese si lo escribira. Comentar los
+    /// dos llenaria la tarjeta de lineas que no piden nada a nadie, que es como se
+    /// vuelve inservible un historial.
+    ///
+    /// Lo que si queda es la marca en la tarjeta del tablero, que es donde el
+    /// usuario mira, y la marca de agua, para no releerlo.
+    Approved { review_id: String },
+    /// Hubo submit, pero ni aprueba ni pide cambios (`COMMENTED`). No se actua y
+    /// la marca de agua SI avanza, para no releerlo cada ciclo.
+    Commented { review_id: String },
+}
+
+impl ReviewOutcome {
+    /// El id hasta el que hay que avanzar la marca de agua, si hay alguno.
+    ///
+    /// Existe para que quien llama no tenga que repetir el `match` con tres
+    /// brazos iguales y uno distinto: el `Commented` avanza igual que los otros
+    /// dos —es decision tomada— y tenerlo escrito en un solo sitio hace
+    /// inexpresable avanzar en dos de los tres y dejarse el tercero.
+    pub fn watermark(&self) -> Option<&str> {
+        match self {
+            ReviewOutcome::Nothing => None,
+            ReviewOutcome::ChangesRequested { review_id, .. }
+            | ReviewOutcome::Approved { review_id }
+            | ReviewOutcome::Commented { review_id } => Some(review_id),
+        }
+    }
+}
+
+/// Lee los reviews del Pull Request de una story y dice que hacer con ellos.
+///
+/// NO escribe nada: ni en Jira ni en disco. Es la mitad que puede fallar por red
+/// y se separa de la que actua (`apply_changes_requested`) porque la decision
+/// tomada es que SI EL POLLING FALLA, LA TARJETA NO SE MUEVE — y con las dos
+/// mitades juntas ese orden dependeria de acordarse, no del tipo.
+///
+/// # Solo el ULTIMO review manda
+///
+/// Los reviews vienen ordenados por fecha de envio y aqui se mira el ultimo por
+/// encima de la marca de agua, no todos. Un revisor que pide cambios y luego
+/// aprueba dejo la story aprobada: aplicar los dos en orden la devolveria a
+/// desarrollo y la marcaria aprobada en la misma pasada, o sea dos acciones
+/// contradictorias por un solo estado real. Los anteriores no se pierden: la
+/// marca de agua salta hasta el ultimo, que es lo que "hasta donde se leyo"
+/// significa.
+///
+/// # La marca de agua es lo que hace esto idempotente
+///
+/// Un review cuyo id ya esta guardado NO vuelve a actuar. Se comparan IDS y no
+/// fechas: dos reviews pueden compartir `submittedAt` y una fecha no identifica a
+/// nadie.
+pub fn read_reviews(gh: &Gh, story: &ReviewRef) -> Result<ReviewOutcome, GhError> {
+    let pr = gh.list_reviews(story.worktree_path, story.branch)?;
+    // El corte es por POSICION del id ya visto, no por fecha: la lista viene
+    // ordenada, asi que todo lo que hay detras del ultimo procesado es lo nuevo.
+    // Si el id guardado ya no aparece —el review se borro en GitHub— se toma la
+    // lista entera: es lo unico que se puede afirmar, y volver a actuar el ultimo
+    // es preferible a callar uno nuevo para siempre.
+    let fresh = match story.last_seen.and_then(|seen| {
+        pr.reviews
+            .iter()
+            .position(|r| r.id == seen)
+            .map(|i| &pr.reviews[i + 1..])
+    }) {
+        Some(rest) => rest,
+        None => &pr.reviews[..],
+    };
+    let Some(last) = fresh.last() else {
+        return Ok(ReviewOutcome::Nothing);
+    };
+    let review_id = last.id.clone();
+    Ok(match last.verdict {
+        crate::github::Verdict::ChangesRequested => ReviewOutcome::ChangesRequested {
+            review_id,
+            pr_url: pr.url,
+        },
+        crate::github::Verdict::Approved => ReviewOutcome::Approved { review_id },
+        crate::github::Verdict::Commented => ReviewOutcome::Commented { review_id },
+    })
+}
+
+/// Lo que quedo hecho al llevar a la tarjeta que el revisor pide cambios.
+///
+/// Las dos mitades se cuentan por separado —y con su motivo cuando fallan— por
+/// lo MISMO que en `BlockedStory`, que es su gemelo: son independientes, y la
+/// tarjeta puede quedarse donde estaba mientras el comentario se escribe igual.
+/// Es el caso de un proyecto cuyo workflow no ofrece el salto de vuelta.
+#[derive(Debug, Clone, Default)]
+pub struct ChangesRequested {
+    /// Estado al que volvio la tarjeta, si volvio.
+    pub moved_to: Option<String>,
+    /// Por que no se movio. `None` con `moved_to` a `Some` es el caso bueno.
+    pub move_failed: Option<String>,
+    /// Si el fallo al mover fue "este proyecto no ofrece ningun estado de
+    /// desarrollo desde donde esta la tarjeta" y no una averia.
+    ///
+    /// Se guarda APARTE del texto de `move_failed` y se decide AQUI, con el error
+    /// aun TIPADO, por el mismo motivo que `BlockedStory::no_blocked_state`: el
+    /// texto de `TransitionUnavailable` mide 199 columnas para las 78 de la barra,
+    /// asi que la frase corta que si cabe tiene que afirmar la causa correcta —y
+    /// culpar al workflow de un corte de red seria un aviso que miente.
+    pub no_dev_state: bool,
+    /// Por que no se pudo comentar. `None` es que quedo escrito.
+    pub comment_failed: Option<String>,
+    /// Si el fallo al comentar fue "el servidor contesto 2xx con algo que no es
+    /// el comentario". Aparte por el mismo motivo, y decidido igual.
+    pub comment_rejected: bool,
+}
+
+/// Lleva a la tarjeta que el revisor ha pedido cambios: la devuelve al estado de
+/// desarrollo y comenta el enlace al Pull Request.
+///
+/// # El reparto es el de `block_story`, y a proposito
+///
+/// Mover PRIMERO y comentar DESPUES, y el fallo de lo primero no aborta lo
+/// segundo. Mover la tarjeta es lo OPCIONAL —hay workflows que no ofrecen la
+/// vuelta— y contar que hay cambios pedidos es lo que no se puede perder. Es la
+/// TERCERA vez que aparece este caso en el proyecto (`block_story`,
+/// `publish_story`, y esto): mismo reparto, no uno nuevo.
+///
+/// NO se inventa estado si ningun candidato de `DEV_STATES` esta disponible. Se
+/// comenta igual y se avisa, con el error TIPADO — `In Dev` lo nombra el goal
+/// pero MEDIDO no existe ni en RM ni en VT, y mover una tarjeta a un estado que
+/// el equipo no usa es peor que no moverla.
+///
+/// # Por que el comentario lleva UN ENLACE y no los comentarios del review
+///
+/// Copiarlos crearia una segunda copia que se desincroniza en cuanto el revisor
+/// edite el suyo en GitHub — la misma razon por la que el cuerpo del Pull Request
+/// lleva un enlace a la story y no su descripcion (ver `pr_body`). Un enlace no
+/// se desincroniza nunca. Mandarselos a la sesion para que los resuelva es otra
+/// cosa y va aparte (T13b).
+pub fn apply_changes_requested(client: &JiraClient, key: &str, pr_url: &str) -> ChangesRequested {
+    let mut out = ChangesRequested::default();
+    match move_to_dev(client, key) {
+        Ok(to) => out.moved_to = Some(to),
+        Err(e) => {
+            out.no_dev_state = matches!(e, JiraError::TransitionUnavailable { .. });
+            out.move_failed = Some(e.to_string());
+        }
+    }
+    // El texto se monta AQUI y no en `jira.rs`, igual que el del bloqueo: alli
+    // esta el transporte, y como se le cuenta al equipo que hay cambios pedidos
+    // es una decision de producto. El prefijo `ckan · ` lo pone `add_comment`.
+    if let Err(e) = client.add_comment(key, &format!("changes requested: {}", pr_url)) {
+        out.comment_rejected = matches!(e, JiraError::BadResponse { .. });
+        out.comment_failed = Some(e.to_string());
+    }
+    out
+}
+
 /// Como se nombra el destino antes de arrancar, para que la confirmacion diga a
 /// donde va la tarjeta.
 ///
@@ -3324,6 +3517,179 @@ mod tests {
         assert!(is_blocked_state("blocked"));
         assert!(is_blocked_state("  BLOCKED  "));
         assert!(is_blocked_state("On  Hold"));
+    }
+
+    // ---- LA DECISION SOBRE LOS REVIEWS (T13) ------------------------------
+    //
+    // `read_reviews` es la mitad que LEE y decide, sin escribir nada. Se ejercita
+    // con un `gh` de mentira propio de este modulo: NADA de PRs reales.
+
+    /// Un `gh` de mentira que contesta un JSON de reviews fijo.
+    ///
+    /// Se escriben TODOS de golpe por el mismo motivo MEDIDO que en
+    /// `github::tests::fake_gh`: escribir un fichero mientras otro hilo hace
+    /// `fork`+`exec` da ETXTBSY, y un flaky es peor que ningun test.
+    fn reviews_gh(name: &str) -> std::path::PathBuf {
+        static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            let dir =
+                std::env::temp_dir().join(format!("ckan-orch-reviews-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            for (n, body) in REVIEWS_GH {
+                let path = dir.join(n);
+                let _ = std::fs::write(&path, format!("#!/bin/sh\n{}\n", body));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            dir
+        });
+        assert!(
+            REVIEWS_GH.iter().any(|(n, _)| *n == name),
+            "{} no esta en REVIEWS_GH: dalo de alta alli, no lo escribas al vuelo",
+            name
+        );
+        dir.join(name)
+    }
+
+    /// Un JSON de reviews con la url del PR y la lista que se le pase.
+    macro_rules! reviews_json {
+        ($($r:expr),* $(,)?) => {
+            concat!(
+                "echo '{\"url\":\"https://github.com/me/repo/pull/42\",\"reviews\":[",
+                $($r,)*
+                "]}'"
+            )
+        };
+    }
+
+    const REVIEWS_GH: &[(&str, &str)] = &[
+        ("orch-none", "echo '{\"url\":\"https://x/1\",\"reviews\":[]}'"),
+        (
+            "orch-changes",
+            reviews_json!(
+                r#"{"id":"r1","state":"APPROVED","submittedAt":"2026-01-01T00:00:00Z"},"#,
+                r#"{"id":"r2","state":"CHANGES_REQUESTED","submittedAt":"2026-01-02T00:00:00Z"}"#
+            ),
+        ),
+        (
+            "orch-approved",
+            reviews_json!(
+                r#"{"id":"r1","state":"CHANGES_REQUESTED","submittedAt":"2026-01-01T00:00:00Z"},"#,
+                r#"{"id":"r2","state":"APPROVED","submittedAt":"2026-01-02T00:00:00Z"}"#
+            ),
+        ),
+        (
+            "orch-commented",
+            reviews_json!(r#"{"id":"r5","state":"COMMENTED","submittedAt":"2026-01-02T00:00:00Z"}"#),
+        ),
+        (
+            "orch-pending-only",
+            reviews_json!(r#"{"id":"r6","state":"PENDING","submittedAt":null}"#),
+        ),
+    ];
+
+    fn review_ref<'a>(last_seen: Option<&'a str>) -> ReviewRef<'a> {
+        ReviewRef {
+            worktree_path: Path::new("."),
+            branch: "feat/rm-9",
+            last_seen,
+        }
+    }
+
+    #[test]
+    fn only_the_last_submitted_review_decides() {
+        // Un revisor que pide cambios y LUEGO aprueba dejo la story aprobada.
+        // Aplicar los dos en orden la devolveria a desarrollo Y la marcaria
+        // aprobada en la misma pasada: dos acciones contradictorias por un solo
+        // estado real.
+        let gh = Gh::at(reviews_gh("orch-approved"));
+        let out = read_reviews(&gh, &review_ref(None)).expect("el JSON es valido");
+        assert!(
+            matches!(&out, ReviewOutcome::Approved { review_id } if review_id == "r2"),
+            "{:?}",
+            out
+        );
+
+        // Y al reves: aprueba y luego pide cambios.
+        let gh = Gh::at(reviews_gh("orch-changes"));
+        let out = read_reviews(&gh, &review_ref(None)).expect("el JSON es valido");
+        assert!(
+            matches!(&out, ReviewOutcome::ChangesRequested { review_id, pr_url }
+                     if review_id == "r2" && pr_url == "https://github.com/me/repo/pull/42"),
+            "{:?}",
+            out
+        );
+    }
+
+    #[test]
+    fn the_same_review_twice_is_a_single_action() {
+        // LA IDEMPOTENCIA, en la mitad que decide: con la marca de agua puesta en
+        // el ultimo review, ese review deja de ser nuevo y no hay nada que hacer.
+        // Sin esto, cada ciclo de 60 s volveria a mover la tarjeta y a comentar.
+        let gh = Gh::at(reviews_gh("orch-changes"));
+        let first = read_reviews(&gh, &review_ref(None)).expect("el JSON es valido");
+        let id = first.watermark().expect("hay review nuevo").to_string();
+
+        let second = read_reviews(&gh, &review_ref(Some(&id))).expect("el JSON es valido");
+        assert!(
+            matches!(second, ReviewOutcome::Nothing),
+            "el mismo review no puede actuar dos veces: {:?}",
+            second
+        );
+        assert_eq!(second.watermark(), None);
+    }
+
+    #[test]
+    fn a_pull_request_with_no_submitted_reviews_asks_for_nothing() {
+        // SONDA DE CONTROL de la idempotencia y del goal a la vez: sin reviews, y
+        // con SOLO un comentario en progreso, no pasa nada. Un `read_reviews` que
+        // devolviera algo siempre pasaria el test de arriba igual.
+        for name in ["orch-none", "orch-pending-only"] {
+            let gh = Gh::at(reviews_gh(name));
+            let out = read_reviews(&gh, &review_ref(None)).expect("el JSON es valido");
+            assert!(
+                matches!(out, ReviewOutcome::Nothing),
+                "{} no puede disparar trabajo: {:?}",
+                name,
+                out
+            );
+            assert_eq!(out.watermark(), None, "{}", name);
+        }
+    }
+
+    #[test]
+    fn a_commented_review_advances_the_watermark_without_acting() {
+        // Es submit, pero ni aprueba ni pide cambios. Se VE y no actua — y la
+        // marca de agua SI avanza, para no releerlo cada ciclo. Sin eso, un
+        // `COMMENTED` se volveria a mirar cada 60 s para siempre.
+        let gh = Gh::at(reviews_gh("orch-commented"));
+        let out = read_reviews(&gh, &review_ref(None)).expect("el JSON es valido");
+        assert!(
+            matches!(&out, ReviewOutcome::Commented { review_id } if review_id == "r5"),
+            "{:?}",
+            out
+        );
+        assert_eq!(
+            out.watermark(),
+            Some("r5"),
+            "la marca de agua avanza tambien con un COMMENTED"
+        );
+    }
+
+    #[test]
+    fn a_failed_read_never_becomes_a_decision() {
+        // "Si el polling falla, la tarjeta NO se mueve". Aqui se mide la mitad
+        // que lo garantiza: el error se PROPAGA en vez de degradarse a `Nothing`,
+        // que es lo que dejaria a quien llama sin forma de distinguir "no hay
+        // reviews" de "no se pudo mirar".
+        let gh = Gh::unusable();
+        let e = read_reviews(&gh, &review_ref(None))
+            .expect_err("un gh que no existe no son cero reviews");
+        assert!(matches!(e, GhError::Missing { .. }), "{:?}", e);
     }
 
 }

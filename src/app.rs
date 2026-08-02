@@ -6,7 +6,8 @@ use crate::orchestrator::{self, StoryRef};
 use crate::store::{now, Assignments, Note, Prompt, StateDir, Store};
 use crate::tmux::{self, Pane, State};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Columnas utiles de la barra de estado. Mismo numero que mide `block_summary`
 /// en sus pruebas: el `Paragraph` de `draw_status` no hace wrap, asi que lo que
@@ -300,7 +301,43 @@ pub struct App {
     /// pintar el aviso, para que el usuario vea "starting RM-9…" en vez de una
     /// interfaz congelada sin explicacion.
     pub start_pending: Option<Start>,
+    /// Cuando se pollearon los reviews por ultima vez.
+    ///
+    /// Arranca en el instante de construir el `App` y no en "nunca", y eso es lo
+    /// que hace que el PRIMER ciclo no pollee: al abrir el tablero ya se paga la
+    /// carga de Jira entera, y encadenar ahi N procesos `gh` alargaria el arranque
+    /// justo donde el usuario esta mirando una pantalla vacia. Lo que se retrasa
+    /// es enterarse de un review hasta un minuto, y el usuario acaba de abrir
+    /// ckan: si hubiera algo urgente, lo sabria.
+    ///
+    /// El polling de GitHub tiene PERIODO PROPIO y no va en el refresco de 2 s:
+    /// ver `REVIEW_POLL`.
+    last_review_poll: Instant,
+    /// Cada cuanto se pollea. Es `REVIEW_POLL` SIEMPRE en produccion —`App::new`
+    /// y `App::empty` lo ponen y no hay forma de cambiarlo desde fuera del
+    /// modulo—; los tests lo bajan a cero con `poll_reviews_every` para no
+    /// esperar un minuto.
+    ///
+    /// Es un campo y no un parametro de `poll_reviews` a proposito: un argumento
+    /// que fuera de los tests SIEMPRE vale lo mismo es una costura de test
+    /// filtrada a produccion, y este repo ya pago esa leccion con la costura de
+    /// `Gh`. Aqui quien decide el periodo es la construccion del `App`.
+    review_period: Duration,
 }
+
+/// Cada cuanto se leen los reviews de las stories publicadas.
+///
+/// PERIODO PROPIO, y no el refresco de 2 s del tablero, porque cada ciclo lanza
+/// un proceso `gh` POR STORY que espera al PR de GitHub: meterlo en el refresco
+/// haria N procesos cada 2 segundos.
+///
+/// 60 s con el reparto MEDIDO por delante: con el limite de 3 tareas por proyecto
+/// (T17) y dos proyectos son 6 stories como mucho, y solo las que esperan review
+/// —una story sin PR no se toca—. A ~300 ms por invocacion de `gh` son 1,8 s cada
+/// 60, o sea un 3% del tiempo; el bucle ya paga ~300 ms cada 2 s hablando con
+/// Jira. Y se pollean TODAS y no una por ciclo: con una sola, la tercera story de
+/// una tanda esperaria tres minutos a enterarse de que le han pedido cambios.
+const REVIEW_POLL: Duration = Duration::from_secs(60);
 
 impl App {
     pub fn new(state: StateDir) -> App {
@@ -345,7 +382,18 @@ impl App {
             section_cols: 1,
             jira_reload_pending: false,
             start_pending: None,
+            last_review_poll: Instant::now(),
+            review_period: REVIEW_POLL,
         }
+    }
+
+    /// Baja el periodo del polling de reviews. SOLO tests: esperar los 60 s de
+    /// verdad haria una suite de minutos, y un test que tarda un minuto no se
+    /// ejecuta. Va detras de `cfg(test)` —mismo criterio que `Gh::with_timeout`—
+    /// para que produccion no pueda ni escribirlo.
+    #[cfg(test)]
+    pub(crate) fn poll_reviews_every(&mut self, period: Duration) {
+        self.review_period = period;
     }
 
     /// Pide una recarga del tablero de Jira. No la ejecuta: la sirve `main.rs`,
@@ -754,6 +802,182 @@ impl App {
                 ok: out.is_ok(),
             },
             msg,
+        }
+    }
+
+    /// Lee los reviews de las stories que esperan revision y actua sobre ellos,
+    /// como mucho una vez cada `review_period`.
+    ///
+    /// SE LLAMA EN CADA VUELTA DEL BUCLE y es el propio metodo el que mira el
+    /// reloj. Lo alternativo —dejar la decision en `main.rs`— la pondria fuera de
+    /// donde vive el estado que la implementa (`last_review_poll`) y no se podria
+    /// ejercitar sin bucle de eventos.
+    ///
+    /// Devuelve si llego a pollear. Solo lo miran los tests: en produccion lo que
+    /// cuenta es el efecto sobre las tarjetas.
+    pub fn poll_reviews(&mut self) -> bool {
+        if self.last_review_poll.elapsed() < self.review_period {
+            return false;
+        }
+        self.last_review_poll = Instant::now();
+        self.review_all();
+        true
+    }
+
+    /// El polling de verdad, sin el reloj por delante. Va aparte para poder
+    /// EJERCITARLO sin esperar el periodo, igual que `apply_refresh` se separo de
+    /// `refresh` para poder ejercitarlo con un tmux que no contesta.
+    fn review_all(&mut self) {
+        // Las stories que se pollean, resueltas ANTES de hablar por red: el bucle
+        // habla con `gh` y con Jira, y las dos cosas necesitan `self` prestado
+        // entero. Es el mismo patron que `drive_continuous` con sus `blocks` y sus
+        // `finished`.
+        //
+        // SOLO LAS QUE ESPERAN REVIEW. Una story sin Pull Request no se toca: no
+        // hay nada que leer y seria un proceso por ciclo a cambio de nada.
+        let waiting = self.stories_awaiting_review();
+        let mut events: Vec<Published> = Vec::new();
+        for (key, worktree_path, branch) in waiting {
+            if let Some(e) = self.review_one(&key, &worktree_path, &branch) {
+                events.push(e);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+        // Lo local a disco: la marca de agua y las marcas de la tarjeta las
+        // escribio `review_one`, y sin esto durarian hasta cerrar ckan — o sea que
+        // no serian un rastro durable de nada, que es el defecto que ya costo una
+        // ronda con el badge de publicada.
+        self.persist();
+        // El agregado es el MISMO que el de `drive_continuous` y no otro: un
+        // review procesado es un evento con tarjeta, exactamente como un bloqueo,
+        // y solo hay una linea de barra. Duplicar la logica daria dos respuestas
+        // que divergirian.
+        if let Some(msg) = refresh_summary(&[], &events) {
+            self.status = msg;
+        }
+    }
+
+    /// Las stories que tienen Pull Request y estan esperando revision, con el
+    /// worktree y la rama por los que preguntar.
+    ///
+    /// El criterio es `store.published` —la marca que escribe `publish_done`— y
+    /// no el estado de la tarjeta en Jira: lo que decide si hay reviews que leer
+    /// es que EXISTA un Pull Request, y eso lo sabe ckan porque lo abrio el. Una
+    /// tarjeta que alguien movio a mano a `In Review` sin PR no tiene nada que
+    /// pollear, y una publicada cuyo proyecto no tiene estado de revision se
+    /// quedo en `In Progress` con su PR abierto — mirar el estado dejaria fuera
+    /// justo a esa.
+    ///
+    /// La marca va por `pane_id` y aqui se cruza con el registro para sacar la
+    /// story: es la misma resolucion POR ID que hace el badge, y no por el titulo
+    /// del pane.
+    fn stories_awaiting_review(&self) -> Vec<(String, PathBuf, String)> {
+        let Source::Jira(j) = &self.source else {
+            return Vec::new();
+        };
+        j.assignments
+            .items
+            .iter()
+            .filter(|a| self.store.is_published(&a.pane_id))
+            .map(|a| {
+                (
+                    a.story_key.clone(),
+                    PathBuf::from(&a.worktree_path),
+                    a.branch.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Lee los reviews de UNA story y actua. Devuelve que contar, o `None` si no
+    /// habia nada nuevo.
+    ///
+    /// # El orden: LOCAL PRIMERO, REMOTO DESPUES
+    ///
+    /// Es el mismo de T12 y del bloqueo, con una vuelta de tuerca que la decision
+    /// de T13 fija: SI EL POLLING FALLA, LA TARJETA NO SE MUEVE. Por eso leer y
+    /// actuar son dos funciones (`read_reviews` / `apply_changes_requested`) y no
+    /// una: con las dos juntas, ese orden dependeria de acordarse.
+    ///
+    /// Un fallo de lectura NO se anuncia en la barra. Es deliberado: el polling
+    /// corre solo cada minuto y sin que el usuario pida nada, asi que un `gh` que
+    /// falla por red le borraria la barra una y otra vez sin que el hubiera hecho
+    /// nada. Lo que no se hace tampoco se afirma: la tarjeta se queda como estaba
+    /// y el siguiente ciclo lo vuelve a intentar.
+    fn review_one(&mut self, key: &str, worktree_path: &Path, branch: &str) -> Option<Published> {
+        let Source::Jira(j) = &self.source else {
+            return None;
+        };
+        let story = orchestrator::ReviewRef {
+            worktree_path,
+            branch,
+            last_seen: self.store.last_review(key),
+        };
+        // Un error se traga a proposito: ver arriba. Es la unica salida silenciosa
+        // de esta funcion, y la que garantiza que un polling fallido no mueva
+        // nada.
+        let outcome = orchestrator::read_reviews(&j.gh, &story).ok()?;
+        // La marca de agua avanza para los TRES desenlaces con submit, `COMMENTED`
+        // incluido: es decision tomada, y sin ella ese review se releeria en cada
+        // ciclo para volver a no hacer nada. Se escribe ANTES de hablar con Jira
+        // —local primero— y por eso vale tambien si el comentario falla: la marca
+        // dice HASTA DONDE SE LEYO, no que se lograra escribir.
+        let review_id = outcome.watermark()?.to_string();
+        self.store.set_last_review(key, &review_id);
+        match outcome {
+            // Ya cubierto por el `?` de arriba, pero el `match` lo nombra para que
+            // anadir un desenlace nuevo no compile hasta que alguien decida aqui
+            // que hacer con el.
+            orchestrator::ReviewOutcome::Nothing => None,
+            // Se VE y no ACTUA: ni mueve la tarjeta ni comenta. La marca de agua
+            // ya avanzo arriba, que es lo unico que este caso hace.
+            orchestrator::ReviewOutcome::Commented { .. } => None,
+            orchestrator::ReviewOutcome::Approved { .. } => {
+                // La marca DURABLE, y NADA en Jira: ver `ReviewOutcome::Approved`
+                // para por que la asimetria con la peticion de cambios es
+                // deliberada.
+                self.store.set_approved(key);
+                Some(Published {
+                    kind: Kind::Story {
+                        key: key.to_string(),
+                        ok: true,
+                    },
+                    msg: approved_summary(key),
+                })
+            }
+            orchestrator::ReviewOutcome::ChangesRequested { pr_url, .. } => {
+                // LO LOCAL PRIMERO: la marca de la tarjeta se anota antes de
+                // hablar con Jira. Si la transicion falla, el usuario ve igual que
+                // le han pedido cambios — al reves, una tarjeta movida sin marca
+                // perderia el aviso en cuanto la barra se sobrescriba.
+                self.store.set_changes_requested(key);
+                let Source::Jira(j) = &self.source else {
+                    return None;
+                };
+                let out = orchestrator::apply_changes_requested(&j.client, key, &pr_url);
+                let msg = changes_summary(key, &out);
+                // La tarjeta aterriza en su columna nueva sin volver a la red: el
+                // estado lo acabamos de escribir nosotros. `follow` es `false`
+                // SIEMPRE aqui, y no es lo mismo que en `drive_continuous`: alli
+                // depende de cuantos eventos trajo el refresco, y aqui el polling
+                // ocurre SIN que el usuario haya hecho nada, asi que mover su
+                // cursor le quitaria la tarjeta de debajo mientras mira otra.
+                self.land_card(key, out.moved_to.as_deref(), false);
+                Some(Published {
+                    // `ok: true` por lo mismo que en `publish_block`: los
+                    // desenlaces parciales —tarjeta sin mover, comentario sin
+                    // escribir— no anulan la operacion y ya los cuenta
+                    // `changes_summary` uno por uno. El `ok: false` existe para lo
+                    // que puede fallar ENTERO, y un polling fallido ni llega aqui.
+                    kind: Kind::Story {
+                        key: key.to_string(),
+                        ok: true,
+                    },
+                    msg,
+                })
+            }
         }
     }
 
@@ -1606,6 +1830,20 @@ impl App {
             // Con la sesion otra vez en marcha, "esta publicada y esperando
             // revision" ya no describe lo que pasa.
             self.store.clear_published(&id);
+            // Y con ella todo el rastro del review: la marca de agua y las dos
+            // marcas de la tarjeta. Mismo criterio y el mismo momento, porque es
+            // el mismo hecho el que deja de ser cierto — con la sesion otra vez
+            // en marcha, "el revisor pidio cambios" describe trabajo que se esta
+            // haciendo ya, y "esta aprobada" describe un PR que va a cambiar.
+            //
+            // Va por `story_key`, no por `pane_id`: ver `store::Store::reviews`.
+            // El `if let` no es defensivo — una sesion sin story (continuous sobre
+            // un pane propio del usuario) no tiene reviews que borrar.
+            if let Source::Jira(j) = &self.source {
+                if let Some(key) = j.assignments.for_pane(&id).map(|a| a.story_key.clone()) {
+                    self.store.clear_reviews(&key);
+                }
+            }
             self.status = format!("continuous ON · {} — I'll keep it going", loc);
             // Y la tarjeta vuelve al estado de trabajo. Es lo que cierra la
             // simetria: bloquear la mueve, asi que desbloquear la mueve. Solo
@@ -1877,6 +2115,19 @@ impl App {
                 j.assignments.save(&state);
                 self.status = start_summary(&s.story_key, &pane_id, &done);
                 opened = Some(pane_id);
+                // El rastro del review anterior se va con el arranque, y este es
+                // el sitio que lo cubre SIEMPRE: la otra retirada —al reactivar
+                // continuous— necesita que el pane siga vivo, y el caso normal de
+                // una story revisada es justo el contrario (la sesion termino al
+                // publicar y el usuario cerro el pane). Sin esto, una story
+                // re-arrancada seguiria pintando `⚑ review changes` sobre trabajo
+                // que ya se esta haciendo, y con la marca de agua vieja, o sea
+                // ciega al proximo review de ese mismo id.
+                //
+                // Va aqui y no en la confirmacion porque solo es cierto si el
+                // arranque SALIO BIEN: en el camino de error la story sigue
+                // esperando exactamente lo que el review pidio.
+                self.store.clear_reviews(&s.story_key);
                 // La tarjeta y la seleccion, en `land_card`: es el mismo aterrizaje
                 // que hace el bloqueo y esta explicado alli. Aqui el foco SI la
                 // sigue siempre: arrancar es una accion del usuario y hay una
@@ -2095,6 +2346,101 @@ fn done_summary(key: &str, out: &Result<orchestrator::Published, orchestrator::P
         }
     }
     msg
+}
+
+/// Que contarle al usuario cuando el revisor pide cambios.
+///
+/// Mismas reglas que `block_summary` y `done_summary`, que son sus gemelos, y por
+/// las mismas razones medidas alli:
+///
+/// - LO QUE CKAN HIZO VA DELANTE, porque la barra son 78 columnas de una linea
+///   que no hace wrap.
+/// - Los motivos de un fallo se resumen a una FRASE CORTA de tamano fijo cuando
+///   su texto no cabe, y la frase depende de la causa decidida con el error aun
+///   TIPADO en el orchestrator (`no_dev_state`, `comment_rejected`).
+///
+/// EL NOMBRE DEL ESTADO ES EL CAMPO DE LONGITUD LIBRE de esta linea, y por eso va
+/// AL FINAL. No es evidente: parece un dato corto porque en RM y VT vale `In
+/// Progress`, pero lo configura cada proyecto y puede ser cualquier cosa. Puesto
+/// en medio —`card back to <estado>` delante del veredicto del comentario— seria
+/// exactamente el defecto del segundo campo libre que este repo ya pago dos
+/// veces. Lo que se pierde al recortarlo es un dato que el usuario ve en su
+/// tablero; lo accionable va delante y no se recorta nunca.
+///
+/// La url del Pull Request y el texto del review NO se interpolan. La url ya va
+/// al comentario de Jira —es lo unico que ese comentario lleva— y el texto del
+/// review vive en GitHub: copiarlo aqui seria la segunda copia que se
+/// desincroniza.
+///
+/// MEDIDO con la clave larga (`PROJECT-1234`, no `RM-9`), los seis desenlaces:
+///
+/// ```text
+/// 71  … · changes requested · card moved · commented · In Progress
+/// 75  … · changes requested · card moved · NOT commented (check token)
+/// 70  … · changes requested · not moved: no dev state · commented
+/// 74  … · changes requested · not moved · NOT commented (check token)
+/// 70  … · changes requested · NOT moved (move failed) · commented
+/// 74  … · changes requested · NOT moved · NOT commented (check token)
+/// ```
+///
+/// Cuando ADEMAS se perdio el comentario, la CAUSA de no haber movido se calla:
+/// MEDIDO, con ella el peor caso se iba a 82 columnas para 78 y lo que se caia
+/// era `check token`, o sea lo unico accionable. Es la misma aritmetica y la
+/// misma decision que en `done_summary`, donde "no review state" se acorta a "no
+/// review" por lo mismo. De las dos cosas que dice la clausula, la que el usuario
+/// necesita es que la tarjeta no se movio.
+fn changes_summary(key: &str, out: &orchestrator::ChangesRequested) -> String {
+    let lost = out.comment_failed.is_some();
+    let mut msg = format!("{} · changes requested", key);
+    match &out.moved_to {
+        // Sin nombrar el estado aqui: es el campo libre y va al final, si es que
+        // queda sitio. Ver arriba.
+        Some(_) => msg.push_str(" · card moved"),
+        // Frase corta y de tamano fijo, igual que en los otros dos summaries: el
+        // texto de `TransitionUnavailable` mide 199 columnas y se comeria la linea
+        // entera. La causa la decide `no_dev_state`, con el error aun TIPADO en el
+        // orchestrator; culpar al workflow de un corte de red seria un aviso que
+        // miente.
+        //
+        // Con el comentario perdido las dos causas colapsan en `not moved` a
+        // secas, y es lo MEDIDO de arriba: la unica alternativa era perder `check
+        // token` por el borde de la pantalla.
+        None if lost => msg.push_str(" · not moved"),
+        None if out.no_dev_state => msg.push_str(" · not moved: no dev state"),
+        None => msg.push_str(" · NOT moved (move failed)"),
+    }
+    match &out.comment_failed {
+        Some(_) if out.comment_rejected => msg.push_str(" · NOT commented (check token)"),
+        // Aqui el error SI va entero y ocupa el hueco del final: si el POST no
+        // entro, en la tarjeta no hay ni una linea de que hay cambios pedidos y
+        // esta barra es el unico sitio donde queda algo. Entre eso y el nombre del
+        // estado —que el usuario ve en su tablero— gana el primero.
+        Some(why) => msg.push_str(&format!(" · NOT commented · {}", why)),
+        None => {
+            msg.push_str(" · commented");
+            // Y solo aqui el estado, que es lo prescindible: cuando todo salio
+            // bien, es el unico dato que la linea aporta de mas.
+            if let Some(to) = &out.moved_to {
+                msg.push_str(&format!(" · {}", to));
+            }
+        }
+    }
+    msg
+}
+
+/// Que contarle al usuario cuando el revisor aprueba.
+///
+/// NO DICE "commented", y no es un descuido: al aprobar no se escribe en Jira.
+/// Ver `orchestrator::ReviewOutcome::Approved` para por que la asimetria es
+/// deliberada. Un mensaje que dijera "commented" aqui seria decir "hecho" sin
+/// haberlo hecho, que es la peor version de un aviso que miente.
+///
+/// Se dice que la tarjeta NO se movio porque no se movio: aprobar no cambia
+/// todavia donde esta el trabajo —el hito real es el merge, que es T14— y una
+/// linea que solo dijera "approved" dejaria al usuario preguntandose si ckan la
+/// habia tocado. El mensaje es de tamano fijo: no hay campo libre que recortar.
+fn approved_summary(key: &str) -> String {
+    format!("{} · approved · card unchanged · nothing written to Jira", key)
 }
 
 /// El Pull Request en corto: `PR #1234`, sacado del final de su url.
@@ -5413,7 +5759,88 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
              'pr create') echo https://github.com/me/repo/pull/77; exit 0;;\n\
              esac\nexit 0",
         ),
+        // ---- LOS DEL CICLO DE REVIEW (T13) ----------------------------------
+        //
+        // TODOS REGISTRAN sus invocaciones en `../.gh-log`, que es lo unico que
+        // prueba que ckan llamo AL NUESTRO y no al `gh` de verdad: un binario
+        // falso que solo contesta mide que ckan hablo con alguien, no con quien.
+        //
+        // El log va JUNTO al worktree y no dentro (`gh` se ejecuta con
+        // `current_dir` puesto ahi, asi que `..` es estable) por lo mismo que
+        // `.gh-broken`: un fichero sin commitear dentro ensuciaria el worktree y
+        // la publicacion abortaria antes de llegar a `gh`. Y no en una variable de
+        // entorno: la suite corre en HILOS del mismo proceso y la verian todos.
+        //
+        // El despacho distingue `pr view … reviews` de `pr view … url`: son las
+        // dos consultas que ckan hace sobre el mismo subcomando, y contestar lo
+        // mismo a las dos haria que el test de publicacion leyera un JSON donde
+        // espera una url.
+        //
+        // Publica y luego el revisor PIDE CAMBIOS.
+        (
+            "gh-review-changes",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*) echo '{\"url\":\"https://github.com/me/repo/pull/42\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"CHANGES_REQUESTED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/42; exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Publica y luego el revisor APRUEBA.
+        (
+            "gh-review-approved",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*) echo '{\"url\":\"https://github.com/me/repo/pull/43\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/43; exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Publica y luego llega un review CON SUBMIT que ni aprueba ni pide
+        // cambios. Es la sonda de control de las dos de arriba.
+        (
+            "gh-review-commented",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*) echo '{\"url\":\"https://github.com/me/repo/pull/44\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"COMMENTED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/44; exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Publica bien, pero la LECTURA de los reviews falla. Es la sonda de "si
+        // el polling falla, la tarjeta NO se mueve".
+        (
+            "gh-review-unreadable",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*) echo 'HTTP 502 Bad Gateway' >&2; exit 1;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/45; exit 0;;\n\
+             esac\nexit 0",
+        ),
     ];
+
+    /// Las invocaciones que el `gh` de mentira dejo registradas junto al
+    /// worktree. Ver el comentario de `FAKE_GH`.
+    fn gh_log(repo: &std::path::Path) -> Vec<String> {
+        let path = repo.parent().unwrap_or(repo).join(".gh-log");
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.to_string())
+            .collect()
+    }
+
+    /// Cuantas veces se pidieron los reviews. Se cuenta APARTE del total porque
+    /// el mismo `gh` atiende la publicacion: sin separarlas, un test de
+    /// idempotencia contaria las invocaciones de `pr create` como si fueran
+    /// lecturas.
+    fn review_reads(repo: &std::path::Path) -> usize {
+        gh_log(repo).iter().filter(|l| l.contains("reviews")).count()
+    }
 
     /// Un Jira que acepta la transicion a `In Review` y el comentario. Devuelve
     /// ademas por donde leer lo que se le escribio: el cuerpo del comentario es
@@ -5441,6 +5868,62 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             seen.clone(),
         );
         (base, seen)
+    }
+
+    /// Un Jira que acepta el ciclo entero: publicar (a `In Review`) y luego
+    /// devolver la tarjeta a `In Progress` cuando el revisor pide cambios.
+    ///
+    /// Contesta las DOS transiciones en la misma lista porque `transition_to`
+    /// resuelve por `to.name` contra lo que este GET devuelva: un servidor que
+    /// solo ofreciera una haria que la segunda mitad del ciclo fallara por el
+    /// montaje del test y no por el producto.
+    ///
+    /// Devuelve por donde leer lo que se le escribio: un 2xx no prueba un efecto,
+    /// y lo que hay que comprobar es el CUERPO de los comentarios.
+    fn a_jira_that_reviews_and_reopens() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = recording_server(
+            vec![
+                (
+                    "GET /transitions",
+                    json_response(
+                        r#"{"transitions":[
+                            {"id":"41","name":"Review","to":{"name":"In Review"}},
+                            {"id":"11","name":"Start","to":{"name":"In Progress"}}]}"#,
+                    ),
+                ),
+                (
+                    "POST /transitions",
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+                ),
+                (
+                    "POST /comment",
+                    json_response(r#"{"id":"10002","self":"http://x/rest/api/3/comment/10002"}"#),
+                ),
+            ],
+            seen.clone(),
+        );
+        (base, seen)
+    }
+
+    /// Los comentarios que llegaron al servidor, con su cuerpo.
+    fn comments(seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        seen.lock()
+            .expect("el registro del servidor")
+            .iter()
+            .filter(|r| r.starts_with("POST") && r.contains("/comment"))
+            .cloned()
+            .collect()
+    }
+
+    /// Las transiciones que se POSTEARON. Es lo que distingue "la tarjeta se
+    /// movio" de "se pregunto por las transiciones": el GET lo hace ckan siempre.
+    fn transitions_posted(seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> usize {
+        seen.lock()
+            .expect("el registro del servidor")
+            .iter()
+            .filter(|r| r.starts_with("POST") && r.contains("/transitions"))
+            .count()
     }
 
     /// Como `answers_by_request`, pero ademas GUARDA lo que le piden.
@@ -6522,6 +7005,687 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 msg
             );
         }
+    }
+
+    // ---- EL CICLO DE REVIEW, END-TO-END (T13) -----------------------------
+    //
+    // Todos ATRAVIESAN el camino de verdad: se publica con la senal `done`, y
+    // luego el polling lee los reviews del `gh` de mentira y actua. Un test que
+    // llamara a `review_one` a mano protegeria el cuerpo y dejaria el enganche
+    // desnudo, que es el defecto que ya costo rondas en este repo.
+    //
+    // NADA de PRs reales: repo desechable, remoto bare local y un `gh` falso que
+    // REGISTRA sus invocaciones. NUNCA contra RM/VT.
+
+    /// Publica RM-9 de verdad y devuelve la app lista para pollear, con el
+    /// periodo a cero para no esperar el minuto real.
+    ///
+    /// Se publica ATRAVESANDO `drive_continuous` y no marcando `published` a
+    /// mano: es lo que produce el estado del que el polling depende (la marca por
+    /// `pane_id`, la asignacion, la tarjeta en `In Review`), y fabricarlo a mano
+    /// probaria el cuerpo del polling sin su enganche.
+    fn published_and_ready_to_poll(
+        base: &str,
+        repo: &std::path::Path,
+        gh_name: &str,
+    ) -> ScratchApp {
+        let gh = crate::github::Gh::at(fake_gh_script(gh_name));
+        let mut a = publishing_app(base, repo, "feat/rm-9", gh);
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+        // El periodo a cero: lo que se mide es el EFECTO del polling, no el
+        // reloj. Ese se mide aparte, en `the_review_poll_has_its_own_period`.
+        a.poll_reviews_every(Duration::from_millis(0));
+        a
+    }
+
+    #[test]
+    fn a_review_that_asks_for_changes_sends_the_card_back_to_development() {
+        // EL CLICK-PATH ENTERO de T13: story publicada -> el revisor hace submit
+        // de un CHANGES_REQUESTED -> la tarjeta vuelve al estado de desarrollo Y
+        // se comenta en Jira, leido POR API.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-changes") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-changes");
+
+        // SONDA DE CONTROL: se uso el `gh` de MENTIRA y no el de verdad. Sin
+        // esto, todo lo de abajo podria estar midiendo un GitHub real.
+        let log = gh_log(&repo);
+        assert!(
+            !log.is_empty(),
+            "ckan tiene que estar usando el gh de mentira: log vacio"
+        );
+        assert!(
+            log.iter().any(|l| l.contains("pr create")),
+            "la publicacion tiene que haber pasado por el falso: {:?}",
+            log
+        );
+        // Y la publicacion dejo la tarjeta en WAITING, que es donde el tablero
+        // pinta `In Review`. Sin esto el assert de abajo no distinguiria "volvio"
+        // de "nunca se movio".
+        assert_eq!(
+            a.cards_in(0, Col::Waiting),
+            1,
+            "la story tiene que estar esperando revision: {}",
+            a.status
+        );
+        assert_eq!(review_reads(&repo), 0, "aun no se ha polleado");
+
+        // EL POLLING.
+        assert!(a.poll_reviews(), "el periodo esta a cero: tiene que pollear");
+
+        // 1. Se leyeron los reviews, del falso.
+        assert_eq!(
+            review_reads(&repo),
+            1,
+            "una lectura de reviews: {:?}",
+            gh_log(&repo)
+        );
+
+        // 2. LA TARJETA VOLVIO al estado de desarrollo. Es el efecto, no el
+        // texto: un enganche roto que dejara los mensajes correctos caeria aqui.
+        assert_eq!(
+            a.cards_in(0, Col::InProgress),
+            1,
+            "la tarjeta tiene que volver a desarrollo: {}",
+            a.status
+        );
+        assert_eq!(a.cards_in(0, Col::Waiting), 0, "{}", a.status);
+
+        // 3. Y SE COMENTO EN JIRA, con el ENLACE al Pull Request y no con el texto
+        // del review. Leido POR API: un 2xx no prueba un efecto.
+        let cs = comments(&seen);
+        assert_eq!(
+            cs.len(),
+            2,
+            "uno al publicar y uno al pedir cambios: {:?}",
+            cs
+        );
+        let last = cs.last().expect("hay dos");
+        assert!(
+            last.contains("changes requested"),
+            "el comentario tiene que decir que hay cambios pedidos: {}",
+            last
+        );
+        assert!(
+            last.contains("https://github.com/me/repo/pull/42"),
+            "tiene que llevar el enlace al PR: {}",
+            last
+        );
+        assert!(last.contains("ckan"), "firmado por ckan: {}", last);
+
+        // 4. La marca DURABLE en la tarjeta, resuelta por ID contra el registro.
+        assert!(
+            a.store.wants_changes("RM-9"),
+            "la tarjeta tiene que llevar la marca de cambios pedidos"
+        );
+        assert!(!a.store.is_approved("RM-9"));
+
+        // 5. Y el aviso lo dice, dentro de las 78 columnas de la barra.
+        assert!(a.status.contains("changes requested"), "{}", a.status);
+        assert!(a.status.contains("In Progress"), "{}", a.status);
+        assert!(a.status.contains("commented"), "{}", a.status);
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{}: {}",
+            a.status.chars().count(),
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_same_review_twice_moves_the_card_once_and_comments_once() {
+        // LA SONDA DE CONTROL DE LA IDEMPOTENCIA. Sin ella el test de arriba no
+        // prueba nada: un camino que actuara SIEMPRE que hay un
+        // CHANGES_REQUESTED pasaria aquel igual, y en produccion movería la
+        // tarjeta y comentaria CADA MINUTO mientras el review siguiera ahi.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-twice") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-changes");
+
+        assert!(a.poll_reviews(), "primer ciclo");
+        let after_first = transitions_posted(&seen);
+        let comments_first = comments(&seen).len();
+        // Sonda de control de la sonda: el primer ciclo SI actuo. Sin esto, un
+        // polling que no hiciera nada nunca pasaria este test.
+        assert_eq!(comments_first, 2, "publicar + pedir cambios");
+        assert!(a.store.wants_changes("RM-9"));
+
+        // EL MISMO REVIEW, otra vez. `gh` contesta exactamente lo mismo.
+        assert!(a.poll_reviews(), "segundo ciclo");
+        assert!(a.poll_reviews(), "tercer ciclo");
+
+        // La lectura SI se repite —hay que preguntar para saber— pero la ACCION
+        // no: es lo que la marca de agua garantiza.
+        assert_eq!(
+            review_reads(&repo),
+            3,
+            "se pregunta cada ciclo: {:?}",
+            gh_log(&repo)
+        );
+        assert_eq!(
+            transitions_posted(&seen),
+            after_first,
+            "la tarjeta no puede volver a moverse: {:?}",
+            seen.lock().map(|v| v.len())
+        );
+        assert_eq!(
+            comments(&seen).len(),
+            comments_first,
+            "no puede comentarse dos veces el mismo review: {:?}",
+            comments(&seen)
+        );
+        // Y la tarjeta sigue donde la dejo el primero, una sola vez.
+        assert_eq!(a.cards_in(0, Col::InProgress), 1, "{}", a.status);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_commented_review_changes_nothing_but_is_never_read_twice() {
+        // SONDA DE CONTROL de `COMMENTED`: es submit, pero ni aprueba ni pide
+        // cambios. NO PASA NADA —ni mueve ni comenta— y la marca de agua SI
+        // avanza, para no releerlo cada ciclo.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-commented") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-commented");
+        let before = transitions_posted(&seen);
+        let comments_before = comments(&seen).len();
+
+        assert!(a.poll_reviews(), "primer ciclo");
+
+        // 1. NO se movio la tarjeta: sigue esperando revision.
+        assert_eq!(
+            transitions_posted(&seen),
+            before,
+            "un COMMENTED no mueve la tarjeta"
+        );
+        assert_eq!(
+            a.cards_in(0, Col::Waiting),
+            1,
+            "sigue esperando revision: {}",
+            a.status
+        );
+        // 2. NI se comento.
+        assert_eq!(
+            comments(&seen).len(),
+            comments_before,
+            "un COMMENTED no escribe en Jira: {:?}",
+            comments(&seen)
+        );
+        // 3. Ni lleva ninguna de las dos marcas.
+        assert!(!a.store.wants_changes("RM-9"));
+        assert!(!a.store.is_approved("RM-9"));
+        // 4. PERO LA MARCA DE AGUA AVANZO. Es lo que impide releerlo cada ciclo,
+        // y es el EFECTO que este test viene a medir: sin el, el resto de
+        // aserciones pasarian tambien con un polling que ignorara los COMMENTED.
+        assert_eq!(
+            a.store.last_review("RM-9"),
+            Some("r1"),
+            "la marca de agua avanza tambien con un COMMENTED"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn an_approval_shows_on_the_card_and_is_never_written_to_jira() {
+        // La decision tomada: se comenta SOLO al pedir cambios. "Me han
+        // aprobado" no cambia lo que hay que hacer todavia —el hito real es el
+        // merge, que es T14— y comentarlo llenaria la tarjeta de lineas que no
+        // piden nada a nadie.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-approved") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-approved");
+        let before = transitions_posted(&seen);
+        let comments_before = comments(&seen).len();
+        assert_eq!(comments_before, 1, "solo el de la publicacion");
+
+        assert!(a.poll_reviews(), "primer ciclo");
+
+        // 1. SE VE EN LA TARJETA. Es el efecto que el usuario mira.
+        assert!(
+            a.store.is_approved("RM-9"),
+            "la aprobacion tiene que verse en la tarjeta"
+        );
+        assert!(!a.store.wants_changes("RM-9"));
+        // 2. Y NO SE COMENTO en Jira, ni se movio la tarjeta.
+        assert_eq!(
+            comments(&seen).len(),
+            comments_before,
+            "aprobar NO comenta: {:?}",
+            comments(&seen)
+        );
+        assert_eq!(transitions_posted(&seen), before, "aprobar no mueve nada");
+        assert_eq!(a.cards_in(0, Col::Waiting), 1, "{}", a.status);
+        // 3. Y el aviso NO dice "commented", que seria decir hecho sin haberlo
+        // hecho.
+        assert!(a.status.contains("approved"), "{}", a.status);
+        assert!(
+            !a.status.contains("commented"),
+            "el aviso no puede afirmar un comentario que no existe: {}",
+            a.status
+        );
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{}: {}",
+            a.status.chars().count(),
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_polling_that_fails_never_moves_the_card() {
+        // La decision: SI EL POLLING FALLA, LA TARJETA NO SE MUEVE. Es la sonda
+        // de control de los tres tests de arriba —un camino que moviera la
+        // tarjeta ANTES de saber que dicen los reviews los pasaria todos— y mide
+        // ademas que un fallo de red no borra la barra cada minuto.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-unreadable") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-unreadable");
+        let before = transitions_posted(&seen);
+        let comments_before = comments(&seen).len();
+        let status_before = a.status.clone();
+
+        assert!(a.poll_reviews(), "el ciclo corre igual");
+
+        // Se INTENTO leer: el fallo es de `gh`, no de que no se llamara.
+        assert_eq!(review_reads(&repo), 1, "{:?}", gh_log(&repo));
+        // Y no se toco NADA.
+        assert_eq!(transitions_posted(&seen), before, "no se movio la tarjeta");
+        assert_eq!(comments(&seen).len(), comments_before, "no se comento");
+        assert_eq!(a.cards_in(0, Col::Waiting), 1, "sigue donde estaba");
+        assert!(!a.store.wants_changes("RM-9"));
+        assert!(!a.store.is_approved("RM-9"));
+        // Ni la marca de agua: sin haber leido nada no hay hasta donde avanzar.
+        assert_eq!(a.store.last_review("RM-9"), None);
+        // Y la barra no se pisa: el polling corre solo, sin que el usuario haya
+        // pedido nada, asi que un `gh` que falla por red no puede borrarle el
+        // mensaje una y otra vez.
+        assert_eq!(a.status, status_before, "un fallo de polling no pisa la barra");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_story_with_no_pull_request_is_never_polled() {
+        // "Solo se consultan las que esperan review". Una story sin Pull Request
+        // no se toca: no hay nada que leer y seria un proceso por ciclo a cambio
+        // de nada. Sin esto, el reparto medido (6 stories = 1,8 s cada 60) seria
+        // falso en cuanto el usuario tuviera stories arrancadas y sin publicar.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-unpublished") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-changes"));
+        // SIN publicar: la story esta arrancada y en curso.
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+        assert!(!a.store.is_published("%88001"), "sonda: no esta publicada");
+
+        assert!(a.poll_reviews(), "el ciclo corre");
+
+        assert_eq!(
+            review_reads(&repo),
+            0,
+            "una story sin PR no se pollea: {:?}",
+            gh_log(&repo)
+        );
+        assert!(a.status.contains("continuous ON") || !a.status.contains("review"), "{}", a.status);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_review_poll_has_its_own_period_and_is_not_the_board_refresh() {
+        // El polling NO puede ir en el refresco de 2 s: cada ciclo lanza un
+        // proceso `gh` POR STORY, y meterlo ahi serian N procesos cada dos
+        // segundos. Se mide el RELOJ, con un periodo largo: nada de esperar.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-period") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-changes");
+        // Un periodo que no se va a cumplir durante el test.
+        a.poll_reviews_every(Duration::from_secs(3600));
+
+        // Muchos refrescos del tablero, ni uno solo de reviews.
+        for _ in 0..10 {
+            assert!(!a.poll_reviews(), "no toca todavia");
+        }
+        assert_eq!(
+            review_reads(&repo),
+            0,
+            "el periodo propio tiene que contener el polling: {:?}",
+            gh_log(&repo)
+        );
+        // SONDA DE CONTROL: con el periodo a cero SI pollea. Sin esto, un
+        // `poll_reviews` que no hiciera nada nunca pasaria el bucle de arriba.
+        a.poll_reviews_every(Duration::from_millis(0));
+        assert!(a.poll_reviews(), "con el periodo cumplido tiene que pollear");
+        assert_eq!(review_reads(&repo), 1, "{:?}", gh_log(&repo));
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_review_marks_reach_the_disk_and_not_just_memory() {
+        // EL ENGANCHE DE `persist()` EN EL POLLING, medido LEYENDO EL DISCO. Sin
+        // el, las dos marcas y la marca de agua viven solo en memoria y mueren al
+        // cerrar ckan: la tarjeta perderia el aviso, y el mismo review volveria a
+        // moverla y a comentarla en la siguiente sesion.
+        //
+        // Es EXACTAMENTE el defecto que ya costo una ronda con el badge de
+        // publicada —"el badge duraba hasta el siguiente arranque y desaparecia,
+        // que es justo lo contrario de un rastro durable"—, y por eso se mide
+        // igual: se relee con `Store::load`, que es lo que hace `App` al arrancar.
+        // Un test que assertara sobre `a.store` pasaria con el `persist()`
+        // borrado.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-persist") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-changes");
+        // SONDA DE CONTROL: en el disco todavia no hay ninguna marca de review.
+        // Sin esto, un board del usuario que ya las trajera pasaria el assert.
+        let before = Store::load(a.state());
+        assert!(
+            !before.wants_changes("RM-9"),
+            "sonda: el disco tiene que empezar limpio"
+        );
+        assert_eq!(before.last_review("RM-9"), None, "sonda");
+
+        assert!(a.poll_reviews(), "primer ciclo");
+
+        let back = Store::load(a.state());
+        assert!(
+            back.wants_changes("RM-9"),
+            "la marca tiene que llegar al DISCO, no quedarse en memoria"
+        );
+        assert_eq!(
+            back.last_review("RM-9"),
+            Some("r1"),
+            "y la marca de agua con ella, o el mismo review volveria a actuar \
+             en la siguiente sesion"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_review_marks_survive_the_pane_dying() {
+        // EL CASO MAS FRECUENTE, y la leccion de T12b: tras publicar, la sesion
+        // termina y el usuario cierra el pane. La marca tiene que seguir ahi —si
+        // no, el rastro durable no dura nada— y por eso va por `story_key` y no
+        // por `pane_id`.
+        //
+        // Se mata el pane PODANDO EL REGISTRO, que es lo que produccion hace
+        // (`apply_refresh` -> `Assignments::prune`), en vez de borrar la marca a
+        // mano: fabricar el estado probaria el dibujado y no el camino.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-pane-dies") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-changes");
+        assert!(a.poll_reviews(), "primer ciclo");
+        assert!(a.store.wants_changes("RM-9"), "sonda: la marca esta puesta");
+
+        // El pane muere: tmux contesta con una lista de panes vivos que ya no lo
+        // incluye, y el refresco poda su asignacion.
+        a.apply_refresh(Vec::new(), Some(Vec::new()));
+        if let Source::Jira(j) = &a.source {
+            assert!(
+                j.assignments.for_story("RM-9").is_none(),
+                "sonda de control: la asignacion tiene que haberse podado"
+            );
+        }
+
+        // Y la marca sigue.
+        assert!(
+            a.store.wants_changes("RM-9"),
+            "la marca no puede morir con el pane: es el caso mas frecuente"
+        );
+        // Y la de agua tambien, o el mismo review volveria a mover la tarjeta.
+        assert_eq!(a.store.last_review("RM-9"), Some("r1"));
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn putting_the_story_back_to_work_clears_the_review_trail() {
+        // Al reactivar continuous, la marca del review deja de describir donde
+        // esta la story: se esta trabajando en ella otra vez. Se retira TODO el
+        // rastro —marca visible y marca de agua— porque quedarse con la segunda
+        // pintaria una tarjeta limpia que ademas ya no vuelve a leer su ultimo
+        // review.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-reactivate") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-changes");
+        assert!(a.poll_reviews(), "primer ciclo");
+        assert!(a.store.wants_changes("RM-9"), "sonda: la marca esta puesta");
+        assert_eq!(a.store.last_review("RM-9"), Some("r1"), "sonda");
+
+        // El pane SIGUE VIVO: el usuario no lo cerro tras publicar. Es el caso en
+        // el que `c` puede llegar al pane, y por eso este test lo monta asi — la
+        // otra mitad, la del pane muerto, la cubre la retirada del arranque
+        // (`the_review_trail_never_survives_a_restart`).
+        a.live_panes = vec!["%88001".into()];
+
+        // El usuario vuelve a poner la sesion a trabajar.
+        a.select_story("RM-9");
+        a.toggle_continuous();
+        assert!(
+            a.store.is_continuous("%88001"),
+            "sonda de control: la tecla tiene que haber llegado al pane, si no este \
+             test no mide nada: {}",
+            a.status
+        );
+
+        assert!(
+            !a.store.wants_changes("RM-9"),
+            "la marca tiene que retirarse al volver a trabajar"
+        );
+        assert_eq!(
+            a.store.last_review("RM-9"),
+            None,
+            "la marca de agua se va con ella: si no, la tarjeta limpia no releeria su review"
+        );
+        assert!(
+            !a.store.is_published("%88001"),
+            "y la de publicada, que es el mismo criterio"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_review_trail_never_survives_a_restart() {
+        // LA OTRA MITAD, y el caso NORMAL: la sesion termino al publicar y el
+        // usuario cerro el pane, asi que `c` ya no llega a ningun sitio. Lo que
+        // devuelve la story al trabajo es `s`, y esa retirada tiene que cubrirlo.
+        //
+        // Sin esto, una story re-arrancada seguiria pintando `⚑ review changes`
+        // sobre trabajo que ya se esta haciendo, Y con la marca de agua vieja: el
+        // siguiente review con ese mismo id no dispararia nada.
+        //
+        // Se mide sobre `run_start` DE VERDAD, por el mismo camino barato que
+        // `starting_a_story_lands_its_card_in_the_new_column`: worktree ya creado,
+        // pane ya vivo en una sesion DESECHABLE (nunca las del usuario) y story
+        // sin adjuntos.
+        let Some((pane_id, session)) = disposable_pane("review-restart") else {
+            return;
+        };
+        let (repo, scratch) = scratch_repo_with_worktree("review-restart");
+        let base = a_jira_that_moves_the_card();
+
+        let start = |repo: std::path::PathBuf| Start {
+            story_key: "RM-9".into(),
+            summary: "Arreglar el reproductor".into(),
+            status: "In Review".into(),
+            project_key: "RM".into(),
+            repo,
+            worktree_path: "/x".into(),
+            branch: "feat/rm-9".into(),
+            nominal_branch: "feat/rm-9".into(),
+            target: "In Progress".into(),
+            attachments: Vec::new(),
+            description: String::new(),
+            description_truncated: false,
+        };
+
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board: board_with("In Review"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: base.clone(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments::default(),
+                    gh: crate::github::Gh::unusable(),
+                }),
+            )
+        });
+        // La asignacion previa hace que el pane se REUTILICE, que es el camino
+        // barato. El store se limpia primero: `App::empty` LEE el board del
+        // usuario.
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: pane_id.clone(),
+                worktree_path: "/x".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        a.store.changes_requested.clear();
+        a.store.approved.clear();
+        a.store.set_changes_requested("RM-9");
+        a.store.set_last_review("RM-9", "r1");
+
+        // SONDA DE CONTROL, primero: un arranque que FALLA no retira nada. La
+        // retirada esta en el brazo de EXITO, y sin esta mitad un `clear_reviews`
+        // puesto al principio de `run_start` pasaria el test igual — y borraria el
+        // aviso de una story que sigue esperando exactamente lo que el review
+        // pidio.
+        a.run_start(start(std::path::PathBuf::from(
+            "/nonexistent/ckan-tests-no-such-repo",
+        )));
+        assert!(
+            a.store.wants_changes("RM-9"),
+            "un arranque fallido no puede borrar el aviso: {}",
+            a.status
+        );
+        assert_eq!(a.store.last_review("RM-9"), Some("r1"), "{}", a.status);
+
+        // Y ahora el arranque de verdad.
+        a.run_start(start(repo));
+        kill_session(&session);
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        assert!(
+            !a.store.wants_changes("RM-9"),
+            "re-arrancar la story tiene que retirar el aviso del review: {}",
+            a.status
+        );
+        assert_eq!(
+            a.store.last_review("RM-9"),
+            None,
+            "y la marca de agua con el, o el proximo review con ese id no dispararia \
+             nada: {}",
+            a.status
+        );
+    }
+
+    #[test]
+    fn ckan_with_no_arguments_never_calls_gh_for_reviews() {
+        // `ckan` a secas tiene que quedarse IDENTICO: en el tablero de tmux no
+        // hay stories, ni ramas registradas, ni Pull Requests. Cero invocaciones.
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        a.poll_reviews_every(Duration::from_millis(0));
+        // Corre el ciclo varias veces: si algun camino llamara a `gh`, seria con
+        // el `Gh` de produccion —el tablero de tmux no tiene ninguno— y el test
+        // ni siquiera compilaria sin un `Source::Jira`.
+        for _ in 0..5 {
+            a.poll_reviews();
+        }
+        assert!(
+            a.stories_awaiting_review().is_empty(),
+            "sin Jira no hay ninguna story que pollear"
+        );
+    }
+
+    #[test]
+    fn the_changes_requested_message_fits_the_status_bar_with_a_long_key() {
+        // MEDIDO con `PROJECT-1234` y no con `RM-9`: la clave la elige el
+        // proyecto, y medir con la mas corta es medir el caso feliz. La barra son
+        // 78 columnas de UNA linea sin wrap.
+        //
+        // Este mensaje NO TIENE campo de longitud libre en el caso normal —ni la
+        // url del PR ni el texto del review se interpolan—, asi que tiene que
+        // caber ENTERO en los cuatro desenlaces. La UNICA excepcion es el
+        // comentario fallido con un error que no sea `comment_rejected`, donde el
+        // error de Jira ocupa el hueco del final por la misma razon que en
+        // `block_summary`: si el POST no entro, esta barra es el unico sitio donde
+        // queda algo.
+        let msg = |moved: Option<&str>, no_dev: bool, rejected: bool, failed: Option<&str>| {
+            changes_summary(
+                "PROJECT-1234",
+                &orchestrator::ChangesRequested {
+                    moved_to: moved.map(|s| s.to_string()),
+                    move_failed: (moved.is_none()).then(|| "x".to_string()),
+                    no_dev_state: no_dev,
+                    comment_failed: failed.map(|s| s.to_string()),
+                    comment_rejected: rejected,
+                },
+            )
+        };
+        for m in [
+            msg(Some("In Progress"), false, false, None),
+            msg(None, true, false, None),
+            msg(None, false, false, None),
+            msg(None, true, true, Some("x")),
+            msg(None, false, true, Some("x")),
+            msg(Some("In Progress"), false, true, Some("x")),
+        ] {
+            assert!(
+                m.chars().count() <= STATUS_COLS,
+                "{} columnas: {}",
+                m.chars().count(),
+                m
+            );
+        }
+        // Y el de la aprobacion, que es de tamano fijo.
+        let m = approved_summary("PROJECT-1234");
+        assert!(
+            m.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            m.chars().count(),
+            m
+        );
+        // No puede afirmar un comentario que no existe.
+        assert!(!m.contains("commented"), "{}", m);
+        assert!(m.contains("nothing written to Jira"), "{}", m);
     }
 }
 

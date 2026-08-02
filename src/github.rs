@@ -53,6 +53,72 @@ const POLL: Duration = Duration::from_millis(50);
 /// lo que se lee SEA una url, no cualquier cosa que el comando escupa.
 const URL_SCHEME: &str = "https://";
 
+/// El campo `state` de un review con SUBMIT que pide cambios.
+///
+/// Los tres nombres son los que da `gh pr view --json reviews`, y viven aqui
+/// —no en `orchestrator.rs`— porque son parte del formato de `gh`, igual que
+/// `NO_REMOTE_MARKS`: quien decide QUE HACER con un review no tiene por que
+/// conocer como los deletrea GitHub.
+const CHANGES_REQUESTED: &str = "CHANGES_REQUESTED";
+/// El de un review que aprueba.
+const APPROVED: &str = "APPROVED";
+/// El de un review con submit que ni aprueba ni pide cambios.
+const COMMENTED: &str = "COMMENTED";
+
+/// El veredicto de un review YA ENVIADO.
+///
+/// Es un enum y no el `&str` que da `gh` porque quien decide que hacer con un
+/// review tiene que cubrir los tres casos: si fuera una cadena, olvidarse de uno
+/// compilaria. Y porque un comentario suelto —el que NO dispara trabajo, que es
+/// justo lo que el goal exige distinguir— no puede construir ninguno de estos:
+/// `pending`, que es como `gh` marca un review sin enviar, no tiene variante.
+/// El tipo hace INEXPRESABLE actuar sobre un review sin submit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Aprobado. Lo que disparara el merge (T14); aqui solo se ve.
+    Approved,
+    /// Pide cambios: hay trabajo nuevo que hacer.
+    ChangesRequested,
+    /// Enviado, pero ni aprueba ni pide cambios. Se VE y no actua.
+    Commented,
+}
+
+/// Un review con submit de un Pull Request.
+///
+/// Solo se construye desde `parse_reviews`, y solo para los estados que son un
+/// submit de verdad: un comentario suelto llega como `PENDING` y se descarta
+/// alli. Que este tipo exista es lo que permite que el orchestrator no tenga que
+/// acordarse de filtrarlo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Review {
+    /// El identificador que GitHub le da. Es la MARCA DE AGUA: se guarda hasta
+    /// donde se leyo, no los comentarios (ver `store::Store::reviews`).
+    pub id: String,
+    pub verdict: Verdict,
+    /// Cuando se envio, tal cual lo da GitHub (ISO-8601). Ordena los reviews
+    /// entre si: el ultimo que manda es el ultimo enviado, no el ultimo que el
+    /// JSON liste.
+    pub submitted_at: String,
+}
+
+/// El Pull Request de una rama con sus reviews, tal y como llega de una sola
+/// consulta.
+///
+/// La url viaja CON los reviews y no se pide aparte, ni se guarda de cuando se
+/// publico: es el enlace que va al comentario de Jira, y `gh pr view` la da en la
+/// misma invocacion que ya estamos haciendo. Pedirla por separado seria un
+/// proceso mas por story y por ciclo; guardarla en disco seria un segundo sitio
+/// donde la misma verdad puede quedarse vieja.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrReviews {
+    /// La url del Pull Request. Vacia si `gh` no la trajo — es un dato para un
+    /// mensaje, no un valor de negocio, y quedarse sin ella no puede impedir
+    /// actuar sobre un `CHANGES_REQUESTED`.
+    pub url: String,
+    /// Los reviews CON SUBMIT, del mas antiguo al mas nuevo.
+    pub reviews: Vec<Review>,
+}
+
 /// Lo que puede salir mal al hablar con GitHub. Uno por CAUSA, porque cada uno
 /// se arregla de una forma distinta y un "gh failed" a secas no le dice al
 /// usuario cual de ellas le toca.
@@ -76,6 +142,23 @@ pub enum GhError {
     /// hay salida que leer ni error de GitHub, hay una operacion que quiza se
     /// completo en el servidor despues de que dejaramos de esperar.
     TimedOut { what: String, secs: u64 },
+    /// No se pudieron leer los reviews del Pull Request.
+    ///
+    /// Variante APARTE de `PrFailed` por el mismo criterio que separa a todas
+    /// las demas: el arreglo es otro. `PrFailed` habla de un PR que no se pudo
+    /// CREAR y su instruccion es reintentar; esto es una LECTURA que fallo, no
+    /// deja nada a medias en GitHub y lo unico que se pierde es enterarse de un
+    /// review hasta el siguiente ciclo. Su desenlace tambien es distinto: aqui la
+    /// tarjeta no se toca (ver `orchestrator::read_reviews`).
+    ReviewsFailed { detail: String },
+    /// `gh` contesto pero su JSON no se pudo leer.
+    ///
+    /// Es la aplicacion de "un codigo de salida NO prueba un efecto" a esta
+    /// lectura: `gh` puede salir con 0 e imprimir algo que no es el `reviews` que
+    /// pedimos (una actualizacion, un aviso, otra version del esquema). Tratarlo
+    /// como "no hay reviews" seria dar por bueno lo que no consta, y el efecto
+    /// seria callar un `CHANGES_REQUESTED` para siempre.
+    BadReviews { detail: String },
 }
 
 impl GhError {
@@ -142,6 +225,26 @@ impl std::fmt::Display for GhError {
                 f,
                 "gh {} did not answer in {}s and was stopped; it may have opened the PR anyway",
                 what, secs
+            ),
+            // Mismo reparto que en las demas: lo que paso y QUE HACER delante, la
+            // salida de `gh` —el campo de longitud libre— detras.
+            //
+            // La instruccion NO es reintentar a mano: el polling vuelve solo en el
+            // siguiente ciclo (`app::REVIEW_POLL`), asi que lo que el usuario tiene
+            // que hacer es mirar si `gh` sigue autenticado. Decirle "retry" le
+            // pediria repetir algo que ckan ya repite.
+            GhError::ReviewsFailed { detail } => write!(
+                f,
+                "gh could not read the reviews; ckan retries next cycle, check gh auth status: {}",
+                detail
+            ),
+            // Variante propia y con SU instruccion, no la de arriba: aqui `gh`
+            // contesto, o sea que la sesion vale y mirar `gh auth status` no
+            // arreglaria nada. Lo que no cuadra es el formato de su salida.
+            GhError::BadReviews { detail } => write!(
+                f,
+                "gh answered with no readable reviews; ckan retries next cycle, check gh --version: {}",
+                detail
             ),
         }
     }
@@ -340,6 +443,41 @@ impl Gh {
             what: "pr create".to_string(),
             output: out.combined(),
         })
+    }
+
+    /// Los reviews CON SUBMIT del Pull Request de una rama, del mas antiguo al
+    /// mas nuevo.
+    ///
+    /// Es la lectura que abre T13: el goal exige que no se empiece a resolver
+    /// nada hasta que el revisor haya hecho SUBMIT, y `--json reviews` es lo que
+    /// permite distinguirlo — un comentario suelto en progreso llega como
+    /// `PENDING` y `parse_reviews` lo descarta.
+    ///
+    /// Se pide POR RAMA y no por numero de PR, igual que `find_pr`, porque la
+    /// rama es lo que el registro de asignaciones guarda: el numero habria que
+    /// deducirlo de la url del PR, que es un dato de presentacion.
+    ///
+    /// UN CODIGO DE SALIDA NO PRUEBA UN EFECTO, y aqui se aplica dos veces: que
+    /// `gh` salga con 0 no significa que haya reviews que leer, asi que se LEE la
+    /// salida y se exige que sea el JSON que se pidio. Sin eso, un `gh` que
+    /// imprimiera un aviso y saliera con 0 se leeria como "nadie ha revisado" y
+    /// un `CHANGES_REQUESTED` se callaria para siempre.
+    ///
+    /// Salir != 0 SI es un error aqui, al contrario que en `find_pr`. Alli "no
+    /// hay PR" es una respuesta legitima porque se esta a punto de crearlo; aqui
+    /// se pregunta por una story YA PUBLICADA, o sea que su PR existe, y tratar
+    /// el fallo como "no hay reviews" seria decidir sobre la tarjeta con una
+    /// ignorancia disfrazada de dato.
+    /// La url viene en la MISMA consulta: es el enlace que acaba en el comentario
+    /// de Jira, y pedirla aparte seria un proceso mas por story y por ciclo.
+    pub fn list_reviews(&self, worktree: &Path, branch: &str) -> Result<PrReviews, GhError> {
+        let out = self.run(worktree, &["pr", "view", branch, "--json", "reviews,url"])?;
+        if !out.ok {
+            return Err(GhError::ReviewsFailed {
+                detail: first_line(&out.combined()),
+            });
+        }
+        parse_reviews(&out.stdout)
     }
 
     /// Ejecuta `gh` dentro de un directorio y devuelve su salida SIN juzgarla.
@@ -557,6 +695,95 @@ fn url_in(raw: &str) -> Option<String> {
         .map(|w| w.to_string())
 }
 
+/// Los reviews CON SUBMIT que trae el JSON de `gh pr view --json reviews`,
+/// ordenados del mas antiguo al mas nuevo.
+///
+/// Va aparte de `list_reviews` a proposito: es toda la logica que puede
+/// equivocarse (encontrar el JSON entre el ruido, distinguir un submit de un
+/// borrador, mapear los estados) y asi se prueba entera SIN lanzar procesos.
+/// Mismo criterio que `plan_downloads` en el orchestrator.
+///
+/// # Que se descarta, y por que
+///
+/// Un review sin `state` conocido NO ENTRA. GitHub marca los comentarios en
+/// progreso como `PENDING`, y ese es exactamente el caso que el goal manda
+/// distinguir: "no se empieza a resolver nada hasta que el revisor haya hecho
+/// submit". Se descarta por lo que ES —un estado que no reconocemos— y no por
+/// una lista negra: un estado nuevo de GitHub tampoco puede disparar trabajo.
+///
+/// Un review sin `id` tampoco entra, y no es defensivo por gusto: el id ES la
+/// marca de agua. Sin el no hay forma de saber si ya se proceso, asi que
+/// actuarlo significaria volver a moverlo la tarjeta en cada ciclo — el defecto
+/// que la idempotencia existe para impedir.
+///
+/// # Por que se busca el `{` en vez de parsear la salida entera
+///
+/// Por lo mismo que `url_in` no se queda con la salida entera: `gh` puede
+/// imprimir avisos antes del JSON (una actualizacion disponible, un
+/// `Warning:`), y `serde_json` los rechazaria enteros. MEDIDO en el doc-comment
+/// de `run`: que `gh` escriba de mas no es raro.
+fn parse_reviews(raw: &str) -> Result<PrReviews, GhError> {
+    let Some(start) = raw.find('{') else {
+        let seen = first_line(raw);
+        return Err(GhError::BadReviews {
+            detail: if seen.is_empty() {
+                "no output at all".to_string()
+            } else {
+                seen
+            },
+        });
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(&raw[start..]).map_err(|e| GhError::BadReviews {
+            detail: e.to_string(),
+        })?;
+    // El campo tiene que ESTAR y ser una lista. Que falte no es "no hay
+    // reviews": es que esto no es la respuesta que pedimos, y darlo por vacio
+    // callaria un `CHANGES_REQUESTED`.
+    let items = v.get("reviews").and_then(|r| r.as_array()).ok_or_else(|| {
+        GhError::BadReviews {
+            detail: "no reviews field in the JSON".to_string(),
+        }
+    })?;
+    // La url NO se exige, al reves que `reviews`: es un dato para el mensaje y su
+    // ausencia no impide decidir sobre la tarjeta. `reviews` si se exige porque
+    // sin el no hay respuesta que interpretar.
+    let url = v
+        .get("url")
+        .and_then(|u| u.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut reviews: Vec<Review> = items
+        .iter()
+        .filter_map(|r| {
+            let verdict = match r.get("state").and_then(|s| s.as_str())? {
+                APPROVED => Verdict::Approved,
+                CHANGES_REQUESTED => Verdict::ChangesRequested,
+                COMMENTED => Verdict::Commented,
+                // `PENDING` y cualquier estado que GitHub anada. Sin submit no
+                // hay trabajo que disparar.
+                _ => return None,
+            };
+            Some(Review {
+                id: r.get("id").and_then(|i| i.as_str())?.to_string(),
+                verdict,
+                submitted_at: r
+                    .get("submittedAt")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        })
+        .collect();
+    // Del mas antiguo al mas nuevo, por FECHA y no por el orden del JSON: quien
+    // decide que hacer se queda con el ULTIMO, y "ultimo" tiene que significar
+    // el enviado mas tarde. El formato de GitHub es ISO-8601 en UTC, que ordena
+    // igual como texto que como fecha; `sort_by` es estable, asi que dos reviews
+    // con la misma marca conservan el orden en que GitHub los dio.
+    reviews.sort_by(|a, b| a.submitted_at.cmp(&b.submitted_at));
+    Ok(PrReviews { url, reviews })
+}
+
 /// Lo que dice `gh` cuando el worktree no tiene un remoto de GitHub.
 ///
 /// SUPUESTO FRAGIL, aislado aqui a proposito: `gh` no da codigos de salida
@@ -692,7 +919,70 @@ mod tests {
             "gh-flood-then-hangs",
             "yes ruido | head -c 262144\necho\nexec sleep 30",
         ),
+        // Un PR con tres reviews: un PENDING (un comentario suelto, SIN submit),
+        // uno que aprueba y otro que pide cambios. Ordenados en el JSON al reves
+        // de como se enviaron, para que un `parse_reviews` que se quedara con "el
+        // ultimo del array" en vez de con el mas nuevo lo delatara.
+        (
+            "gh-reviews",
+            "echo \"$@\" >> ../.gh-log\n\
+             cat <<'JSON'\n\
+             {\"url\":\"https://github.com/me/repo/pull/42\",\"reviews\":[\
+             {\"id\":\"r3\",\"state\":\"CHANGES_REQUESTED\",\"submittedAt\":\"2026-01-03T10:00:00Z\"},\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-01T10:00:00Z\"},\
+             {\"id\":\"r2\",\"state\":\"PENDING\",\"submittedAt\":null}]}\n\
+             JSON",
+        ),
+        // Contesta con un aviso ANTES del JSON, como hace `gh` de verdad cuando
+        // hay una version nueva. Sin buscar el `{`, `serde_json` lo rechazaria
+        // entero y un CHANGES_REQUESTED se callaria.
+        (
+            "gh-reviews-chatty",
+            "echo 'A new release of gh is available: 2.0.0 -> 2.1.0'\n\
+             echo '{\"url\":\"https://github.com/me/repo/pull/9\",\"reviews\":[\
+             {\"id\":\"r9\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-02-01T10:00:00Z\"}]}'",
+        ),
+        // Sale con 0 y NO imprime el JSON que se le pidio. Es "un codigo de salida
+        // no prueba un efecto" en esta lectura: leerlo como "no hay reviews"
+        // callaria un CHANGES_REQUESTED para siempre.
+        ("gh-reviews-silent", "exit 0"),
+        // Sale con 0 con un JSON que no trae `reviews`.
+        ("gh-reviews-noresult", "echo '{\"url\":\"https://x/1\"}'"),
+        // Falla al leer: no hay PR para esa rama, o `gh` perdio la sesion.
+        (
+            "gh-reviews-fail",
+            "echo 'no pull requests found for branch feat/rm-9' >&2\nexit 1",
+        ),
     ];
+
+    /// Un directorio desechable propio de un test, para ejecutar `gh` dentro.
+    ///
+    /// Cada test necesita el suyo porque el `gh` de mentira REGISTRA sus
+    /// invocaciones en `../.gh-log` —relativo al directorio de ejecucion, que es
+    /// lo unico estable: la suite corre en HILOS del mismo proceso, asi que una
+    /// variable de entorno la verian todos los tests a la vez.
+    fn scratch_cwd(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("ckan-gh-cwd-{}", std::process::id()))
+            .join(name)
+            .join("wt");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Las invocaciones que el `gh` de mentira dejo registradas.
+    ///
+    /// Es lo unico que prueba que el producto llamo AL NUESTRO: un binario falso
+    /// que solo contesta mide que ckan hablo con alguien, no con quien.
+    fn gh_log(cwd: &std::path::Path) -> Vec<String> {
+        let path = cwd.parent().unwrap_or(cwd).join(".gh-log");
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.to_string())
+            .collect()
+    }
 
     #[test]
     fn a_gh_that_writes_more_than_the_pipe_buffer_still_finishes() {
@@ -817,6 +1107,18 @@ mod tests {
         .pr_is_unconfirmed());
         assert!(!GhError::Missing {
             source: "not found".into()
+        }
+        .pr_is_unconfirmed());
+        // Y las DOS de leer reviews tampoco, que es la parte que hay que decidir
+        // al anadirlas y no heredar por descuido: hablan de una LECTURA que fallo,
+        // no de un PR que quiza se creo. Si dijeran que si, un fallo de polling
+        // haria que la publicacion de al lado empezara a decir `PR UNCONFIRMED`.
+        assert!(!GhError::ReviewsFailed {
+            detail: "no pull requests found".into()
+        }
+        .pr_is_unconfirmed());
+        assert!(!GhError::BadReviews {
+            detail: "expected value".into()
         }
         .pr_is_unconfirmed());
     }
@@ -954,5 +1256,186 @@ mod tests {
         // Sin salida ninguna se dice eso, en vez de dejar el mensaje colgando
         // con dos puntos y nada detras.
         assert!(e.to_string().contains("no output at all"), "{}", e);
+
+        // Y LAS DOS DE LOS REVIEWS, con instrucciones DISTINTAS: la clase, no la
+        // instancia. Compartir la de arriba seria mandar a mirar `gh auth status`
+        // a quien tiene un `gh` que si contesta.
+        let e = GhError::ReviewsFailed {
+            detail: "no pull requests found".into(),
+        };
+        let s = e.to_string();
+        assert!(s.contains("gh auth status"), "{}", s);
+        assert!(s.contains("retries next cycle"), "{}", s);
+
+        let e = GhError::BadReviews {
+            detail: "expected value".into(),
+        };
+        let s = e.to_string();
+        assert!(s.contains("gh --version"), "{}", s);
+        assert!(
+            !s.contains("gh auth status"),
+            "aqui gh SI contesto: mandar a mirar la sesion no arregla nada: {}",
+            s
+        );
+    }
+
+    // ---- LOS REVIEWS (T13) ------------------------------------------------
+
+    #[test]
+    fn a_comment_in_progress_is_not_a_submitted_review() {
+        // EL CORAZON DE T13, literal del goal: "no se empieza a resolver nada
+        // hasta que el revisor haya hecho submit del review (un comentario suelto
+        // en progreso no dispara trabajo)". GitHub marca esos como `PENDING`.
+        //
+        // Y SE COMPRUEBA QUE CKAN LLAMA AL `gh` DE MENTIRA, leyendo su log: sin
+        // eso, este test pasaria igual con un `list_reviews` que no invocara nada.
+        let cwd = scratch_cwd("reviews");
+        assert!(
+            gh_log(&cwd).is_empty(),
+            "sonda de control: el log tiene que empezar vacio"
+        );
+        let gh = Gh::at(fake_gh("gh-reviews"));
+        let pr = gh
+            .list_reviews(&cwd, "feat/rm-9")
+            .expect("el gh de mentira contesta un JSON valido");
+
+        // 1. El falso se uso, y con los argumentos que se esperan.
+        let log = gh_log(&cwd);
+        assert_eq!(log.len(), 1, "una invocacion y una sola: {:?}", log);
+        assert!(log[0].contains("pr view"), "{:?}", log);
+        assert!(log[0].contains("feat/rm-9"), "{:?}", log);
+        assert!(
+            log[0].contains("reviews"),
+            "tiene que pedir el campo reviews: {:?}",
+            log
+        );
+
+        // 2. El PENDING no esta. Los otros dos si.
+        assert_eq!(
+            pr.reviews.len(),
+            2,
+            "el comentario sin submit no puede entrar: {:?}",
+            pr.reviews
+        );
+        assert!(
+            !pr.reviews.iter().any(|r| r.id == "r2"),
+            "r2 es el PENDING: {:?}",
+            pr.reviews
+        );
+
+        // 3. Y ordenados por FECHA DE ENVIO, no por el orden del array: el JSON
+        // trae el CHANGES_REQUESTED primero y es el mas nuevo, asi que tiene que
+        // salir el ultimo. Quien decide se queda con el ultimo.
+        assert_eq!(pr.reviews[0].id, "r1", "{:?}", pr.reviews);
+        assert_eq!(pr.reviews[1].id, "r3", "{:?}", pr.reviews);
+        assert_eq!(pr.reviews[1].verdict, Verdict::ChangesRequested);
+        assert_eq!(pr.reviews[0].verdict, Verdict::Approved);
+
+        // 4. Y la url viene en la MISMA consulta: es la que va al comentario de
+        // Jira, y pedirla aparte seria otro proceso por story y por ciclo.
+        assert_eq!(pr.url, "https://github.com/me/repo/pull/42");
+    }
+
+    #[test]
+    fn an_exit_code_of_zero_without_reviews_is_not_an_empty_review_list() {
+        // "Un codigo de salida NO prueba un efecto", aplicado a esta lectura. Es
+        // la MISMA leccion que `an_exit_code_of_zero_without_a_url_is_not_a_pull_
+        // request`, y aqui el desenlace es peor: leerlo como "nadie ha revisado"
+        // callaria un CHANGES_REQUESTED para siempre, porque la marca de agua no
+        // avanza y el review nunca vuelve a mirarse con otros ojos.
+        let cwd = scratch_cwd("reviews-silent");
+        let gh = Gh::at(fake_gh("gh-reviews-silent"));
+        let e = gh
+            .list_reviews(&cwd, "feat/rm-9")
+            .expect_err("un 0 sin JSON no son cero reviews");
+        assert!(matches!(e, GhError::BadReviews { .. }), "{:?}", e);
+        assert!(e.to_string().contains("no output at all"), "{}", e);
+
+        // La hermana: SI hay JSON, pero sin el campo que se pidio.
+        let cwd = scratch_cwd("reviews-noresult");
+        let gh = Gh::at(fake_gh("gh-reviews-noresult"));
+        let e = gh
+            .list_reviews(&cwd, "feat/rm-9")
+            .expect_err("un JSON sin `reviews` no es la respuesta que se pidio");
+        assert!(matches!(e, GhError::BadReviews { .. }), "{:?}", e);
+    }
+
+    #[test]
+    fn a_gh_that_talks_before_the_json_is_still_readable() {
+        // SONDA DE CONTROL del test de arriba: sin ella, un `parse_reviews` que
+        // fallara SIEMPRE pasaria aquel igual y ckan no leeria ningun review
+        // nunca. Y mide ademas el caso real: `gh` avisa de versiones nuevas antes
+        // de su salida (MEDIDO en el doc-comment de `run`: que escriba de mas no
+        // es raro), y `serde_json` rechazaria eso entero.
+        let cwd = scratch_cwd("reviews-chatty");
+        let gh = Gh::at(fake_gh("gh-reviews-chatty"));
+        let pr = gh
+            .list_reviews(&cwd, "feat/rm-9")
+            .expect("el aviso de version no puede impedir leer el JSON");
+        assert_eq!(pr.reviews.len(), 1, "{:?}", pr.reviews);
+        assert_eq!(pr.reviews[0].verdict, Verdict::Approved);
+        assert_eq!(pr.url, "https://github.com/me/repo/pull/9");
+    }
+
+    #[test]
+    fn a_failed_read_is_its_own_error_and_never_an_empty_list() {
+        // Salir != 0 SI es error aqui, al reves que en `find_pr`. Alli "no hay PR"
+        // es una respuesta legitima porque se esta a punto de crearlo; aqui se
+        // pregunta por una story YA PUBLICADA, o sea que su PR existe, y devolver
+        // una lista vacia seria decidir sobre la tarjeta con una ignorancia
+        // disfrazada de dato.
+        let cwd = scratch_cwd("reviews-fail");
+        let gh = Gh::at(fake_gh("gh-reviews-fail"));
+        let e = gh
+            .list_reviews(&cwd, "feat/rm-9")
+            .expect_err("un gh que falla no son cero reviews");
+        assert!(matches!(e, GhError::ReviewsFailed { .. }), "{:?}", e);
+        // El detalle de `gh` viaja, para que el usuario sepa que le pasa.
+        assert!(e.to_string().contains("no pull requests found"), "{}", e);
+    }
+
+    #[test]
+    fn a_review_without_an_id_never_becomes_a_watermark() {
+        // El id ES la marca de agua. Un review sin el no se puede recordar, asi
+        // que actuarlo significaria volver a moverle la tarjeta EN CADA CICLO —
+        // justo lo que la idempotencia existe para impedir. Se descarta.
+        let pr = parse_reviews(
+            r#"{"url":"https://x/1","reviews":[
+                {"state":"CHANGES_REQUESTED","submittedAt":"2026-01-01T00:00:00Z"},
+                {"id":"r7","state":"APPROVED","submittedAt":"2026-01-02T00:00:00Z"}]}"#,
+        )
+        .expect("el JSON es valido");
+        assert_eq!(pr.reviews.len(), 1, "{:?}", pr.reviews);
+        assert_eq!(pr.reviews[0].id, "r7");
+    }
+
+    #[test]
+    fn a_state_github_invents_tomorrow_never_triggers_work() {
+        // Se descarta por lo que ES —un estado que no reconocemos— y no por una
+        // lista negra de `PENDING`. Un estado nuevo de GitHub tampoco puede
+        // disparar trabajo: la regla del goal es que solo actua lo que sabemos que
+        // es un submit.
+        let pr = parse_reviews(
+            r#"{"url":"https://x/1","reviews":[
+                {"id":"r1","state":"DISMISSED","submittedAt":"2026-01-01T00:00:00Z"}]}"#,
+        )
+        .expect("el JSON es valido");
+        assert!(pr.reviews.is_empty(), "{:?}", pr.reviews);
+    }
+
+    #[test]
+    fn a_review_body_that_is_not_ascii_survives_the_read() {
+        // Los reviews los escriben personas, y el equipo del usuario escribe en
+        // español. Un review con acentos y emoji no puede tumbar la lectura ni
+        // corromper el id.
+        let pr = parse_reviews(
+            r#"{"url":"https://github.com/me/repo/pull/7","reviews":[
+                {"id":"PRR_ñ42","state":"CHANGES_REQUESTED","submittedAt":"2026-01-01T00:00:00Z",
+                 "body":"Falta la comprobación de límites 🚨 y el año está mal"}]}"#,
+        )
+        .expect("un cuerpo con tildes y emoji es JSON perfectamente valido");
+        assert_eq!(pr.reviews.len(), 1, "{:?}", pr.reviews);
+        assert_eq!(pr.reviews[0].id, "PRR_ñ42");
+        assert_eq!(pr.reviews[0].verdict, Verdict::ChangesRequested);
     }
 }

@@ -92,6 +92,35 @@ const SILENT_MARK: &str = "· session open";
 /// seria un aviso que miente.
 const PUBLISHED_MARK: &str = "⇧ PR open";
 
+/// Marca de una story a la que el revisor ha PEDIDO CAMBIOS.
+///
+/// MISMA FAMILIA VISUAL que `⚑ needs you` —el mismo simbolo y el mismo amarillo—
+/// porque para el usuario es lo mismo: ALGO ESPERA POR TI. Inventar aqui otro
+/// distintivo haria que las dos noticias que piden lo mismo se leyeran como
+/// cosas distintas. Lo que cambia es la palabra, porque lo que hay que hacer no
+/// es lo mismo: alli la sesion pide algo tuyo, aqui hay comentarios que resolver.
+///
+/// Vive junto a las otras porque su longitud es el mismo supuesto fragil: tiene
+/// que caber en la seccion mas estrecha (23 columnas de texto a 80x24). MEDIDO:
+/// mide 17 columnas, y con el `⟳ ` de continuous delante 19.
+const CHANGES_MARK: &str = "⚑ review changes";
+
+/// Marca de una story APROBADA.
+///
+/// Familia visual DISTINTA de la de arriba a proposito, y esta vez la diferencia
+/// es el mensaje: una aprobacion no espera nada de ti, asi que no puede llevar el
+/// `⚑` que significa "algo espera por ti". Comparte simbolo con `PUBLISHED_MARK`
+/// —es la misma noticia un paso mas adelante, el Pull Request— y sustituye a
+/// aquella cuando llega.
+///
+/// Dice "approved" y NO "ready to merge": lo que consta es que un revisor aprobo,
+/// no que el merge pueda hacerse (puede faltar CI, o otro revisor). Afirmarlo
+/// seria un aviso que miente. El merge es T14.
+///
+/// MEDIDO: 10 columnas, 12 con `⟳ ` delante. Cabe en las 23 de la seccion mas
+/// estrecha.
+const APPROVED_MARK: &str = "⇧ approved";
+
 /// Ancho de la seccion mas estrecha que llega a dibujarse, en columnas.
 ///
 /// A 80x24, que es el minimo que soportamos y el tamano tipico de un pane de
@@ -952,6 +981,35 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
         ));
         return out;
     }
+    // Cambios pedidos: pegado al bloqueo y con su MISMA familia visual, porque
+    // para el usuario es la misma noticia —algo espera por ti— y por eso gana a
+    // todo lo que viene detras. Solo pierde contra el bloqueo de la sesion, que es
+    // lo que esta parado AHORA mismo.
+    //
+    // Se resuelve por CLAVE DE STORY contra el registro (ver `changes_here`), no
+    // por el pane: el pane de una story publicada suele estar cerrado, y ese es
+    // justo el caso mas frecuente de este badge.
+    if app.store.wants_changes(key) {
+        out.push(Span::styled(
+            CHANGES_MARK,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        return out;
+    }
+    // Y la aprobacion, DELANTE de `⇧ PR open` porque la sustituye: las dos hablan
+    // del mismo Pull Request y esta es la noticia mas nueva. Detras de los dos
+    // avisos de arriba porque no pide nada a nadie.
+    if app.store.is_approved(key) {
+        out.push(Span::styled(
+            APPROVED_MARK,
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+        return out;
+    }
     // La marca de publicada va DESPUES del bloqueo y antes del estado del pane.
     // El orden importa y es deliberado: un bloqueo es lo que te pide algo AHORA,
     // asi que gana; pero "hay PR abierto" gana al estado del pane, porque el pane
@@ -1297,14 +1355,52 @@ const JIRA_HELP: &str = "\
    the pull request; the card may have failed to move.
    Pressing c on that session clears the mark.
 
+   Once a reviewer submits, that mark is replaced by what
+   they said: ⚑ review changes when they asked for changes,
+   ⇧ approved when they approved. 'review changes' carries
+   the same ⚑ as 'needs you' because it means the same to
+   you — something is waiting on you. 'approved' says
+   approved and not 'ready to merge': what is certain is
+   that one reviewer approved, not that the merge can
+   happen. Both marks outlive the pane, which usually
+   closes right after publishing. Starting the story again
+   with s, or pressing c on a live session, clears them.
+
    The pane of a story is looked up in the registry ckan
    writes when it opens it, so it is exact. For panes you
    opened yourself, it falls back to matching the story key
    in the window name or the pane title.
 
+ REVIEWS
+   ckan reads the reviews of every published story once a
+   minute, on its own clock and not with the 2s board
+   refresh: each cycle runs one gh per story. Only stories
+   with a pull request are asked about.
+
+   Nothing happens until the reviewer SUBMITS the review. A
+   comment still in progress is not a submitted review and
+   never triggers work.
+
+     changes requested  the card goes back to In Progress /
+                        In Dev, whichever your project has,
+                        and ckan writes ONE comment with a
+                        link to the pull request
+     approved           shown on the card, nothing written
+                        to Jira: being approved does not
+                        change what you have to do yet
+     commented          seen and nothing else
+
+   The comment carries the LINK and not the review text: a
+   copy would drift the moment the reviewer edits theirs.
+
+   The same review never acts twice: ckan remembers how far
+   it read, per story. And if the read fails the card is not
+   moved — it tries again next cycle.
+
  NOTES
    The board is loaded once at start and whenever you press
-   r; it does not poll Jira in the background.
+   r; it does not poll Jira in the background. What ckan
+   does poll is GitHub, for the reviews above.
 
    A project that fails to load keeps its swimlane, with
    the reason on its bottom border, so one broken project
@@ -2177,6 +2273,155 @@ mod tests {
             "el badge tiene que resolverse por id, no pintarse a cualquiera:\n{}",
             screen
         );
+    }
+
+    // ---- LAS DOS MARCAS DEL REVIEW (T13), PINTADAS -----------------------
+
+    #[test]
+    fn a_story_with_changes_requested_says_so_on_the_card() {
+        // La barra de estado se sobrescribe en el siguiente refresco, asi que el
+        // badge es el UNICO rastro que dura: es la misma leccion que costo el
+        // badge de publicada.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_published("%260");
+        a.store.set_changes_requested("RM-9");
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains("review changes"),
+            "una story con cambios pedidos tiene que decirlo:\n{}",
+            screen
+        );
+        // Y GANA a `⇧ PR open`, que es la noticia vieja del mismo Pull Request.
+        assert!(
+            !screen.contains("PR open"),
+            "la noticia nueva tapa a la vieja:\n{}",
+            screen
+        );
+        // MISMA FAMILIA VISUAL que `⚑ needs you`: para el usuario las dos dicen
+        // "algo espera por ti", y darles distintivos distintos las haria leer como
+        // cosas distintas.
+        assert!(
+            CHANGES_MARK.starts_with('⚑'),
+            "tiene que compartir el simbolo del aviso: {}",
+            CHANGES_MARK
+        );
+    }
+
+    #[test]
+    fn the_review_badges_survive_the_pane_dying() {
+        // EL CASO MAS FRECUENTE: tras publicar, la sesion termina y el usuario
+        // cierra el pane. Si el badge se rindiera aqui, desapareceria justo en el
+        // desenlace normal — y entonces no seria un rastro durable de nada.
+        //
+        // Es la razon de que las dos marcas vayan por `story_key` y no por
+        // `pane_id`: aqui la ASIGNACION tampoco existe ya (la poda se la llevo),
+        // asi que un badge resuelto contra el registro moriria igual.
+        let cases: [(fn(&mut crate::store::Store), &str); 2] = [
+            (
+                |s: &mut crate::store::Store| s.set_changes_requested("RM-9"),
+                "review changes",
+            ),
+            (
+                |s: &mut crate::store::Store| s.set_approved("RM-9"),
+                "approved",
+            ),
+        ];
+        for (set, want) in cases {
+            let mut a = board_with_assigned_pane("%260", false);
+            a.panes.clear();
+            a.live_panes = Vec::new();
+            if let Source::Jira(j) = &mut a.source {
+                j.assignments = crate::store::Assignments::default();
+            }
+            set(&mut a.store);
+            let screen = render_board(&a, 80, 24);
+            assert!(
+                screen.contains(want),
+                "el badge no puede morir con el pane ni con la asignacion:\n{}",
+                screen
+            );
+        }
+    }
+
+    #[test]
+    fn an_approved_story_says_so_without_claiming_it_can_be_merged() {
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_published("%260");
+        a.store.set_approved("RM-9");
+        let screen = render_board(&a, 80, 24);
+        assert!(screen.contains("approved"), "{}", screen);
+        // NO dice "ready to merge": lo que consta es que un revisor aprobo, no que
+        // el merge pueda hacerse (puede faltar CI, u otro revisor). El merge es
+        // T14, y afirmarlo aqui seria un aviso que miente.
+        assert!(!screen.contains("merge"), "{}", screen);
+        // Y NO lleva el `⚑`: una aprobacion no espera nada de ti, asi que no puede
+        // llevar el simbolo que significa exactamente eso.
+        assert!(
+            !APPROVED_MARK.contains('⚑'),
+            "aprobar no pide nada al usuario: {}",
+            APPROVED_MARK
+        );
+    }
+
+    #[test]
+    fn a_story_with_no_review_never_shows_either_review_badge() {
+        // LA SONDA DE CONTROL de los tres de arriba: sin ella, unas marcas que se
+        // pintaran siempre los pasarian todos, y cualquier story se anunciaria
+        // como aprobada o con cambios pedidos. Decir eso sin que sea cierto es la
+        // peor version de un aviso que miente.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_published("%260");
+        let screen = render_board(&a, 80, 24);
+        assert!(!screen.contains("review changes"), "{}", screen);
+        assert!(!screen.contains("approved"), "{}", screen);
+        assert!(screen.contains("PR open"), "sonda: la de publicada si:\n{}", screen);
+
+        // Y son de ESA story, no de cualquiera: marcando otra clave, esta tarjeta
+        // sigue limpia. Es lo que comprueba que se resuelven POR ID y no por la
+        // marca del titulo del pane.
+        let mut other = board_with_assigned_pane("%260", true);
+        other.store.set_changes_requested("RM-99");
+        other.store.set_approved("VT-3");
+        let screen = render_board(&other, 80, 24);
+        assert!(!screen.contains("review changes"), "{}", screen);
+        assert!(!screen.contains("approved"), "{}", screen);
+    }
+
+    #[test]
+    fn a_blocked_session_still_wins_over_the_review_badge() {
+        // El orden importa: un bloqueo es lo que te pide algo AHORA —la sesion
+        // esta parada esperandote— y gana a "el revisor pidio cambios", que es
+        // trabajo que puedes coger cuando quieras. Sin esto, una sesion parada se
+        // anunciaria como una story revisada y el usuario no iria a mirarla.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_blocked("%260");
+        a.store.set_changes_requested("RM-9");
+        let screen = render_board(&a, 80, 24);
+        assert!(screen.contains("needs you"), "{}", screen);
+        assert!(!screen.contains("review changes"), "{}", screen);
+    }
+
+    #[test]
+    fn both_review_marks_fit_the_narrowest_section() {
+        // Su longitud es el mismo supuesto fragil que la de las otras marcas:
+        // tienen que caber en la seccion mas estrecha que llega a dibujarse. El
+        // ancho REAL sale del `Layout`, no de un numero cableado, para que la
+        // medida no se quede obsoleta si el reparto cambia.
+        //
+        // Con el `⟳ ` de continuous delante, que es el peor caso: las dos cosas
+        // pueden verse a la vez.
+        let text = NARROWEST_SECTION - 2; // la barra lateral y su espacio
+        for mark in [CHANGES_MARK, APPROVED_MARK] {
+            let worst = format!("⟳ {}", mark);
+            assert!(
+                worst.chars().count() <= text,
+                "{} mide {} columnas para {}: {}",
+                mark,
+                worst.chars().count(),
+                text,
+                worst
+            );
+        }
     }
 
     #[test]

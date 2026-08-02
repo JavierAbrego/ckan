@@ -80,6 +80,40 @@ pub struct Store {
     /// marca del titulo, que dice "que hace" y no "si existe".
     #[serde(default)]
     pub published: Vec<String>,
+    /// LA MARCA DE AGUA del ciclo de review: `story_key` -> id del ultimo review
+    /// que ya se proceso.
+    ///
+    /// Se guarda HASTA DONDE SE LEYO y no los comentarios, que es la forma barata
+    /// de la idempotencia: el mismo review dos veces tiene que dar UNA sola
+    /// accion —una transicion, un comentario— y comparar ids es lo unico que hace
+    /// falta para saberlo. Copiar los comentarios ademas los desincronizaria del
+    /// PR, que es la misma razon por la que el comentario de Jira lleva un enlace
+    /// y no el texto.
+    ///
+    /// Va por `story_key` y NO por `pane_id`, al reves que las tres listas de
+    /// arriba, y es deliberado: un review le pasa a la STORY, no a la sesion. El
+    /// caso mas frecuente es justo que el pane ya no exista —tras publicar, la
+    /// sesion termina y el usuario la cierra—, y anclar la marca al pane la
+    /// perderia ahi, con lo que el mismo review volveria a moverse la tarjeta.
+    ///
+    /// Se poda con la story, no con el pane: ver `Store::save`.
+    #[serde(default)]
+    pub reviews: HashMap<String, String>,
+    /// Stories cuyo ultimo review PIDE CAMBIOS: hay trabajo esperando por ti.
+    ///
+    /// Por `story_key` por lo mismo que `reviews`, y no como `blocked`: la
+    /// noticia es de la tarjeta y tiene que sobrevivir a que el pane muera, que
+    /// es el caso normal despues de publicar.
+    #[serde(default)]
+    pub changes_requested: Vec<String>,
+    /// Stories cuyo ultimo review APRUEBA.
+    ///
+    /// Lista aparte de `changes_requested` y no un campo con dos valores porque
+    /// son dos noticias distintas para el usuario —una espera por el y la otra
+    /// no— y porque el estado "ni una ni otra" (un `COMMENTED`, o un PR sin
+    /// revisar) tiene que poder existir sin inventarse un tercer valor.
+    #[serde(default)]
+    pub approved: Vec<String>,
 }
 
 fn default_order() -> Vec<usize> {
@@ -97,6 +131,9 @@ impl Default for Store {
             continuous: Vec::new(),
             blocked: Vec::new(),
             published: Vec::new(),
+            reviews: HashMap::new(),
+            changes_requested: Vec::new(),
+            approved: Vec::new(),
         }
     }
 }
@@ -203,6 +240,13 @@ impl Store {
     /// comando fallo, la lista llega vacia por el fallo y no porque no queden
     /// sesiones, y esta poda borraria del disco las notas de todos los panes:
     /// para ese caso esta `save_without_pruning`.
+    ///
+    /// `reviews`, `changes_requested` y `approved` NO se podan aqui, y no es un
+    /// olvido: van por `story_key` y no por `pane_id`, asi que una lista de panes
+    /// no dice nada de ellas. Podarlas contra los panes borraria justo el caso que
+    /// existen para cubrir —la story publicada cuya sesion ya se cerro—, que es
+    /// ademas el mas frecuente. Se retiran una a una con `clear_reviews`, cuando
+    /// el usuario vuelve a poner esa story a trabajar.
     pub fn save(&mut self, state: &StateDir, marked_ids: &[String]) {
         self.pane_lane.retain(|k, _| marked_ids.contains(k));
         self.notes.retain(|k, _| marked_ids.contains(k));
@@ -313,6 +357,77 @@ impl Store {
     /// hecho que lo motivo ha dejado de ser cierto.
     pub fn clear_published(&mut self, pane_id: &str) {
         self.published.retain(|p| p != pane_id);
+    }
+
+    /// El id del ultimo review de esa story que ya se proceso, si hay alguno.
+    ///
+    /// `None` es "de esta story no se ha leido ningun review todavia", que NO es
+    /// lo mismo que "no tiene reviews": lo primero lo sabe ckan, lo segundo lo
+    /// sabe GitHub. Devolver una cadena vacia mezclaria las dos.
+    pub fn last_review(&self, story_key: &str) -> Option<&str> {
+        self.reviews.get(story_key).map(|s| s.as_str())
+    }
+
+    /// Avanza la marca de agua de una story hasta ese review.
+    ///
+    /// SE LLAMA TAMBIEN CON UN `COMMENTED`, que no dispara ninguna accion: es
+    /// decision tomada, y sin ella ese review se releeria en cada ciclo para
+    /// volver a no hacer nada. La marca dice HASTA DONDE SE LEYO, no que se hizo
+    /// algo — si dijera lo segundo tendria que ser otra cosa.
+    pub fn set_last_review(&mut self, story_key: &str, review_id: &str) {
+        self.reviews
+            .insert(story_key.to_string(), review_id.to_string());
+    }
+
+    /// Si el ultimo review de esa story pidio cambios.
+    pub fn wants_changes(&self, story_key: &str) -> bool {
+        self.changes_requested.iter().any(|k| k == story_key)
+    }
+
+    /// Anota que a esa story le han pedido cambios, y retira la aprobacion que
+    /// hubiera.
+    ///
+    /// Las dos marcas se excluyen AQUI y no en quien llama: son el veredicto del
+    /// ULTIMO review, y una story no puede estar a la vez aprobada y con cambios
+    /// pendientes. Dejarlo en manos del llamante haria que olvidarse de la mitad
+    /// pintara las dos marcas en la misma tarjeta.
+    pub fn set_changes_requested(&mut self, story_key: &str) {
+        self.approved.retain(|k| k != story_key);
+        if !self.wants_changes(story_key) {
+            self.changes_requested.push(story_key.to_string());
+        }
+    }
+
+    /// Si el ultimo review de esa story aprobo.
+    pub fn is_approved(&self, story_key: &str) -> bool {
+        self.approved.iter().any(|k| k == story_key)
+    }
+
+    /// Anota que esa story esta aprobada, y retira la peticion de cambios que
+    /// hubiera. Simetrico de `set_changes_requested`, y por lo mismo.
+    pub fn set_approved(&mut self, story_key: &str) {
+        self.changes_requested.retain(|k| k != story_key);
+        if !self.is_approved(story_key) {
+            self.approved.push(story_key.to_string());
+        }
+    }
+
+    /// Borra TODO el rastro de review de una story: la marca de agua y las dos
+    /// marcas de la tarjeta.
+    ///
+    /// Es una sola funcion y no tres sueltas para que no se pueda retirar la
+    /// marca visible dejando viva la de agua: eso pintaria una tarjeta limpia que
+    /// ademas ya no vuelve a leer su ultimo review, o sea el peor de los dos
+    /// mundos. Cerrar la raiz es mejor que documentar la trampa.
+    ///
+    /// Se llama al REACTIVAR el modo continuous sobre el pane de esa story, junto
+    /// a `clear_published` y por el mismo criterio: si el usuario vuelve a ponerla
+    /// a trabajar, lo que dijera el review anterior ya no describe donde esta la
+    /// story — y el review que venga despues sera otro, con otro id.
+    pub fn clear_reviews(&mut self, story_key: &str) {
+        self.reviews.remove(story_key);
+        self.changes_requested.retain(|k| k != story_key);
+        self.approved.retain(|k| k != story_key);
     }
 
     /// Deja lane_order como una permutacion valida de 0..N_LANES.
@@ -768,5 +883,141 @@ mod tests {
         a.set(assignment("RM-1", "%17"));
         assert!(a.for_story("RM-12").is_none());
         assert!(a.for_story("RM-1").is_some());
+    }
+
+    // ---- LA MARCA DE AGUA Y LAS MARCAS DE REVIEW (T13) --------------------
+
+    #[test]
+    fn pruning_by_pane_never_takes_the_review_marks_with_it() {
+        // EL CASO MAS FRECUENTE, y la razon de que estas tres colecciones vayan
+        // por `story_key` y no por `pane_id`: tras publicar, la sesion termina y
+        // el usuario cierra el pane. Si la marca se podara con el, la story
+        // aprobada se veria igual que una sin revisar, y el mismo
+        // CHANGES_REQUESTED volveria a moverle la tarjeta en el siguiente ciclo.
+        //
+        // Se mide contra `save`, que es lo que produccion llama, y LEYENDO EL
+        // DISCO: un test que assertara sobre la memoria no probaria la poda.
+        let dir = std::env::temp_dir().join(format!(
+            "ckan-store-reviews-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::at(&dir);
+
+        let mut s = Store::default();
+        s.set_blocked("%17");
+        s.set_published("%17");
+        s.set_last_review("RM-9", "r1");
+        s.set_approved("RM-9");
+        // Se guarda con una lista de panes VIVOS que ya NO incluye a %17: el
+        // usuario cerro la sesion.
+        s.save(&state, &[]);
+
+        let back = Store::load(&state);
+        // Sonda de control: lo que va por pane SI se pierde. Sin esto, un `save`
+        // que no podara nada pasaria el assert de abajo igual.
+        assert!(
+            !back.is_blocked("%17"),
+            "lo que va por pane si se poda con el pane"
+        );
+        // Y lo que va por story sobrevive.
+        assert_eq!(
+            back.last_review("RM-9"),
+            Some("r1"),
+            "la marca de agua no puede morir con el pane"
+        );
+        assert!(
+            back.is_approved("RM-9"),
+            "la marca de la tarjeta no puede morir con el pane"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_two_review_marks_can_never_be_on_at_once() {
+        // Son el veredicto del ULTIMO review: una story no puede estar a la vez
+        // aprobada y con cambios pendientes. La exclusion vive en el store y no en
+        // quien llama, para que olvidarse de la mitad no pinte las dos marcas en
+        // la misma tarjeta.
+        let mut s = Store::default();
+        s.set_changes_requested("RM-9");
+        assert!(s.wants_changes("RM-9"));
+        assert!(!s.is_approved("RM-9"));
+
+        s.set_approved("RM-9");
+        assert!(s.is_approved("RM-9"));
+        assert!(
+            !s.wants_changes("RM-9"),
+            "aprobar tiene que retirar la peticion de cambios"
+        );
+
+        // Y al reves, que es el caso de verdad: el revisor aprueba y luego pide
+        // cambios sobre un cambio nuevo.
+        s.set_changes_requested("RM-9");
+        assert!(s.wants_changes("RM-9"));
+        assert!(!s.is_approved("RM-9"));
+    }
+
+    #[test]
+    fn marking_the_same_story_twice_never_duplicates_it() {
+        // Idempotencia, igual que `set_blocked` y `set_published`: un ciclo de
+        // polling repetido no puede hacer crecer la lista sin parar.
+        let mut s = Store::default();
+        s.set_approved("RM-9");
+        s.set_approved("RM-9");
+        assert_eq!(s.approved.len(), 1, "{:?}", s.approved);
+        s.set_changes_requested("RM-9");
+        s.set_changes_requested("RM-9");
+        assert_eq!(s.changes_requested.len(), 1, "{:?}", s.changes_requested);
+        assert_eq!(s.approved.len(), 0, "{:?}", s.approved);
+    }
+
+    #[test]
+    fn clearing_the_reviews_takes_the_watermark_with_the_badge() {
+        // Retirar la marca visible dejando viva la de agua pintaria una tarjeta
+        // limpia que ADEMAS ya no vuelve a leer su ultimo review: el peor de los
+        // dos mundos. Por eso es UNA funcion y no tres, y esto lo mide.
+        let mut s = Store::default();
+        s.set_last_review("RM-9", "r1");
+        s.set_changes_requested("RM-9");
+        // Otra story, para comprobar que solo se toca la suya.
+        s.set_last_review("VT-3", "r9");
+        s.set_approved("VT-3");
+
+        s.clear_reviews("RM-9");
+        assert_eq!(s.last_review("RM-9"), None);
+        assert!(!s.wants_changes("RM-9"));
+        assert_eq!(s.last_review("VT-3"), Some("r9"), "la vecina no se toca");
+        assert!(s.is_approved("VT-3"), "la vecina no se toca");
+    }
+
+    #[test]
+    fn a_board_written_before_the_reviews_existed_still_loads() {
+        // El fichero del usuario NO tiene los campos nuevos. Sin `serde(default)`
+        // la deserializacion fallaria entera y `Store::load` degradaria a un board
+        // por defecto: el usuario perderia sus lanes, sus notas y sus prompts al
+        // actualizar ckan.
+        let dir = std::env::temp_dir().join(format!(
+            "ckan-store-old-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::at(&dir);
+        let _ = std::fs::create_dir_all(state.file("x").parent().expect("tiene padre"));
+        std::fs::write(
+            state.file("board.json"),
+            r#"{"lane_names":["ONE","","","","","","","",""],"lane_order":[0,1,2,3,4,5,6,7,8],
+                "prompts":[],"pane_lane":{},"notes":{},"continuous":["%17"]}"#,
+        )
+        .expect("el test necesita escribir su board");
+
+        let s = Store::load(&state);
+        assert_eq!(s.lane_names[0], "ONE", "el board viejo tiene que sobrevivir");
+        assert!(s.is_continuous("%17"));
+        assert_eq!(s.last_review("RM-9"), None);
+        assert!(!s.is_approved("RM-9"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
