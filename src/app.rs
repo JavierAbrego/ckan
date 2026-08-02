@@ -10138,6 +10138,94 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn two_worktrees_gone_in_one_cycle_are_aggregated_with_their_own_words() {
+        // LA POBLACION NUEVA DE B1 EN EL AGREGADO, que es la hermana que quedaba
+        // sin medir. El camino de UN solo evento ya estaba cubierto —usa el `msg`
+        // de `polling_stopped_summary` y no pasa por aqui—, pero con DOS o mas la
+        // barra la redacta `aggregate`, y ese trozo no lo defendia nada: MEDIDO,
+        // borrando entera la clausula `{} polling stopped` la suite seguia en
+        // verde, y lo mismo quitandole su sitio en el campo de longitud libre.
+        // Una poblacion nueva se mide en TODOS sus caminos, no solo en el que se
+        // escribio primero.
+        //
+        // Y el caso ocurre: los worktrees se borran de uno en uno, pero el polling
+        // recorre TODAS las publicadas en el mismo ciclo, asi que dos borrados
+        // entre dos ciclos aterrizan juntos.
+        //
+        // Las claves son las del USUARIO (`PROJECT-1234`), que es lo mas ancho en
+        // juego: un dato medido con `RM-9` no es un dato universal. MEDIDO
+        // imprimiendo la barra que sale del producto:
+        //
+        //   62 · `2 polling stopped · PROJECT-1235, PROJECT-1234 · see the cards`
+        let Some((repo_a, _bare_a)) = scratch_repo_with_remote("e2e-two-gone-a") else {
+            return;
+        };
+        let Some((repo_b, _bare_b)) = scratch_repo_with_remote("e2e-two-gone-b") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-changes"));
+        let mut a = publishing_app_with_two(
+            &base,
+            ("PROJECT-1234", &repo_a, "feat/rm-9"),
+            ("PROJECT-1235", &repo_b, "feat/rm-9"),
+            gh,
+        );
+        signal_done(a.state(), "%88001");
+        signal_done(a.state(), "%88002");
+        a.drive_continuous();
+        // SONDA DE CONTROL: las dos publicadas de verdad, o borrar sus worktrees
+        // no mediria nada.
+        assert!(a.store.is_published("PROJECT-1234"), "sonda: {}", a.status);
+        assert!(a.store.is_published("PROJECT-1235"), "sonda: {}", a.status);
+
+        // Y AHORA SE BORRAN LOS DOS WORKTREES, que es lo que hace el usuario.
+        for key in ["PROJECT-1234", "PROJECT-1235"] {
+            let wt = a
+                .store
+                .published_stories()
+                .into_iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, pr)| PathBuf::from(pr.worktree_path))
+                .expect("la story esta publicada y lleva su worktree");
+            std::fs::remove_dir_all(&wt).expect("el worktree es del test");
+            assert!(!wt.is_dir(), "borrado de verdad: {}", wt.display());
+        }
+
+        a.poll_reviews_every(Duration::from_millis(0));
+        assert!(a.poll_reviews(), "el periodo esta a cero");
+        // SONDA: las dos paradas, o el agregado no mide el caso de DOS.
+        assert!(
+            a.store.polling_stopped("PROJECT-1234") && a.store.polling_stopped("PROJECT-1235"),
+            "sonda: las dos tienen que quedar paradas: {}",
+            a.status
+        );
+
+        // 1. NO DICE "blocked" NI "review changes": no es un bloqueo de sesion ni
+        //    una noticia del Pull Request. Etiquetar una poblacion con el
+        //    vocabulario de otra es mentir.
+        assert!(!a.status.contains("blocked"), "{}", a.status);
+        assert!(!a.status.contains("review changes"), "{}", a.status);
+        // 2. Y SI dice CUANTAS, con las mismas palabras que la tarjeta
+        //    (`⚑ polling stopped`), que es a donde manda mirar.
+        assert!(a.status.contains("2 polling stopped"), "{}", a.status);
+        // 3. Y CUALES: el campo de longitud libre se lo queda esta poblacion, que
+        //    es la que mas trabajo pide —hay que arrancar las stories otra vez—.
+        assert!(a.status.contains("PROJECT-1234"), "{}", a.status);
+        assert!(a.status.contains("PROJECT-1235"), "{}", a.status);
+        // 4. Y CABE con los datos reales del usuario: la barra no hace wrap.
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{}: {}",
+            a.status.chars().count(),
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo_a.parent().unwrap_or(&repo_a));
+        let _ = std::fs::remove_dir_all(repo_b.parent().unwrap_or(&repo_b));
+    }
+
+    #[test]
     fn a_hung_gh_never_freezes_the_board_for_a_minute() {
         // EL DEFECTO M3, MEDIDO CON UN RELOJ. El tope de `gh` eran los 60 s de
         // `pr create` para TODAS las invocaciones, y el bucle del polling es
