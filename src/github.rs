@@ -360,10 +360,42 @@ impl Gh {
     /// no dejar un zombi. La stdlib no trae `wait_timeout` y no se anaden
     /// dependencias, asi que el sondeo es a mano.
     ///
-    /// Las salidas se recogen con `wait_with_output` SOLO cuando el proceso ya
-    /// termino. Leerlas antes no haria falta y esperar a leerlas de un proceso
-    /// vivo puede bloquear si llena el buffer de la tuberia; con `gh`, que escribe
-    /// una url y poco mas, ese buffer no se llena.
+    /// # LAS TUBERIAS SE DRENAN MIENTRAS SE SONDEA
+    ///
+    /// Un HILO POR TUBERIA lee `stdout` y `stderr` desde el primer instante,
+    /// mientras el bucle de aqui vigila el reloj. No es un adorno: un timeout que
+    /// no drena las tuberias NO PROTEGE.
+    ///
+    /// Aqui habia un comentario que declaraba el caso imposible —"con `gh`, que
+    /// escribe una url y poco mas, ese buffer no se llena"—. Era una premisa
+    /// MEDIBLE escrita sin medir, y es FALSA. MEDIDO ahora, con la version que no
+    /// drenaba y un tope de 3 s:
+    ///
+    /// ```text
+    ///  60 KB stdout -> OK        url=.../pull/9   (50 ms)
+    ///  63 KB stdout -> OK        url=.../pull/9   (50 ms)
+    ///  64 KB stdout -> TimedOut  (3,005 s = el tope entero)
+    /// 256 KB stderr -> TimedOut  (3,005 s)
+    /// ```
+    ///
+    /// El umbral es exactamente el buffer de tuberia de Linux, 64 KB: pasado ese
+    /// punto el hijo SE BLOQUEA escribiendo y no puede terminar nunca, asi que
+    /// `try_wait` no ve nada y se agota el tope. Y el desenlace era el peor
+    /// posible: en la medicion el proceso YA HABIA IMPRESO UNA URL VALIDA, o sea
+    /// que el PR estaba creado, y ckan esperaba el tope entero con la TUI
+    /// congelada, mataba a `gh` y reportaba `PR UNCONFIRMED`.
+    ///
+    /// Que `gh` escriba tanto no es raro: `GH_DEBUG`/`GH_TRACE` en el entorno del
+    /// usuario, un `gh` que avisa de una actualizacion, o un error de la API con
+    /// un cuerpo largo. La raiz se cierra en vez de documentar la trampa.
+    ///
+    /// Al agotarse el tope se MATA y se SUELTAN los hilos sin unirlos, y esto
+    /// tambien esta MEDIDO: `kill` mata al proceso que lanzamos pero no a sus
+    /// hijos, asi que un nieto vivo mantiene abierta la tuberia y el `join`
+    /// espera a que EL NIETO termine. Con `sh -c 'yes | head -c 262144; sleep
+    /// 30'` y un tope de 300 ms, uniendo los hilos `run` volvia a los 30,00 s
+    /// —el defecto de la TUI congelada, reintroducido por la puerta de al lado—
+    /// y soltandolos vuelve en el tope. Ver el bucle.
     fn run(&self, dir: &Path, args: &[&str]) -> Result<Output, GhError> {
         let mut child = Command::new::<&OsStr>(self.program.as_ref())
             .current_dir(dir)
@@ -380,19 +412,36 @@ impl Gh {
             .map_err(|e| GhError::Missing {
                 source: e.to_string(),
             })?;
+        // Los dos hilos arrancan ANTES del bucle: si esperaran a que el proceso
+        // terminase, no habria nadie vaciando la tuberia y el hijo no terminaria.
+        let drain_out = child.stdout.take().map(drain);
+        let drain_err = child.stderr.take().map(drain);
+        // Recoge lo leido y espera al hilo. Una tuberia que no se pudo leer
+        // entera se degrada a lo que se llevaba: quedarse sin la salida no puede
+        // costar un panico dentro del refresco, y el `combined()` de los mensajes
+        // ya tolera que una de las dos venga vacia.
+        let collect = |h: Option<std::thread::JoinHandle<Vec<u8>>>| -> String {
+            h.map(|h| h.join().unwrap_or_default())
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+        };
         let limit = self.timeout();
         let deadline = Instant::now() + limit;
         loop {
             match child.try_wait() {
-                // Termino: ya se pueden leer las tuberias sin riesgo de bloqueo.
+                // Termino por su cuenta. Aqui SI se unen los hilos: la salida es
+                // el valor que el llamante viene a buscar —la url del PR sale de
+                // ella— y descartarla dejaria a `create_pr` sin nada que leer.
+                //
+                // El `join` de este brazo es el unico que espera, y lo hace
+                // porque el proceso ya termino: lo que queda en la tuberia son
+                // los bytes que ya escribio. El brazo del tope de tiempo es
+                // deliberadamente distinto y alli se explica por que.
                 Ok(Some(status)) => {
-                    let out = child.wait_with_output().map_err(|e| GhError::Missing {
-                        source: e.to_string(),
-                    })?;
                     return Ok(Output {
                         ok: status.success(),
-                        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                        stdout: collect(drain_out),
+                        stderr: collect(drain_err),
                     });
                 }
                 Ok(None) => {
@@ -401,6 +450,21 @@ impl Gh {
                         // zombi hasta que ckan termine.
                         let _ = child.kill();
                         let _ = child.wait();
+                        // Y AQUI NO SE UNEN LOS HILOS. Parece lo limpio y es
+                        // justo lo que reintroduce el defecto: `kill` mata al
+                        // proceso que lanzamos, pero NO a sus hijos, y un nieto
+                        // vivo mantiene abierto el extremo de escritura de la
+                        // tuberia. MEDIDO con `sh -c 'yes | head -c 262144;
+                        // sleep 30'` y un tope de 300 ms: uniendolos `run`
+                        // tardaba 30,005 s en volver —el sleep entero, con la TUI
+                        // congelada— y soltandolos 301 ms, o sea el tope.
+                        //
+                        // Se sueltan: cada hilo solo tiene el extremo de lectura
+                        // y su buffer, y termina en cuanto el ultimo escritor
+                        // cierre. Esperar a que eso pase es exactamente lo que el
+                        // tope de tiempo existe para no hacer.
+                        drop(drain_out);
+                        drop(drain_err);
                         return Err(GhError::TimedOut {
                             what: args.join(" "),
                             secs: limit.as_secs(),
@@ -414,6 +478,9 @@ impl Gh {
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // Sin unirlos, por el mismo motivo que en el tope de tiempo.
+                    drop(drain_out);
+                    drop(drain_err);
                     return Err(GhError::Missing {
                         source: e.to_string(),
                     });
@@ -421,6 +488,26 @@ impl Gh {
             }
         }
     }
+}
+
+/// Vacia una tuberia del hijo en un hilo, hasta EOF.
+///
+/// Existe para que `run` pueda vigilar el reloj SIN dejar de leer: mientras
+/// nadie lea, el hijo se bloquea al llenar el buffer de la tuberia (64 KB en
+/// Linux, MEDIDO) y no puede terminar nunca. Es la mitad que le faltaba al
+/// timeout para proteger de verdad.
+///
+/// Lee en BYTES y no en `String`: la conversion a UTF-8 es cosa de `run`, y
+/// hacerla aqui obligaria a decidir en el hilo que hacer con una salida que no
+/// lo sea. Un fallo de lectura devuelve lo que se llevara leido en vez de
+/// propagarse: la salida de `gh` es un mensaje para el usuario, no un valor de
+/// negocio, y quedarse sin ella no puede tumbar un refresco.
+fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
 }
 
 /// Lo que devolvio el proceso, sin interpretar.
@@ -572,8 +659,98 @@ mod tests {
         ("gh-view-empty", "exit 0"),
         // Un `gh` que se cuelga: el caso que congelaba la TUI. `sleep 30` es de
         // sobra para cualquier tope que los tests usen (milisegundos).
-        ("gh-hangs", "sleep 30\nexit 0"),
+        //
+        // `exec` y no `sleep` a secas, y es un defecto MEDIDO del propio test:
+        // sin el, el `sh` se queda esperando a un NIETO (`sleep`) al que el
+        // `kill` de `run` no llega —solo mata al hijo directo—, y ese nieto
+        // sobrevive 30 s huerfano. Contados con `ps` tras 20 pasadas: 20 `sleep
+        // 30` sueltos. `exec` sustituye al shell por el `sleep`, asi que el
+        // proceso que matamos ES el que duerme y no queda nada detras.
+        ("gh-hangs", "exec sleep 30"),
+        // Un `gh` HABLADOR que SI termina: 256 KB por stdout y la url al final.
+        // 256 KB son cuatro veces el buffer de tuberia de Linux (64 KB, MEDIDO:
+        // ver el doc-comment de `run`), o sea que sin drenar mientras se sondea
+        // este proceso se bloquea escribiendo y NO PUEDE TERMINAR NUNCA.
+        //
+        // La url va DETRAS del ruido a proposito: es donde `gh` la pone de
+        // verdad, y ademas obliga a haber leido la tuberia entera para verla.
+        (
+            "gh-flood",
+            "yes ruido | head -c 262144\necho\necho https://github.com/me/repo/pull/9\nexit 0",
+        ),
+        // Lo mismo por STDERR, que es la otra tuberia: `gh` reparte su
+        // explicacion entre las dos y drenar solo una dejaria el defecto vivo por
+        // el otro lado. MEDIDO: 256 KB por stderr tambien daban TimedOut.
+        (
+            "gh-flood-stderr",
+            "yes ruido | head -c 262144 >&2\necho https://github.com/me/repo/pull/9\nexit 0",
+        ),
+        // El HABLADOR QUE ADEMAS SE CUELGA: escribe 256 KB y luego duerme. Es la
+        // sonda de control del par de arriba — drenar no puede haberse comido el
+        // tope de tiempo.
+        (
+            "gh-flood-then-hangs",
+            "yes ruido | head -c 262144\necho\nexec sleep 30",
+        ),
     ];
+
+    #[test]
+    fn a_gh_that_writes_more_than_the_pipe_buffer_still_finishes() {
+        // EL DEFECTO DE LA RONDA 4, MEDIDO con la version que no drenaba y un
+        // tope de 3 s:
+        //
+        //    60 KB stdout -> OK        url=.../pull/9  (50 ms)
+        //    63 KB stdout -> OK        url=.../pull/9  (50 ms)
+        //    64 KB stdout -> TimedOut  (3,005 s = el tope entero)
+        //   256 KB stderr -> TimedOut  (3,005 s)
+        //
+        // El umbral es exactamente el buffer de tuberia de Linux. Y el desenlace
+        // era el peor posible: el script YA HABIA IMPRESO UNA URL VALIDA —el PR
+        // estaba creado— y ckan esperaba el tope entero con la TUI congelada,
+        // mataba a `gh` y reportaba `PR UNCONFIRMED`. Un doc-comment declaraba el
+        // caso imposible: era una premisa medible escrita sin medir.
+        //
+        // El tope se pone CORTO a proposito: asi el test no puede pasar por
+        // haber esperado. Si el drenaje no ocurriera, 300 ms no llegan ni de
+        // lejos para 256 KB bloqueados y esto seria un `TimedOut`.
+        for name in ["gh-flood", "gh-flood-stderr"] {
+            let gh = Gh::at(fake_gh(name)).with_timeout(Duration::from_millis(300));
+            let t0 = Instant::now();
+            let url = gh
+                .create_pr(Path::new("."), "main", "feat/rm-9", "RM-9: x", "body")
+                .unwrap_or_else(|e| panic!("{}: {:?}", name, e));
+            assert_eq!(url, "https://github.com/me/repo/pull/9", "{}", name);
+            // Y vuelve PRONTO, no rozando el tope: lo que se mide es que no hubo
+            // bloqueo ninguno. El margen es generoso para no ser flaky.
+            assert!(
+                t0.elapsed() < Duration::from_millis(250),
+                "{}: {:?}",
+                name,
+                t0.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn draining_the_pipes_does_not_cost_the_time_limit() {
+        // SONDA DE CONTROL del test de arriba. Un `run` que se limitara a
+        // esperar a que el hijo terminase —o que leyera sin mirar el reloj—
+        // pasaria aquel y colgaria la TUI igual: es el defecto original de M2 por
+        // otra puerta. Este `gh` escribe los 256 KB Y LUEGO se duerme 30 s, o sea
+        // que el drenaje termina y el proceso NO.
+        let gh = Gh::at(fake_gh("gh-flood-then-hangs")).with_timeout(Duration::from_millis(300));
+        let t0 = Instant::now();
+        let e = gh
+            .create_pr(Path::new("."), "main", "feat/rm-9", "RM-9: x", "body")
+            .expect_err("un gh colgado tiene que cortarse aunque haya hablado mucho");
+        let waited = t0.elapsed();
+        assert!(matches!(e, GhError::TimedOut { .. }), "{:?}", e);
+        assert!(
+            waited < Duration::from_secs(5),
+            "no puede seguir esperando al proceso: {:?}",
+            waited
+        );
+    }
 
     #[test]
     fn a_gh_that_hangs_is_stopped_instead_of_freezing_the_interface() {

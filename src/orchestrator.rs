@@ -1307,10 +1307,11 @@ pub enum PublishError {
     /// git que es lo accionable— y guardarla sin usarla seria un campo que miente.
     DirtyUnknown { source: WorktreeError },
     /// Fallo el `git push`. No se ha tocado ni GitHub ni Jira.
-    Push {
-        branch: String,
-        source: WorktreeError,
-    },
+    ///
+    /// NO lleva la rama, por lo mismo que `Pr` y `DirtyUnknown` no la llevan: era
+    /// un campo de longitud libre delante del veredicto y de la instruccion, y
+    /// MEDIDO se los comia. Guardarla sin usarla seria un campo que miente.
+    Push { source: WorktreeError },
     /// Fallo la creacion del Pull Request. La rama SI se empujo —eso ya esta
     /// hecho y se dice—, pero Jira no se ha tocado.
     ///
@@ -1319,6 +1320,20 @@ pub enum PublishError {
     /// solo para no usarla seria un campo que miente sobre lo que se cuenta.
     Pr { pushed: bool, source: GhError },
 }
+
+/// La secuencia que REINTENTA de verdad una publicacion fallida, en este orden.
+///
+/// Es UNA constante y no cuatro literales a proposito: la instruccion es la
+/// misma en las cuatro variantes porque el mecanismo es el mismo, y tenerla
+/// escrita en un solo sitio hace INEXPRESABLE volver a arreglarla en una y
+/// dejarla rota en las otras — que es exactamente lo que paso.
+///
+/// El orden importa y por eso lleva el "then": al fallar la publicacion se
+/// consume la senal y SE APAGA el modo continuous, y `drive_continuous` solo lee
+/// senales de panes que siguen en `store.continuous`. Un `done` a secas no lo
+/// lee nadie; y `c` DESPUES de escribir `done` borra la senal recien escrita
+/// (`toggle_continuous` -> `clear_signal`). Solo funciona `c` y LUEGO `done`.
+const RETRY: &str = "press c, then signal done";
 
 /// LO QUE PASO VA DELANTE Y LO DE LONGITUD LIBRE DETRAS, en las cuatro
 /// variantes, y no es estilo: es la regla de la barra de estado, que son 78
@@ -1333,6 +1348,24 @@ pub enum PublishError {
 ///
 /// Las rutas y los errores de git y de `gh` son de longitud libre; el veredicto
 /// y la instruccion no. Van primero los segundos.
+///
+/// # LA INSTRUCCION DE REINTENTO VA EN LAS CUATRO
+///
+/// `RETRY` es la secuencia que de verdad reintenta, y esta en TODAS las
+/// variantes que dejan un reintento posible. Antes estaba SOLO en `Pr`: es el
+/// defecto de "la instancia, no la clase" arreglado en 1 de 5 desenlaces, y en
+/// las otras la instruccion era literalmente FALSA o no existia.
+///
+/// EL DEFECTO, seguido al pie de la letra: `Dirty` decia "commit your changes,
+/// then signal done". El usuario commitea, escribe `done`... y no pasa NADA. El
+/// fallo consumio la senal y APAGO el modo continuous (`drive_continuous`), y
+/// solo se leen senales de panes que estan en `store.continuous`. `Push` y
+/// `DirtyUnknown` directamente no daban instruccion ninguna, y un push que falla
+/// por red o credenciales es el fallo mas probable de todos.
+///
+/// La UNICA que no la lleva es `Pr` con un desenlace ambiguo (`NoUrl`,
+/// `TimedOut`), y es deliberado: ahi puede haber un PR huerfano y reintentar a
+/// ciegas abriria un segundo. Su instruccion es mirar GitHub.
 impl std::fmt::Display for PublishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1356,14 +1389,22 @@ impl std::fmt::Display for PublishError {
             // Este es el UNICO desenlace en que ckan no hizo absolutamente nada,
             // asi que la instruccion es todo lo que el mensaje aporta: si se
             // corta, no queda mensaje. Por eso la causa ya no se enuncia dos
-            // veces: "commit your changes" la lleva dentro, y eso libera las
-            // columnas que hacian falta para que la instruccion quepa ENTERA.
-            // MEDIDO: `PROJECT-1234` mide 72 para 78 de barra, con margen y no en
-            // el borde (ver `every_publish_error_fits_the_status_bar`).
+            // veces: "commit" la lleva dentro, y eso libera las columnas que
+            // hacian falta para que la instruccion quepa ENTERA.
+            //
+            // "commit your changes" se acorto a "commit" para pagar el `press c`
+            // que faltaba: MEDIDO, "commit your changes, press c, then signal
+            // done" deja la cabecera en 81 columnas para 78 y se comia el final
+            // de la instruccion. Con "commit" mide 68 (ver
+            // `every_publish_error_fits_the_status_bar_with_a_long_key`).
+            //
+            // Es la UNICA variante cuya instruccion no es `RETRY` a secas, y es
+            // deliberado: sin commitear primero, `c` y `done` vuelven a morir
+            // aqui mismo. Lleva `RETRY` dentro, en el mismo orden.
             PublishError::Dirty { worktree_path } => write!(
                 f,
-                "nothing published · commit your changes, then signal done · {}",
-                worktree_path
+                "nothing published · commit, {} · {}",
+                RETRY, worktree_path
             ),
             // La RUTA no se interpola aunque la variante la lleve, y es la misma
             // regla del segundo campo de longitud libre: aqui habia DOS —la ruta y
@@ -1374,14 +1415,24 @@ impl std::fmt::Display for PublishError {
             // 78 y el error de git no se ve entero. El error de `WorktreeError`
             // ya nombra el comando que fallo, que es lo accionable; la ruta la
             // tiene el usuario delante en su pane, igual que en `Dirty`.
+            //
+            // "git did not answer" se acorto a "git FAILED" para pagar la
+            // instruccion, que antes no estaba: MEDIDO, con el texto largo la
+            // cabecera media 81 columnas para 78 y se cortaba el `signal done`.
+            // Con "git FAILED" mide 73, y ademas queda en paralelo con el
+            // "push FAILED" de al lado, que es el mismo tipo de noticia.
             PublishError::DirtyUnknown { source } => {
-                write!(f, "git did not answer · nothing published · {}", source)
+                write!(f, "git FAILED · nothing published · {} · {}", RETRY, source)
             }
-            PublishError::Push { branch, source } => write!(
-                f,
-                "push of {} FAILED · nothing published · {}",
-                branch, source
-            ),
+            // La RAMA ya no se nombra, misma decision MEDIDA que en `Pr`: era un
+            // campo de longitud libre delante del veredicto. Con ella,
+            // `PROJECT-1234 · push of feat/project-1234 FAILED · nothing
+            // published · press c, then signal done` media 95 columnas para 78 y
+            // la instruccion no cabia; sin ella mide 74. No se pierde nada: la
+            // rama de una story es `feat/<clave>` y la clave abre la linea.
+            PublishError::Push { source } => {
+                write!(f, "push FAILED · nothing published · {} · {}", RETRY, source)
+            }
             PublishError::Pr { pushed, source } => write!(
                 f,
                 // Se dice si la rama LLEGO o no, porque es lo unico de la
@@ -1408,9 +1459,9 @@ impl std::fmt::Display for PublishError {
                 // nuevo no lo lee nadie; y pulsar `c` para rearmar borra la senal
                 // recien escrita (`toggle_continuous` -> `clear_signal`). O sea que
                 // el gesto natural del usuario NO reintenta. La secuencia que si
-                // funciona es `c` y DESPUES `done`, y es la que se dice: sin ella
-                // el mensaje contaba que fallo y dejaba al usuario adivinando,
-                // justo al reves que `Dirty`, que si trae instruccion.
+                // funciona es `c` y DESPUES `done`, y es `RETRY`, la misma que
+                // ahora dan las otras tres: el razonamiento de este parrafo no
+                // tenia nada de particular de `Pr` y valia igual para todas.
                 //
                 // Y el VEREDICTO depende de lo que `gh` deje afirmar. Con un
                 // `PrFailed`/`NoRemote`/`Missing` consta que no hay Pull Request y
@@ -1424,17 +1475,18 @@ impl std::fmt::Display for PublishError {
                 "{} · {}",
                 if source.pr_is_unconfirmed() {
                     // Sin la clausula de la rama: lo que urge es no duplicar el
-                    // PR, y "check GitHub" es la instruccion que sustituye al
-                    // "press c, then signal done" de la rama cierta.
+                    // PR, y "check GitHub" es la instruccion que sustituye a
+                    // `RETRY` en el unico desenlace donde reintentar no es seguro.
                     "PR UNCONFIRMED · check GitHub before retrying".to_string()
                 } else {
                     format!(
-                        "PR NOT created · {} · press c, then signal done",
+                        "PR NOT created · {} · {}",
                         if *pushed {
                             "branch pushed"
                         } else {
                             "branch unchanged"
-                        }
+                        },
+                        RETRY
                     )
                 },
                 source
@@ -1505,10 +1557,8 @@ pub fn publish_story(
     // empujo— en vez de afirmar que no habia nada nuevo, que seria inventarse
     // media respuesta.
     let pushed = worktree::has_unpushed(story.worktree_path, story.branch).unwrap_or(true);
-    worktree::push_branch(story.worktree_path, story.branch).map_err(|e| PublishError::Push {
-        branch: story.branch.to_string(),
-        source: e,
-    })?;
+    worktree::push_branch(story.worktree_path, story.branch)
+        .map_err(|e| PublishError::Push { source: e })?;
 
     // 3. El Pull Request. Se PREGUNTA primero si ya hay uno para esta rama y se
     // reutiliza su url, en vez de intentar crearlo y deducir del texto del error
@@ -2518,11 +2568,10 @@ mod tests {
                 PublishError::Dirty {
                     worktree_path: "/home/me/revolucionmusic.com-vt-70".into(),
                 },
-                "commit your changes, then signal done",
+                "commit, press c, then signal done",
             ),
             (
                 PublishError::Push {
-                    branch: "feat/vt-70".into(),
                     source: WorktreeError::Git {
                         what: "push -u origin feat/vt-70".into(),
                         status: Some(1),
@@ -2589,7 +2638,9 @@ mod tests {
                 PublishError::Dirty {
                     worktree_path: "/home/me/revolucionmusic.com-project-1234".into(),
                 },
-                "commit your changes, then signal done",
+                // La instruccion ENTERA, con el `press c` incluido: sin el, el
+                // usuario commitea, escribe `done` y se le ignora en silencio.
+                "commit, press c, then signal done",
             ),
             (
                 PublishError::DirtyUnknown {
@@ -2599,18 +2650,17 @@ mod tests {
                         stderr: "fatal: not a git repository".into(),
                     },
                 },
-                "nothing published",
+                RETRY,
             ),
             (
                 PublishError::Push {
-                    branch: "feat/project-1234".into(),
                     source: WorktreeError::Git {
                         what: "push origin feat/project-1234:feat/project-1234".into(),
                         status: Some(1),
                         stderr: "! [rejected] (fetch first)".into(),
                     },
                 },
-                "nothing published",
+                RETRY,
             ),
             // Las DOS ramas de `Pr`, porque son dos textos distintos y el largo es
             // el que dice que la rama no se movio.
@@ -2621,7 +2671,7 @@ mod tests {
                         detail: "GraphQL: Resource not accessible by integration".into(),
                     },
                 },
-                "press c, then signal done",
+                RETRY,
             ),
             (
                 PublishError::Pr {
@@ -2630,7 +2680,7 @@ mod tests {
                         detail: "GraphQL: Resource not accessible by integration".into(),
                     },
                 },
-                "press c, then signal done",
+                RETRY,
             ),
             // Los DOS desenlaces AMBIGUOS. Aqui lo esencial no es "no hay PR"
             // —que no consta— sino que hay que MIRARLO en GitHub: es el unico
@@ -2682,6 +2732,101 @@ mod tests {
                 msg
             );
         }
+    }
+
+    #[test]
+    fn every_publish_error_carries_the_retry_sequence() {
+        // LA CLASE, NO LA INSTANCIA. `press c, then signal done` estaba SOLO en
+        // `Pr`: `Dirty` mandaba commitear y senalar `done` —instruccion FALSA,
+        // porque el fallo apaga continuous y ese `done` no lo lee nadie— y
+        // `Push`/`DirtyUnknown` no daban ninguna. Este test recorre las CUATRO
+        // variantes y no una lista de las que se arreglaron.
+        //
+        // El `match` exhaustivo de abajo es la parte que importa: una variante
+        // nueva de `PublishError` NO COMPILA hasta que alguien decida aqui si
+        // lleva `RETRY` o no. Sin el, esto seria otra tabla escrita a partir de
+        // lo que se acababa de arreglar.
+        let cases = [
+            PublishError::Dirty {
+                worktree_path: "/home/me/revolucionmusic.com-project-1234".into(),
+            },
+            PublishError::DirtyUnknown {
+                source: WorktreeError::Git {
+                    what: "status --porcelain".into(),
+                    status: Some(128),
+                    stderr: "fatal: not a git repository".into(),
+                },
+            },
+            PublishError::Push {
+                source: WorktreeError::Git {
+                    what: "push origin feat/project-1234:feat/project-1234".into(),
+                    status: Some(1),
+                    stderr: "! [rejected] (fetch first)".into(),
+                },
+            },
+            PublishError::Pr {
+                pushed: true,
+                source: GhError::PrFailed {
+                    detail: "GraphQL: something went wrong".into(),
+                },
+            },
+            PublishError::Pr {
+                pushed: false,
+                source: GhError::Missing {
+                    source: "No such file or directory".into(),
+                },
+            },
+            PublishError::Pr {
+                pushed: true,
+                source: GhError::NoRemote {
+                    detail: "no git remote found".into(),
+                },
+            },
+            // Los dos ambiguos: la excepcion, y esta ENUMERADA aqui para que se
+            // vea que es una decision y no un olvido.
+            PublishError::Pr {
+                pushed: true,
+                source: GhError::NoUrl {
+                    what: "pr create".into(),
+                    output: "Creating pull request".into(),
+                },
+            },
+            PublishError::Pr {
+                pushed: true,
+                source: GhError::TimedOut {
+                    what: "pr create".into(),
+                    secs: 60,
+                },
+            },
+        ];
+        let mut with_retry = 0;
+        for e in &cases {
+            // Reintentar es seguro salvo cuando puede haber un PR huerfano: ahi
+            // la instruccion es mirar GitHub, no reintentar a ciegas.
+            let retryable = match e {
+                PublishError::Dirty { .. }
+                | PublishError::DirtyUnknown { .. }
+                | PublishError::Push { .. } => true,
+                PublishError::Pr { source, .. } => !source.pr_is_unconfirmed(),
+            };
+            let msg = e.to_string();
+            if retryable {
+                with_retry += 1;
+                assert!(
+                    msg.contains(RETRY),
+                    "sin la secuencia que reintenta, el usuario hace lo correcto y se le ignora: {}",
+                    msg
+                );
+            } else {
+                // SONDA DE CONTROL de la excepcion: si el ambiguo tambien
+                // trajera `RETRY`, el bucle de arriba pasaria igual y nadie
+                // notaria que se manda a duplicar el PR.
+                assert!(!msg.contains(RETRY), "reintentar aqui duplica el PR: {}", msg);
+                assert!(msg.contains("check GitHub"), "{}", msg);
+            }
+        }
+        // Y que la tabla mide algo: sin esto, una lista vacia pasaria.
+        assert_eq!(with_retry, 6, "faltan variantes que medir");
     }
 
     #[test]

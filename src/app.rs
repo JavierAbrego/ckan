@@ -5734,92 +5734,232 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
 
+    /// Un fallo de publicacion que el test sabe PROVOCAR y DESHACER, para poder
+    /// seguir la instruccion del mensaje al pie de la letra.
+    ///
+    /// `break_it` deja el entorno en el estado que hace fallar la variante y
+    /// `fix_it` hace EXACTAMENTE lo que el mensaje manda hacer antes de
+    /// reintentar (commitear, arreglar el remoto, devolver el `.git`, arreglar
+    /// `gh`). Todo lo demas —la senal, la tecla `c`, la segunda senal— es igual
+    /// en las cuatro, que es justo lo que se quiere medir.
+    struct RetryCase {
+        /// Nombre del repo desechable, y del caso en los mensajes de fallo.
+        name: &'static str,
+        /// Lo que el mensaje tiene que decir cuando falla.
+        says: &'static str,
+        /// Rompe el entorno. Recibe el worktree.
+        break_it: fn(&std::path::Path),
+        /// Lo deshace, siguiendo la instruccion del mensaje.
+        fix_it: fn(&std::path::Path),
+    }
+
     #[test]
     fn following_the_retry_instruction_after_a_failure_actually_publishes() {
         // EL DEFECTO, MEDIDO paso a paso antes del arreglo:
-        //  1. Falla el PR -> `drive_continuous` consume la senal y APAGA el modo.
-        //  2. El usuario arregla `gh` y escribe `done` otra vez -> no pasa nada,
-        //     porque nadie lee el fichero con el modo apagado.
+        //  1. Falla la publicacion -> `drive_continuous` consume la senal y APAGA
+        //     el modo continuous.
+        //  2. El usuario arregla lo suyo y escribe `done` otra vez -> no pasa
+        //     nada, porque nadie lee el fichero con el modo apagado.
         //  3. Pulsa `c` creyendo re-armar -> `toggle_continuous` llama a
         //     `clear_signal` y BORRA la senal que acaba de escribir.
-        // O sea que el gesto natural no reintenta, y el mensaje no decia nada.
+        // O sea que el gesto natural no reintenta.
         //
-        // Esto MIDE que la secuencia que el mensaje ahora dice —`c` y DESPUES
-        // `done`— publica de verdad. No comprueba el texto: comprueba el EFECTO.
-        let Some((repo, bare)) = scratch_repo_with_remote("e2e-retry") else {
-            return;
-        };
-        // `gh` roto: el fichero que hace fallar al script vive en el worktree.
-        let broken = repo.parent().unwrap_or(&repo).join(".gh-broken");
-        std::fs::write(&broken, "x").expect("el test necesita romper gh");
+        // Y EL DEFECTO DE LA RONDA 4: esto solo se decia en `Pr`. `Dirty` mandaba
+        // "commit your changes, then signal done" —seguido al pie de la letra, la
+        // senal se quedaba sin leer y no se publicaba NADA— y `Push` y
+        // `DirtyUnknown` no mandaban nada. Por eso este test ya no mide UNA
+        // variante: recorre las CUATRO, y de cada una hace literalmente lo que su
+        // mensaje dice. No comprueba el texto: comprueba el EFECTO.
+        let cases = [
+            RetryCase {
+                name: "e2e-retry-dirty",
+                says: "commit, press c, then signal done",
+                // Un fichero sin commitear, que es el caso de verdad.
+                break_it: |wt| {
+                    std::fs::write(wt.join("a-medias.txt"), "trabajo sin commitear")
+                        .expect("el test necesita ensuciar el worktree");
+                },
+                // "commit": lo que el mensaje manda, y nada mas.
+                fix_it: |wt| {
+                    assert!(
+                        git_in(wt, &["add", "-A"]) && git_in(wt, &["commit", "-qm", "as instructed"]),
+                        "el test necesita commitear como manda el mensaje"
+                    );
+                },
+            },
+            RetryCase {
+                name: "e2e-retry-nogit",
+                says: "git FAILED",
+                // `git status --porcelain` no puede contestar. Es el caso que
+                // `DirtyUnknown` existe para cubrir: no saber si hay cambios NO es
+                // saber que no los hay.
+                break_it: |wt| {
+                    std::fs::rename(wt.join(".git"), wt.join(".git-apartado"))
+                        .expect("el test necesita romper el repo");
+                },
+                fix_it: |wt| {
+                    std::fs::rename(wt.join(".git-apartado"), wt.join(".git"))
+                        .expect("el test necesita devolver el repo");
+                },
+            },
+            RetryCase {
+                name: "e2e-retry-push",
+                says: "push FAILED",
+                // El remoto apunta a un sitio que no existe: es lo que le pasa al
+                // usuario con la red o las credenciales caidas, y es el fallo mas
+                // probable de todos.
+                break_it: |wt| {
+                    let bad = wt.join("no-existe.git");
+                    assert!(
+                        git_in(wt, &["remote", "set-url", "origin", &bad.to_string_lossy()]),
+                        "el test necesita romper el remoto"
+                    );
+                },
+                fix_it: |wt| {
+                    let bare = wt
+                        .parent()
+                        .unwrap_or(wt)
+                        .join("remote.git")
+                        .to_string_lossy()
+                        .into_owned();
+                    assert!(
+                        git_in(wt, &["remote", "set-url", "origin", &bare]),
+                        "el test necesita devolver el remoto"
+                    );
+                },
+            },
+            RetryCase {
+                name: "e2e-retry-pr",
+                says: "PR NOT created",
+                // `gh` roto. El fichero que hace fallar al script vive FUERA del
+                // worktree: dentro lo ensuciaria y la publicacion abortaria antes
+                // de llegar a `gh`, midiendo el caso de arriba en vez de este.
+                break_it: |wt| {
+                    std::fs::write(wt.parent().unwrap_or(wt).join(".gh-broken"), "x")
+                        .expect("el test necesita romper gh");
+                },
+                fix_it: |wt| {
+                    std::fs::remove_file(wt.parent().unwrap_or(wt).join(".gh-broken"))
+                        .expect("el test arregla gh");
+                },
+            },
+        ];
 
-        let (base, seen) = a_jira_that_reviews();
-        let gh = crate::github::Gh::at(fake_gh_script("gh-e2e-broken-then-fixed"));
-        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
-        // El pane de la sesion, VIVO: la tecla `c` solo actua sobre un pane que
-        // existe, y el reintento pasa por ella. Sin esto el test mediria el caso
-        // "no hay sesion", que es otro.
-        a.panes = vec![crate::tmux::Pane {
-            id: "%88001".into(),
-            loc: "0:1.0".into(),
-            window: "RM-9".into(),
-            title: "RM-9 ✳".into(),
-            state: crate::tmux::State::Waiting,
-        }];
+        for case in cases {
+            let Some((repo, bare)) = scratch_repo_with_remote(case.name) else {
+                return;
+            };
+            (case.break_it)(&repo);
 
-        // 1. Primera senal: falla.
-        signal_done(a.state(), "%88001");
-        a.drive_continuous();
-        assert!(a.status.contains("PR NOT created"), "{}", a.status);
-        assert_eq!(
-            a.cards_in(0, Col::InProgress),
-            1,
-            "sin PR la tarjeta no se mueve: {}",
-            a.status
-        );
-        // Y el modo quedo APAGADO, que es la mitad del problema.
-        assert!(
-            !a.store.is_continuous("%88001"),
-            "el fallo apaga el modo continuous"
-        );
+            let (base, seen) = a_jira_that_reviews();
+            let gh = crate::github::Gh::at(fake_gh_script("gh-e2e-broken-then-fixed"));
+            let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+            // El pane de la sesion, VIVO: la tecla `c` solo actua sobre un pane
+            // que existe, y el reintento pasa por ella. Sin esto el test mediria
+            // el caso "no hay sesion", que es otro.
+            a.panes = vec![crate::tmux::Pane {
+                id: "%88001".into(),
+                loc: "0:1.0".into(),
+                window: "RM-9".into(),
+                title: "RM-9 ✳".into(),
+                state: crate::tmux::State::Waiting,
+            }];
 
-        // 2. El usuario arregla `gh`.
-        std::fs::remove_file(&broken).expect("el test arregla gh");
+            // 1. Primera senal: falla, y con el veredicto de SU variante.
+            signal_done(a.state(), "%88001");
+            a.drive_continuous();
+            assert!(
+                a.status.contains(case.says),
+                "{}: {}",
+                case.name,
+                a.status
+            );
+            assert_eq!(
+                a.cards_in(0, Col::InProgress),
+                1,
+                "{}: sin publicar, la tarjeta no se mueve: {}",
+                case.name,
+                a.status
+            );
+            // Y el modo quedo APAGADO, que es la mitad del problema.
+            assert!(
+                !a.store.is_continuous("%88001"),
+                "{}: el fallo apaga el modo continuous",
+                case.name
+            );
+            // SONDA DE CONTROL de que el `press c` hace falta de verdad: seguir
+            // solo la parte que el mensaje decia ANTES —arreglar y senalar
+            // `done`— no publica nada. Si un dia `drive_continuous` leyera
+            // senales de panes fuera de continuous, esto se caeria y la
+            // instruccion habria que revisarla.
+            //
+            // Se mira la TARJETA y no el remoto: en el caso del PR el push ya
+            // habia salido bien en el primer intento, asi que la rama ya esta en
+            // el bare y no distingue nada. Lo que no ha pasado en ninguno de los
+            // cuatro es que la story se publique.
+            (case.fix_it)(&repo);
+            signal_done(a.state(), "%88001");
+            a.drive_continuous();
+            assert_eq!(
+                a.cards_in(0, Col::Waiting),
+                0,
+                "{}: sin la tecla c, el `done` no lo lee nadie: {}",
+                case.name,
+                a.status
+            );
 
-        // 3. Y SIGUE LA INSTRUCCION DEL MENSAJE: primero `c`, luego `done`.
-        a.select_story("RM-9");
-        a.toggle_continuous();
-        assert!(
-            a.store.is_continuous("%88001"),
-            "la tecla c tiene que re-armar el modo: {}",
-            a.status
-        );
-        signal_done(a.state(), "%88001");
-        a.drive_continuous();
+            // 2. Y AHORA la instruccion ENTERA: primero `c`, luego `done`.
+            a.select_story("RM-9");
+            a.toggle_continuous();
+            assert!(
+                a.store.is_continuous("%88001"),
+                "{}: la tecla c tiene que re-armar el modo: {}",
+                case.name,
+                a.status
+            );
+            signal_done(a.state(), "%88001");
+            a.drive_continuous();
 
-        // 4. EL EFECTO: esta vez SI se publico. La rama llego al remoto y la
-        // tarjeta aterrizo en revision.
-        assert!(
-            commits_in_bare(&bare, "feat/rm-9").is_some(),
-            "el reintento tiene que empujar la rama: {}",
-            a.status
-        );
-        assert_eq!(
-            a.cards_in(0, Col::Waiting),
-            1,
-            "el reintento tiene que mover la tarjeta a revision: {}",
-            a.status
-        );
-        // Y el comentario con la url llego a Jira: un 2xx no prueba un efecto,
-        // asi que se LEE lo que el servidor recibio.
-        let reqs = seen.lock().expect("el registro del servidor").clone();
-        let comment = reqs
-            .iter()
-            .find(|r| r.starts_with("POST") && r.contains("/comment"))
-            .unwrap_or_else(|| panic!("el reintento tiene que comentar: {:?}", reqs));
-        assert!(comment.contains("pull/77"), "{}", comment);
+            // 3. EL EFECTO: esta vez SI se publico. La rama llego al remoto y la
+            // tarjeta aterrizo en revision.
+            assert!(
+                commits_in_bare(&bare, "feat/rm-9").is_some(),
+                "{}: el reintento tiene que empujar la rama: {}",
+                case.name,
+                a.status
+            );
+            assert_eq!(
+                a.cards_in(0, Col::Waiting),
+                1,
+                "{}: el reintento tiene que mover la tarjeta a revision: {}",
+                case.name,
+                a.status
+            );
+            // Y el comentario con la url llego a Jira: un 2xx no prueba un
+            // efecto, asi que se LEE lo que el servidor recibio.
+            let reqs = seen.lock().expect("el registro del servidor").clone();
+            let comment = reqs
+                .iter()
+                .find(|r| r.starts_with("POST") && r.contains("/comment"))
+                .unwrap_or_else(|| panic!("{}: el reintento tiene que comentar: {:?}", case.name, reqs));
+            assert!(comment.contains("pull/77"), "{}: {}", case.name, comment);
 
-        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+            let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+        }
+    }
+
+    /// `git` dentro de un worktree del test. Devuelve si salio bien: lo que rompe
+    /// y arregla el entorno de `RetryCase` tiene que poder AFIRMARSE, no darse por
+    /// supuesto — un `break_it` que no rompiera dejaria el caso pasando por el
+    /// camino feliz.
+    fn git_in(dir: &std::path::Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     }
 
     /// Como `publishing_app`, pero con DOS sesiones en continuous, cada una con
@@ -6050,11 +6190,17 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // dos frases la que el usuario necesita es la que le dice el siguiente
         // paso: quien commitea se deduce de que se lo estan pidiendo a el.
         //
-        // El motivo viaja DENTRO de la instruccion ("commit your changes") en vez
-        // de enunciarse aparte: con las dos cosas por separado el mensaje se iba a
+        // El motivo viaja DENTRO de la instruccion ("commit") en vez de
+        // enunciarse aparte: con las dos cosas por separado el mensaje se iba a
         // 85 columnas con una clave larga y se comia su propia instruccion.
+        //
+        // Y la instruccion incluye el `press c`: sin el era FALSA — el fallo
+        // apaga continuous y el `done` que pide no lo lee nadie. Que la
+        // secuencia funcione no lo mide este test sino
+        // `following_the_retry_instruction_after_a_failure_actually_publishes`,
+        // que la SIGUE al pie de la letra en las cuatro variantes.
         assert!(
-            a.status.contains("commit your changes, then signal done"),
+            a.status.contains("commit, press c, then signal done"),
             "y decir que hacer a continuacion: {}",
             a.status
         );
