@@ -1754,15 +1754,39 @@ impl ReviewOutcome {
 /// tomada es que SI EL POLLING FALLA, LA TARJETA NO SE MUEVE — y con las dos
 /// mitades juntas ese orden dependeria de acordarse, no del tipo.
 ///
-/// # Solo el ULTIMO review manda
+/// # EL TRAMO NUEVO SE PROCESA ENTERO, no solo su ultimo elemento
 ///
-/// Los reviews vienen ordenados por fecha de envio y aqui se mira el ultimo por
-/// encima de la marca de agua, no todos. Un revisor que pide cambios y luego
-/// aprueba dejo la story aprobada: aplicar los dos en orden la devolveria a
-/// desarrollo y la marcaria aprobada en la misma pasada, o sea dos acciones
-/// contradictorias por un solo estado real. Los anteriores no se pierden: la
-/// marca de agua salta hasta el ultimo, que es lo que "hasta donde se leyo"
-/// significa.
+/// Los reviews vienen ordenados por fecha de envio, y lo que se lee es todo lo
+/// que hay por encima de la marca de agua. La marca de agua avanza hasta el FINAL
+/// del tramo —sea cual sea el veredicto que acabe mandando—, que es lo que "hasta
+/// donde se leyo" significa.
+///
+/// El veredicto que sale es EL ULTIMO PRONUNCIAMIENTO del tramo: el ultimo review
+/// que APRUEBA o PIDE CAMBIOS. Un `COMMENTED` no es un pronunciamiento sobre el
+/// PR y por eso no pisa al que hubiera; si el tramo entero son comentarios, sale
+/// `Commented`, que se ve y no actua.
+///
+/// La regla no es "el ultimo review manda" y tampoco "el mas exigente manda", y
+/// los dos casos que la fijan piden cosas OPUESTAS:
+///
+///   - `CHANGES_REQUESTED` y luego `APPROVED`: el ultimo SUSTITUYE al anterior —el
+///     revisor cambio de opinion y la story quedo aprobada—, asi que ignorar el
+///     primero ES correcto. Aplicar los dos en orden la devolveria a desarrollo y
+///     la marcaria aprobada en la misma pasada: dos acciones contradictorias por
+///     un solo estado real. "El mas exigente" romperia justo esto.
+///   - `CHANGES_REQUESTED` y luego `COMMENTED`: el ultimo NO sustituye a nada —una
+///     nota general no retira una peticion de cambios—, solo la entierra. Mientras
+///     se miraba `fresh.last()`, esa pareja dentro de la MISMA ventana de 60 s —el
+///     gesto natural de un revisor que pide cambios y acto seguido deja un
+///     comentario— perdia el `CHANGES_REQUESTED` PARA SIEMPRE: la tarjeta no
+///     volvia a desarrollo, no se comentaba, no llevaba marca, y la marca de agua
+///     ya habia pasado de largo, asi que no habia recuperacion. MEDIDO e2e antes
+///     de esto. "El ultimo manda" rompia justo esto.
+///
+/// El doc que habia aqui decia que "los anteriores no se pierden: la marca de agua
+/// salta hasta el ultimo". Era cierto para el primer caso y FALSO para el segundo,
+/// y el test que parecia cubrirlo medía la misma pareja en DOS ciclos separados, o
+/// sea el orden que ya funcionaba.
 ///
 /// # La marca de agua es lo que hace esto idempotente
 ///
@@ -1785,17 +1809,41 @@ pub fn read_reviews(gh: &Gh, story: &ReviewRef) -> Result<ReviewOutcome, GhError
         Some(rest) => rest,
         None => &pr.reviews[..],
     };
-    let Some(last) = fresh.last() else {
+    // LA MARCA DE AGUA ES EL ULTIMO DEL TRAMO, siempre y sea cual sea el veredicto
+    // que acabe mandando: dice hasta donde se leyo, no que se hiciera algo. Si
+    // avanzara solo hasta el review que actua, el resto del tramo se releeria cada
+    // ciclo para volver a no hacer nada.
+    let Some(watermark) = fresh.last().map(|r| r.id.clone()) else {
         return Ok(ReviewOutcome::Nothing);
     };
-    let review_id = last.id.clone();
-    Ok(match last.verdict {
-        crate::github::Verdict::ChangesRequested => ReviewOutcome::ChangesRequested {
-            review_id,
+    // El ultimo PRONUNCIAMIENTO del tramo: un `COMMENTED` no lo es y por eso no
+    // pisa al que hubiera. Ver el doc-comment.
+    let verdict = fresh
+        .iter()
+        .rfind(|r| r.verdict != crate::github::Verdict::Commented)
+        .map(|r| r.verdict);
+    Ok(match verdict {
+        Some(crate::github::Verdict::ChangesRequested) => ReviewOutcome::ChangesRequested {
+            review_id: watermark,
             pr_url: pr.url,
         },
-        crate::github::Verdict::Approved => ReviewOutcome::Approved { review_id },
-        crate::github::Verdict::Commented => ReviewOutcome::Commented { review_id },
+        Some(crate::github::Verdict::Approved) => ReviewOutcome::Approved {
+            review_id: watermark,
+        },
+        // Ni aprobaciones ni peticiones de cambios VIGENTES en el tramo. Tres
+        // caminos llegan aqui y los tres acaban igual —se ve, no se actua, la
+        // marca avanza— pero por motivos distintos:
+        //
+        //   - solo comentarios,
+        //   - un `DISMISSED` que RETIRO la peticion de cambios de antes: no se
+        //     actua porque ya no hay nada que pida trabajo, y este es el caso que
+        //     antes resucitaba un `CHANGES_REQUESTED` descartado,
+        //   - el tramo vacio de pronunciamientos.
+        Some(crate::github::Verdict::Commented)
+        | Some(crate::github::Verdict::Dismissed)
+        | None => ReviewOutcome::Commented {
+            review_id: watermark,
+        },
     })
 }
 

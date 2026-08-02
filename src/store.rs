@@ -41,6 +41,23 @@ pub struct Note {
     pub touched: u64,
 }
 
+/// Una story con Pull Request abierto, con lo que hace falta para volver a
+/// preguntar por el.
+///
+/// Es un struct y no la clave sola porque leer los reviews necesita el worktree y
+/// la rama, y esos datos vivian solo en el registro de asignaciones — que se poda
+/// en cuanto el pane muere, o sea siempre. Guardarlos aqui es lo que hace que el
+/// polling no dependa del pane; es el mismo motivo por el que `Assignment` guarda
+/// mas que `story_key -> pane_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedPr {
+    /// El worktree desde el que se le pregunta a `gh`. Es una ruta y va como
+    /// `String` por lo mismo que en `Assignment`: lo que se serializa es texto.
+    pub worktree_path: String,
+    /// La rama cuyo Pull Request se consulta.
+    pub branch: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Store {
     /// Nombres de las 9 lanes. Vacio = sin bautizar.
@@ -68,18 +85,40 @@ pub struct Store {
     /// limpia solo cuando reactivas el modo continuous en ese pane.
     #[serde(default)]
     pub blocked: Vec<String>,
-    /// Panes cuya story ya se PUBLICO: hay Pull Request abierto.
+    /// Stories ya PUBLICADAS: hay Pull Request abierto, y por donde preguntar por
+    /// sus reviews.
     ///
     /// Se guarda por la misma razon que `blocked` y no por otra: la barra de
     /// estado se sobrescribe en el siguiente refresco, asi que el badge de la
     /// tarjeta es el UNICO rastro que dura. Sin esto, una story con su PR abierto
     /// se veia en el tablero exactamente igual que una en curso.
     ///
-    /// Va por `pane_id` como las otras dos listas para que la marca se resuelva
-    /// POR ID contra el registro —igual que `continuous` y `blocked`— y no por la
-    /// marca del titulo, que dice "que hace" y no "si existe".
-    #[serde(default)]
-    pub published: Vec<String>,
+    /// Va por `story_key` y NO por `pane_id`, al reves que `continuous` y
+    /// `blocked`, y es DELIBERADO: publicar es lo ultimo que hace la sesion, asi
+    /// que el caso normal —MEDIDO: tras cerrar el pane, `assignments.json` queda
+    /// en `{"items":[]}`— es que el pane ya no exista. Mientras esto iba por
+    /// `pane_id`, la marca solo se podia resolver cruzando el registro de
+    /// asignaciones, que SI se poda contra los panes vivos: el badge desaparecia y,
+    /// peor, `stories_awaiting_review` se quedaba sin ninguna story que pollear y
+    /// el ciclo de review moria para siempre. Si un dato sobrevive al pane, lo que
+    /// lo INDEXA tampoco puede depender del pane.
+    ///
+    /// Y por eso guarda MAS que la clave: el worktree y la rama por los que
+    /// preguntar a `gh`. Es el mismo criterio que `Assignment`, y el motivo es el
+    /// mismo — solo se conocen con certeza en el momento de publicar, y deducirlos
+    /// despues seria adivinar. El registro de asignaciones NO puede ser esa fuente:
+    /// se poda con el pane, que es justo lo que aqui hay que sobrevivir.
+    ///
+    /// Se lee con `published_compat` y no con el `Deserialize` de serie porque el
+    /// formato CAMBIO: hasta esta version era una LISTA de `pane_id`. Un
+    /// `#[serde(default)]` no cubre eso — el campo esta, con otra forma— y el
+    /// fallo no se queda en el campo: `Store::load` hace `unwrap_or_default()`
+    /// sobre el struct ENTERO, asi que un `published` viejo se llevaba por delante
+    /// los nombres de las lanes, las notas, los prompts y las marcas de review del
+    /// usuario. MEDIDO con un `board.json` de la version anterior: `lane_names[0]`
+    /// pasaba de `"a"` a `""`, `continuous` a `[]` y `reviews` a `{}`.
+    #[serde(default, deserialize_with = "published_compat")]
+    pub published: HashMap<String, PublishedPr>,
     /// LA MARCA DE AGUA del ciclo de review: `story_key` -> id del ultimo review
     /// que ya se proceso.
     ///
@@ -120,6 +159,42 @@ fn default_order() -> Vec<usize> {
     (0..N_LANES).collect()
 }
 
+/// Lee `Store::published` tolerando el formato ANTERIOR, que era una lista de
+/// `pane_id`.
+///
+/// La lista vieja se DESCARTA en vez de convertirse, y es deliberado: sus
+/// entradas son `pane_id`, y lo que la version nueva necesita —la clave de la
+/// story, su worktree y su rama— no esta ahi ni se puede deducir sin el registro
+/// de asignaciones, que ya se habra podado. Inventar una clave a partir de un
+/// `pane_id` seria adivinar, y el precio de descartar es acotado y visible: la
+/// story pierde su `⇧ PR open` y deja de poleearse hasta que se vuelva a
+/// publicar, que es un paso que el usuario da de todas formas.
+///
+/// Lo que NO se puede permitir es lo otro: que un campo con la forma vieja tumbe
+/// la lectura del fichero ENTERO. `Store::load` degrada con `unwrap_or_default()`,
+/// asi que ahi un board de la version anterior se llevaba por delante los nombres
+/// de las lanes, las notas y los prompts del usuario. Un cambio de formato en un
+/// campo no puede costar el resto del estado.
+fn published_compat<'de, D>(d: D) -> Result<HashMap<String, PublishedPr>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Se lee a `Value` y se decide por la FORMA, no con un `untagged`: aquel
+    // obliga a nombrar un tipo para la variante vieja cuyo contenido nadie lee, y
+    // un campo que solo existe para que el compilador calle es un campo muerto.
+    // Aqui la lista vieja ni se materializa.
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Object(_) => {
+            serde_json::from_value(v).map_err(serde::de::Error::custom)
+        }
+        // Una lista es el formato anterior; cualquier otra cosa es un fichero que
+        // ya no reconocemos. Los dos degradan a vacio y NINGUNO tumba la lectura
+        // del resto del board, que es lo que este lector existe para impedir.
+        _ => Ok(HashMap::new()),
+    }
+}
+
 impl Default for Store {
     fn default() -> Self {
         Store {
@@ -130,7 +205,7 @@ impl Default for Store {
             notes: HashMap::new(),
             continuous: Vec::new(),
             blocked: Vec::new(),
-            published: Vec::new(),
+            published: HashMap::new(),
             reviews: HashMap::new(),
             changes_requested: Vec::new(),
             approved: Vec::new(),
@@ -241,12 +316,13 @@ impl Store {
     /// sesiones, y esta poda borraria del disco las notas de todos los panes:
     /// para ese caso esta `save_without_pruning`.
     ///
-    /// `reviews`, `changes_requested` y `approved` NO se podan aqui, y no es un
-    /// olvido: van por `story_key` y no por `pane_id`, asi que una lista de panes
-    /// no dice nada de ellas. Podarlas contra los panes borraria justo el caso que
-    /// existen para cubrir —la story publicada cuya sesion ya se cerro—, que es
-    /// ademas el mas frecuente. Se retiran una a una con `clear_reviews`, cuando
-    /// el usuario vuelve a poner esa story a trabajar.
+    /// `published`, `reviews`, `changes_requested` y `approved` NO se podan aqui,
+    /// y no es un olvido: van por `story_key` y no por `pane_id`, asi que una
+    /// lista de panes no dice nada de ellas. Podarlas contra los panes borraria
+    /// justo el caso que existen para cubrir —la story publicada cuya sesion ya se
+    /// cerro—, que es ademas el mas frecuente. Se retiran una a una con
+    /// `clear_published` y `clear_reviews`, cuando el usuario vuelve a poner esa
+    /// story a trabajar.
     pub fn save(&mut self, state: &StateDir, marked_ids: &[String]) {
         self.pane_lane.retain(|k, _| marked_ids.contains(k));
         self.notes.retain(|k, _| marked_ids.contains(k));
@@ -335,28 +411,66 @@ impl Store {
         self.blocked.retain(|p| p != pane_id);
     }
 
-    /// Si la story de ese pane ya tiene Pull Request abierto.
-    pub fn is_published(&self, pane_id: &str) -> bool {
-        self.published.iter().any(|p| p == pane_id)
+    /// Si la story ya tiene Pull Request abierto.
+    pub fn is_published(&self, story_key: &str) -> bool {
+        self.published.contains_key(story_key)
     }
 
-    /// Anota que la story de ese pane se publico. Idempotente, igual que
-    /// `set_blocked`: una senal repetida no puede duplicar la entrada.
-    pub fn set_published(&mut self, pane_id: &str) {
-        if !self.is_published(pane_id) {
-            self.published.push(pane_id.to_string());
-        }
+    /// Todas las stories con Pull Request abierto, con su worktree y su rama.
+    ///
+    /// Es LA PUERTA DE ENTRADA AL POLLING (`App::stories_awaiting_review`) y sale
+    /// de aqui, no de cruzar el registro de asignaciones con nada: el registro se
+    /// poda contra los panes vivos, y una story cuyo pane se cerro —el caso normal
+    /// tras publicar— desapareceria de la lista y no se volveria a pollear nunca.
+    pub fn published_stories(&self) -> Vec<(String, PublishedPr)> {
+        self.published
+            .iter()
+            .map(|(k, pr)| (k.clone(), pr.clone()))
+            .collect()
+    }
+
+    /// Anota que una story se publico, con el worktree y la rama por los que
+    /// preguntar por sus reviews.
+    ///
+    /// Y BORRA EL RASTRO DEL REVIEW ANTERIOR, que no es un efecto de propina sino
+    /// la razon de que las dos cosas sean UNA sola funcion. Publicar es el momento
+    /// exacto en que lo que dijera el review viejo deja de ser cierto: describe un
+    /// PR que ya no es el que hay. Mientras la limpieza estuvo en manos de quien
+    /// llama, habia TRES caminos que republican y solo dos se acordaban — MEDIDO:
+    /// tras un `CHANGES_REQUESTED`, arreglar y republicar sin tocar nada dejaba la
+    /// tarjeta pintando `⚑ review changes` con el review viejo, y el ciclo
+    /// siguiente volvia a comentar en Jira el MISMO review. Aqui olvidarse es
+    /// inexpresable, que es el mismo estandar por el que `clear_reviews` es una
+    /// funcion y no tres.
+    ///
+    /// Idempotente, igual que `set_blocked`: una senal repetida no puede duplicar
+    /// la entrada. Republicar SI actualiza el worktree y la rama, que es lo
+    /// correcto — el PR nuevo puede salir de otra rama.
+    pub fn set_published(&mut self, story_key: &str, worktree_path: &str, branch: &str) {
+        self.published.insert(
+            story_key.to_string(),
+            PublishedPr {
+                worktree_path: worktree_path.to_string(),
+                branch: branch.to_string(),
+            },
+        );
+        self.clear_reviews(story_key);
     }
 
     /// Retira la marca de publicada.
     ///
-    /// Se llama al REACTIVAR el modo continuous sobre ese pane: si el usuario
-    /// vuelve a ponerlo a trabajar, la story ya no esta simplemente "publicada y
-    /// esperando revision" — es el mismo criterio con el que se retira el aviso
-    /// de bloqueo, y por la misma regla: un aviso local solo se retira cuando el
-    /// hecho que lo motivo ha dejado de ser cierto.
-    pub fn clear_published(&mut self, pane_id: &str) {
-        self.published.retain(|p| p != pane_id);
+    /// Se llama al REACTIVAR el modo continuous sobre esa story: si el usuario
+    /// vuelve a ponerla a trabajar, ya no esta simplemente "publicada y esperando
+    /// revision" — es el mismo criterio con el que se retira el aviso de bloqueo,
+    /// y por la misma regla: un aviso local solo se retira cuando el hecho que lo
+    /// motivo ha dejado de ser cierto.
+    ///
+    /// NO limpia los reviews, al reves que `set_published`: quien la llama lo hace
+    /// junto a `clear_reviews` porque ahi son dos hechos distintos —la sesion
+    /// vuelve a trabajar— y no uno. Aqui el rastro se retira SIEMPRE que se
+    /// republica, que es lo que ningun llamante podia garantizar.
+    pub fn clear_published(&mut self, story_key: &str) {
+        self.published.remove(story_key);
     }
 
     /// El id del ultimo review de esa story que ya se proceso, si hay alguno.
@@ -907,7 +1021,11 @@ mod tests {
 
         let mut s = Store::default();
         s.set_blocked("%17");
-        s.set_published("%17");
+        // La marca de publicada PRIMERO: se lleva por delante el rastro de review
+        // de esa story (ver `set_published`), asi que anotarla despues borraria lo
+        // que este test viene a medir. Es el orden real de produccion: se publica
+        // y DESPUES llegan los reviews.
+        s.set_published("RM-9", "/wt/rm-9", "feat/rm-9");
         s.set_last_review("RM-9", "r1");
         s.set_approved("RM-9");
         // Se guarda con una lista de panes VIVOS que ya NO incluye a %17: el
@@ -931,7 +1049,81 @@ mod tests {
             back.is_approved("RM-9"),
             "la marca de la tarjeta no puede morir con el pane"
         );
+        // LA MARCA DE PUBLICADA TAMBIEN, y con el worktree y la rama INTACTOS: es
+        // la puerta de entrada al polling, y sin ella la story deja de poleearse
+        // en cuanto el usuario cierra el pane — que es lo normal tras publicar.
+        assert!(
+            back.is_published("RM-9"),
+            "la marca de publicada no puede morir con el pane"
+        );
+        assert_eq!(
+            back.published_stories(),
+            vec![(
+                "RM-9".to_string(),
+                PublishedPr {
+                    worktree_path: "/wt/rm-9".into(),
+                    branch: "feat/rm-9".into(),
+                }
+            )],
+            "el polling necesita el worktree y la rama, no solo la clave"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_board_from_the_previous_version_never_costs_the_rest_of_the_state() {
+        // `published` CAMBIO DE FORMA: era una lista de `pane_id` y ahora es un
+        // mapa por `story_key`. Sin el lector tolerante, ese campo tumbaba la
+        // lectura del fichero ENTERO —`Store::load` degrada con
+        // `unwrap_or_default()`— y el usuario perdia en silencio los nombres de sus
+        // lanes, sus notas, sus prompts y las marcas de review de sus tarjetas.
+        //
+        // MEDIDO con la version anterior del lector: `lane_names[0]` pasaba de
+        // `"a"` a `""`, `continuous` de `["%17"]` a `[]` y `reviews` de
+        // `{"RM-9":"r1"}` a `{}`. Un cambio de formato en un campo no puede costar
+        // el resto del estado.
+        //
+        // El JSON es el que escribia la version anterior, palabra por palabra.
+        let raw = r#"{"lane_names":["a","","","","","","","",""],
+            "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],
+            "pane_lane":{"%17":2},"notes":{},"continuous":["%17"],"blocked":[],
+            "published":["%17"],"reviews":{"RM-9":"r1"},
+            "changes_requested":["RM-9"],"approved":[]}"#;
+        let st: Store = serde_json::from_str(raw).expect("un board de la version anterior se lee");
+
+        // LO DEL USUARIO, INTACTO. Es lo que este test protege.
+        assert_eq!(st.lane_names.first().map(|s| s.as_str()), Some("a"));
+        assert_eq!(st.pane_lane.get("%17"), Some(&2));
+        assert_eq!(st.continuous, vec!["%17".to_string()]);
+        assert_eq!(st.last_review("RM-9"), Some("r1"));
+        assert!(st.wants_changes("RM-9"));
+
+        // Y la lista vieja se descarta: sus entradas son `pane_id`, y la clave de
+        // la story, el worktree y la rama que el polling necesita no estan ahi.
+        // Inventarlos seria adivinar; el precio de descartar es que esa story
+        // pierde su marca hasta que se vuelva a publicar.
+        assert!(
+            st.published.is_empty(),
+            "un pane_id no se puede convertir en una story con worktree y rama: {:?}",
+            st.published
+        );
+
+        // SONDA DE CONTROL: el formato NUEVO si se lee entero. Sin ella, un lector
+        // que devolviera siempre el mapa vacio pasaria el assert de arriba.
+        let now = r#"{"lane_names":["","","","","","","","",""],
+            "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],"pane_lane":{},"notes":{},
+            "published":{"RM-9":{"worktree_path":"/wt","branch":"feat/rm-9"}}}"#;
+        let st: Store = serde_json::from_str(now).expect("el formato nuevo se lee");
+        assert_eq!(
+            st.published_stories(),
+            vec![(
+                "RM-9".to_string(),
+                PublishedPr {
+                    worktree_path: "/wt".into(),
+                    branch: "feat/rm-9".into(),
+                }
+            )]
+        );
     }
 
     #[test]

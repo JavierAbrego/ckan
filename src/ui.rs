@@ -1133,27 +1133,23 @@ fn blocked_here(app: &App, key: &str) -> bool {
 
 /// Si la story ya tiene Pull Request abierto.
 ///
-/// Misma forma que `continuous_here` y `blocked_here` —la pregunta es la misma,
-/// "que dice el registro del pane de esta story"— y la EXISTENCIA se decide POR
-/// ID contra el registro, nunca por la marca del titulo. Es la regla que ya costo
-/// cuatro fallos distintos en este goal.
+/// NO tiene la forma de `continuous_here` ni la de `blocked_here`, y la
+/// diferencia es DELIBERADA: aquellas preguntan por el pane —el modo continuous y
+/// el aviso de bloqueo se guardan por `pane_id`, y es el pane quien recibe los
+/// nudges—, mientras que esta pregunta por la STORY, que es de quien es el Pull
+/// Request. Va directa al store, sin pasar por el registro de asignaciones.
 ///
-/// `None` SI entra, y ahi esta la diferencia deliberada con `blocked_here`: una
-/// story publicada es justo la que MAS probable tiene el pane cerrado, porque la
-/// sesion termino su trabajo y el usuario cerro el pane. Si el badge se rindiera
-/// con `StoryPane::None`, desapareceria en el caso mas frecuente — y entonces no
-/// seria un rastro durable de nada. En `blocked_here` el criterio contrario es
-/// correcto por lo contrario: un pane que ya no existe no puede necesitarte.
+/// Es lo que hace que la marca sobreviva al pane. Mientras se resolvia como las
+/// otras dos, cruzando `for_story` con `is_published(pane_id)`, moria con el pane
+/// — y el pane cerrado es JUSTO el caso mas frecuente de una story publicada,
+/// porque la sesion termino su trabajo. Un rastro que desaparece en su caso normal
+/// no es un rastro durable de nada. El mismo defecto se llevaba por delante el
+/// polling entero (ver `App::stories_awaiting_review`): es la clase, no la
+/// instancia.
 fn published_here(app: &App, key: &str) -> bool {
-    match app.pane_for_story(key) {
-        StoryPane::Marked(p) => app.store.is_published(&p.id),
-        StoryPane::Silent | StoryPane::None => match &app.source {
-            Source::Jira(j) => j
-                .assignments
-                .for_story(key)
-                .is_some_and(|a| app.store.is_published(&a.pane_id)),
-            Source::Tmux => false,
-        },
+    match &app.source {
+        Source::Jira(_) => app.store.is_published(key),
+        Source::Tmux => false,
     }
 }
 
@@ -1363,8 +1359,12 @@ const JIRA_HELP: &str = "\
    approved and not 'ready to merge': what is certain is
    that one reviewer approved, not that the merge can
    happen. Both marks outlive the pane, which usually
-   closes right after publishing. Starting the story again
-   with s, or pressing c on a live session, clears them.
+   closes right after publishing — and so does the polling
+   itself, so a review that lands after you closed the pane
+   still reaches the card. Starting the story again with s,
+   or pressing c on a live session, clears the marks and
+   stops the polling; publishing again replaces them with
+   the pull request you just opened.
 
    The pane of a story is looked up in the registry ckan
    writes when it opens it, so it is exact. For panes you
@@ -2229,7 +2229,7 @@ mod tests {
         // Es la leccion de T11 sin aplicar: la barra de estado se sobrescribe en
         // el siguiente refresco, asi que el badge es el unico rastro que dura.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("%260");
+        a.store.set_published("RM-9", "/x", "feat/rm-9");
         let screen = render_board(&a, 80, 24);
         assert!(
             screen.contains("PR open"),
@@ -2242,7 +2242,7 @@ mod tests {
         // aqui, desapareceria justo en el desenlace mas frecuente.
         let mut dead = board_with_assigned_pane("%260", false);
         dead.panes.clear();
-        dead.store.set_published("%260");
+        dead.store.set_published("RM-9", "/x", "feat/rm-9");
         let screen = render_board(&dead, 80, 24);
         assert!(
             screen.contains("PR open"),
@@ -2262,11 +2262,11 @@ mod tests {
         let silent = render_board(&board_with_assigned_pane("%260", false), 80, 24);
         assert!(!silent.contains("PR open"), "{}", silent);
 
-        // Y el flag es de ESE pane, no de cualquiera: anotando otro id, esta
-        // tarjeta sigue sin badge. Es lo que comprueba que se resuelve POR ID
-        // contra el registro y no por la marca del titulo.
+        // Y el flag es de ESA STORY, no de cualquiera: anotando otra clave, esta
+        // tarjeta sigue sin badge. Es la sonda que comprueba que se resuelve por
+        // `story_key` de verdad y no que el badge se pinte a todo el mundo.
         let mut other = board_with_assigned_pane("%260", true);
-        other.store.set_published("%999");
+        other.store.set_published("VT-3", "/x", "feat/vt-3");
         let screen = render_board(&other, 80, 24);
         assert!(
             !screen.contains("PR open"),
@@ -2283,7 +2283,7 @@ mod tests {
         // badge es el UNICO rastro que dura: es la misma leccion que costo el
         // badge de publicada.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("%260");
+        a.store.set_published("RM-9", "/x", "feat/rm-9");
         a.store.set_changes_requested("RM-9");
         let screen = render_board(&a, 80, 24);
         assert!(
@@ -2346,7 +2346,7 @@ mod tests {
     #[test]
     fn an_approved_story_says_so_without_claiming_it_can_be_merged() {
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("%260");
+        a.store.set_published("RM-9", "/x", "feat/rm-9");
         a.store.set_approved("RM-9");
         let screen = render_board(&a, 80, 24);
         assert!(screen.contains("approved"), "{}", screen);
@@ -2370,7 +2370,7 @@ mod tests {
         // como aprobada o con cambios pedidos. Decir eso sin que sea cierto es la
         // peor version de un aviso que miente.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("%260");
+        a.store.set_published("RM-9", "/x", "feat/rm-9");
         let screen = render_board(&a, 80, 24);
         assert!(!screen.contains("review changes"), "{}", screen);
         assert!(!screen.contains("approved"), "{}", screen);

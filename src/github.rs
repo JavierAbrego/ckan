@@ -39,6 +39,38 @@ const GH_BIN: &str = "gh";
 /// indefinido, no la espera legitima.
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Tope de tiempo para LEER LOS REVIEWS, mas corto que el general y a proposito.
+///
+/// El de 60 s es el de `gh pr create`, que SUBE LA RAMA y no se puede perder: si
+/// se corta, queda una operacion a medias que el usuario tiene que ir a mirar.
+/// Leer los reviews es lo contrario — una lectura que no deja nada a medias, que
+/// no cambia nada, y que se REINTENTA SOLA cada `app::REVIEW_POLL`. Lo unico que
+/// cuesta cortarla pronto es enterarse un minuto mas tarde.
+///
+/// Y el bucle es SECUENCIAL: un tope largo se multiplica por el numero de stories
+/// publicadas. MEDIDO con un `gh` colgado y el tope general: un poll de UNA sola
+/// story se comia el tope entero con la TUI congelada, o sea que con las 6 stories
+/// del limite por proyecto serian 6 MINUTOS de interfaz muerta, y sin que el
+/// usuario hubiera pedido nada. Con 8 s el peor caso de esas 6 stories son 48 s, y
+/// el ciclo siguiente lo vuelve a intentar.
+///
+/// 8 s y no menos: `gh pr view` habla por red y en una red lenta puede tardar
+/// segundos de verdad. Lo que se corta es el cuelgue, no la espera legitima.
+const GH_REVIEWS_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Los dos topes, para que otro modulo pueda medir que son DISTINTOS y cual es el
+/// corto. Solo tests: produccion los usa por las constantes, no por estas.
+#[cfg(test)]
+pub fn reviews_timeout() -> Duration {
+    GH_REVIEWS_TIMEOUT
+}
+
+/// El tope de las escrituras. Ver `reviews_timeout`.
+#[cfg(test)]
+pub fn publish_timeout() -> Duration {
+    GH_TIMEOUT
+}
+
 /// Cada cuanto se mira si el proceso ya termino. La stdlib no trae
 /// `wait_timeout`, asi que se sondea: 50 ms no se notan al usuario (el refresco
 /// del tablero son 2 s) y no queman CPU esperando.
@@ -64,6 +96,10 @@ const CHANGES_REQUESTED: &str = "CHANGES_REQUESTED";
 const APPROVED: &str = "APPROVED";
 /// El de un review con submit que ni aprueba ni pide cambios.
 const COMMENTED: &str = "COMMENTED";
+/// El de una peticion de cambios que alguien DESCARTO ("Dismiss review" en
+/// GitHub). Es lo que queda en el sitio del review descartado, no un estado
+/// nuevo.
+const DISMISSED: &str = "DISMISSED";
 
 /// El veredicto de un review YA ENVIADO.
 ///
@@ -81,6 +117,20 @@ pub enum Verdict {
     ChangesRequested,
     /// Enviado, pero ni aprueba ni pide cambios. Se VE y no actua.
     Commented,
+    /// DESCARTADO: alguien retiro este review con "Dismiss review".
+    ///
+    /// Tiene variante propia y NO se descarta como un estado desconocido, al
+    /// contrario que `PENDING`, y la diferencia es deliberada: `PENDING` es un
+    /// review que aun no existe para nadie, mientras que `DISMISSED` es un review
+    /// que EXISTIO y cuyo veredicto se ha RETIRADO. Sin variante, `parse_reviews`
+    /// lo tiraba por desconocido y el ultimo review visible pasaba a ser el
+    /// `CHANGES_REQUESTED` anterior: ckan devolvia la tarjeta a desarrollo y
+    /// comentaba en Jira por unos cambios YA DESCARTADOS.
+    ///
+    /// No dispara trabajo por si mismo —descartar no es pedir nada—, pero SI
+    /// cuenta como pronunciamiento: cierra lo que hubiera antes. Ver
+    /// `orchestrator::read_reviews`.
+    Dismissed,
 }
 
 /// Un review con submit de un Pull Request.
@@ -317,16 +367,24 @@ impl Gh {
         self
     }
 
-    /// El tope que rige esta invocacion. En produccion es SIEMPRE `GH_TIMEOUT`:
-    /// no hay forma de construir un `Gh` con otro.
-    fn timeout(&self) -> Duration {
+    /// El tope que rige esta invocacion.
+    ///
+    /// `want` es el que pide quien llama: `GH_TIMEOUT` para las escrituras y
+    /// `GH_REVIEWS_TIMEOUT` para la lectura de reviews, que se reintenta sola. En
+    /// produccion sale ese, sin mas: no hay forma de construir un `Gh` con otro.
+    ///
+    /// En los tests el tope del `Gh` los ACOTA a los dos —nunca los alarga—, para
+    /// que un test que quiere medir el corte no tenga que esperar 8 s ni 60. Que
+    /// sea el minimo y no una sustitucion es lo que impide que un test alargue sin
+    /// querer un tope que en produccion es corto.
+    fn limit_for(&self, want: Duration) -> Duration {
         #[cfg(test)]
         {
-            self.timeout
+            want.min(self.timeout)
         }
         #[cfg(not(test))]
         {
-            GH_TIMEOUT
+            want
         }
     }
 
@@ -357,7 +415,7 @@ impl Gh {
     /// sesion, que es global y no depende del repo. El remoto se comprueba
     /// despues, ya sobre el worktree.
     pub fn check_auth(&self) -> Result<(), GhError> {
-        let out = self.run(Path::new("."), &["auth", "status"])?;
+        let out = self.run(Path::new("."), &["auth", "status"], GH_TIMEOUT)?;
         if out.ok {
             return Ok(());
         }
@@ -385,6 +443,7 @@ impl Gh {
         let out = self.run(
             worktree,
             &["pr", "view", branch, "--json", "url", "--jq", ".url"],
+            GH_TIMEOUT,
         )?;
         if !out.ok {
             return Ok(None);
@@ -421,6 +480,7 @@ impl Gh {
             &[
                 "pr", "create", "--base", base, "--head", head, "--title", title, "--body", body,
             ],
+            GH_TIMEOUT,
         )?;
         if !out.ok {
             let detail = first_line(&out.combined());
@@ -471,7 +531,14 @@ impl Gh {
     /// La url viene en la MISMA consulta: es el enlace que acaba en el comentario
     /// de Jira, y pedirla aparte seria un proceso mas por story y por ciclo.
     pub fn list_reviews(&self, worktree: &Path, branch: &str) -> Result<PrReviews, GhError> {
-        let out = self.run(worktree, &["pr", "view", branch, "--json", "reviews,url"])?;
+        // Con el tope CORTO y no el general: esta lectura se reintenta sola
+        // cada ciclo y corre en un bucle secuencial, asi que un tope largo se
+        // multiplica por el numero de stories. Ver `GH_REVIEWS_TIMEOUT`.
+        let out = self.run(
+            worktree,
+            &["pr", "view", branch, "--json", "reviews,url"],
+            GH_REVIEWS_TIMEOUT,
+        )?;
         if !out.ok {
             return Err(GhError::ReviewsFailed {
                 detail: first_line(&out.combined()),
@@ -489,9 +556,15 @@ impl Gh {
     ///
     /// Lo unico que si es error aqui es no poder LANZAR el proceso: eso no
     /// depende del contexto, es que `gh` no esta.
-    /// Con TOPE DE TIEMPO (`GH_TIMEOUT`): `gh` habla por red y un cuelgue suyo
-    /// congela la TUI entera, porque el bucle de eventos no vuelve hasta que el
-    /// refresco termina. Es la regla de `jira.rs` para HTTP, aplicada a procesos.
+    /// Con TOPE DE TIEMPO: `gh` habla por red y un cuelgue suyo congela la TUI
+    /// entera, porque el bucle de eventos no vuelve hasta que el refresco termina.
+    /// Es la regla de `jira.rs` para HTTP, aplicada a procesos.
+    ///
+    /// El tope lo pone quien llama y NO es el mismo para todos, a proposito: una
+    /// escritura que sube la rama no se puede perder y merece los `GH_TIMEOUT`,
+    /// mientras que la lectura de reviews se reintenta sola cada minuto y corre en
+    /// un bucle secuencial, donde un tope largo se multiplica por el numero de
+    /// stories (`GH_REVIEWS_TIMEOUT`).
     ///
     /// No se usa `output()`, que espera SIN LIMITE. Se lanza el proceso, se sondea
     /// hasta la fecha limite y, si se pasa, se le MATA y se recoge (`wait`) para
@@ -534,7 +607,7 @@ impl Gh {
     /// 30'` y un tope de 300 ms, uniendo los hilos `run` volvia a los 30,00 s
     /// —el defecto de la TUI congelada, reintroducido por la puerta de al lado—
     /// y soltandolos vuelve en el tope. Ver el bucle.
-    fn run(&self, dir: &Path, args: &[&str]) -> Result<Output, GhError> {
+    fn run(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<Output, GhError> {
         let mut child = Command::new::<&OsStr>(self.program.as_ref())
             .current_dir(dir)
             .args(args)
@@ -563,7 +636,7 @@ impl Gh {
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default()
         };
-        let limit = self.timeout();
+        let limit = self.limit_for(limit);
         let deadline = Instant::now() + limit;
         loop {
             match child.try_wait() {
@@ -760,8 +833,16 @@ fn parse_reviews(raw: &str) -> Result<PrReviews, GhError> {
                 APPROVED => Verdict::Approved,
                 CHANGES_REQUESTED => Verdict::ChangesRequested,
                 COMMENTED => Verdict::Commented,
+                // ENTRA, y no como estado desconocido: un review descartado tiene
+                // que poder RETIRAR el veredicto anterior. Tirarlo aqui hacia que
+                // el ultimo review visible fuera el `CHANGES_REQUESTED` que se
+                // acababa de descartar. Ver `Verdict::Dismissed`.
+                DISMISSED => Verdict::Dismissed,
                 // `PENDING` y cualquier estado que GitHub anada. Sin submit no
-                // hay trabajo que disparar.
+                // hay trabajo que disparar. `DISMISSED` esta arriba a proposito:
+                // no es un estado futuro que GitHub invente, es un evento que
+                // RETIRA lo anterior, y la regla de "un estado que no reconocemos
+                // no dispara trabajo" sigue intacta para todo lo demas.
                 _ => return None,
             };
             Some(Review {
@@ -1415,12 +1496,36 @@ mod tests {
         // lista negra de `PENDING`. Un estado nuevo de GitHub tampoco puede
         // disparar trabajo: la regla del goal es que solo actua lo que sabemos que
         // es un submit.
+        //
+        // El estado de prueba era `DISMISSED`, y era el ejemplo EQUIVOCADO: no es
+        // un estado que GitHub pudiera inventar manana, es uno que ya existe hoy y
+        // significa algo muy concreto —alguien retiro ese review—, asi que tirarlo
+        // aqui hacia que el ultimo review visible volviera a ser el
+        // `CHANGES_REQUESTED` que se acababa de descartar. Ahora tiene variante
+        // propia y su propio test; la regla que este mide sigue intacta para lo que
+        // de verdad no conocemos.
         let pr = parse_reviews(
             r#"{"url":"https://x/1","reviews":[
-                {"id":"r1","state":"DISMISSED","submittedAt":"2026-01-01T00:00:00Z"}]}"#,
+                {"id":"r1","state":"SOMETHING_GITHUB_ADDS_IN_2030","submittedAt":"2026-01-01T00:00:00Z"}]}"#,
         )
         .expect("el JSON es valido");
         assert!(pr.reviews.is_empty(), "{:?}", pr.reviews);
+    }
+
+    #[test]
+    fn a_dismissed_review_is_read_and_not_thrown_away_as_unknown() {
+        // `DISMISSED` EXISTE en GitHub: es lo que queda cuando alguien descarta una
+        // peticion de cambios. Tiene que ENTRAR —al contrario que un estado
+        // desconocido— porque es lo unico que puede retirar el veredicto anterior.
+        // Que actue o no lo decide `read_reviews`; aqui solo se mide que se lee.
+        let pr = parse_reviews(
+            r#"{"url":"https://x/1","reviews":[
+                {"id":"r1","state":"CHANGES_REQUESTED","submittedAt":"2026-01-01T00:00:00Z"},
+                {"id":"r2","state":"DISMISSED","submittedAt":"2026-01-02T00:00:00Z"}]}"#,
+        )
+        .expect("el JSON es valido");
+        assert_eq!(pr.reviews.len(), 2, "{:?}", pr.reviews);
+        assert_eq!(pr.reviews[1].verdict, Verdict::Dismissed);
     }
 
     #[test]

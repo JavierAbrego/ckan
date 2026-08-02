@@ -770,12 +770,17 @@ impl App {
             };
         };
         let key = a.story_key.clone();
+        // Copias y no prestamos: la marca de publicada se escribe DESPUES, con
+        // `self` prestado entero, y el registro del que salen puede haberse podado
+        // para entonces. Son ademas el dato que esa marca tiene que guardar.
+        let worktree_path = a.worktree_path.clone();
+        let branch = a.branch.clone();
         let summary = self.story_summary(&key);
         let story = orchestrator::PublishRef {
             key: &key,
             summary: &summary,
-            worktree_path: std::path::Path::new(&a.worktree_path),
-            branch: &a.branch,
+            worktree_path: std::path::Path::new(&worktree_path),
+            branch: &branch,
         };
         let out = orchestrator::publish_story(&j.client, &j.gh, &story);
         let msg = done_summary(&key, &out);
@@ -786,12 +791,20 @@ impl App {
         // fallo.
         if let Ok(p) = &out {
             self.land_card(&key, p.moved_to.as_deref(), follow);
-            // La marca DURABLE de que esta story ya tiene Pull Request. La barra
-            // de estado se sobrescribe en el siguiente refresco, asi que sin esto
-            // una story publicada se veia en el tablero igual que una en curso.
-            // Solo en el camino de exito: marcarla tambien al fallar seria pintar
-            // como publicada una que no lo esta.
-            self.store.set_published(&f.pane_id);
+            // La marca DURABLE de que esta story ya tiene Pull Request, con el
+            // worktree y la rama por los que el polling preguntara. La barra de
+            // estado se sobrescribe en el siguiente refresco, asi que sin esto una
+            // story publicada se veia en el tablero igual que una en curso. Solo
+            // en el camino de exito: marcarla tambien al fallar seria pintar como
+            // publicada una que no lo esta.
+            //
+            // Va por `story_key` y lleva el worktree y la rama CONSIGO: leerlos
+            // luego del registro de asignaciones no valdria, porque ese registro se
+            // poda en cuanto el pane muere — y publicar es justo lo ultimo que la
+            // sesion hace. Y esta misma llamada retira el rastro del review
+            // anterior, que es lo que impide que una story republicada reaparezca
+            // pidiendo unos cambios ya entregados: ver `Store::set_published`.
+            self.store.set_published(&key, &worktree_path, &branch);
         }
         // El DESENLACE viaja con el `Kind`, no se descarta. Antes esto era
         // `Kind::Story(key)` en las dos ramas —el `Result` se miraba solo para la
@@ -815,6 +828,33 @@ impl App {
     ///
     /// Devuelve si llego a pollear. Solo lo miran los tests: en produccion lo que
     /// cuenta es el efecto sobre las tarjetas.
+    /// Que anunciar ANTES de bloquear, si el ciclo que viene va a pollear.
+    ///
+    /// `None` cuando todavia no toca, o cuando no hay ninguna story publicada: ahi
+    /// `review_all` no lanza ni un proceso y pisar la barra seria un aviso vacio.
+    ///
+    /// Va aparte de `poll_reviews` y NO consume el reloj: quien decide si toca
+    /// sigue siendo `poll_reviews`, y tener dos sitios que lo avanzaran haria que
+    /// dibujar el aviso saltase un ciclo. Lo unico que esto hace es MIRAR.
+    ///
+    /// El mensaje dice CUANTAS y por que se espera, porque lo que el usuario ve es
+    /// una interfaz que deja de responder: sin esto parecia colgada. Y ocurre sin
+    /// que el haya pedido nada, que es justo cuando mas falta hace decirlo.
+    pub fn poll_pending(&self) -> Option<String> {
+        if self.last_review_poll.elapsed() < self.review_period {
+            return None;
+        }
+        let n = self.stories_awaiting_review().len();
+        if n == 0 {
+            return None;
+        }
+        Some(format!(
+            "checking reviews · {} {}…",
+            n,
+            plural(n, "story", "stories")
+        ))
+    }
+
     pub fn poll_reviews(&mut self) -> bool {
         if self.last_review_poll.elapsed() < self.review_period {
             return false;
@@ -883,24 +923,25 @@ impl App {
     /// quedo en `In Progress` con su PR abierto — mirar el estado dejaria fuera
     /// justo a esa.
     ///
-    /// La marca va por `pane_id` y aqui se cruza con el registro para sacar la
-    /// story: es la misma resolucion POR ID que hace el badge, y no por el titulo
-    /// del pane.
+    /// La marca va por `story_key` y trae CONSIGO el worktree y la rama: esta
+    /// lista sale del store y NO de cruzar el registro de asignaciones, que se
+    /// poda contra los panes vivos. Mientras la puerta de entrada fue el
+    /// `pane_id`, cerrar el pane —lo normal justo despues de publicar, que es
+    /// cuando la sesion ha terminado— dejaba esta lista VACIA: MEDIDO, cero
+    /// invocaciones a `gh` tras dos ciclos completos, con `assignments.json` en
+    /// `{"items":[]}` y la marca de publicada viva pero ya inservible. Las marcas
+    /// sobrevivian al pane y el polling no, que es media decision aplicada.
+    ///
+    /// El orden no es estable —viene de un `HashMap`— y da igual: cada story se
+    /// procesa por su cuenta y ninguna depende de las demas.
     fn stories_awaiting_review(&self) -> Vec<(String, PathBuf, String)> {
-        let Source::Jira(j) = &self.source else {
+        let Source::Jira(_) = &self.source else {
             return Vec::new();
         };
-        j.assignments
-            .items
-            .iter()
-            .filter(|a| self.store.is_published(&a.pane_id))
-            .map(|a| {
-                (
-                    a.story_key.clone(),
-                    PathBuf::from(&a.worktree_path),
-                    a.branch.clone(),
-                )
-            })
+        self.store
+            .published_stories()
+            .into_iter()
+            .map(|(key, pr)| (key, PathBuf::from(&pr.worktree_path), pr.branch))
             .collect()
     }
 
@@ -972,9 +1013,11 @@ impl App {
                 // deliberada.
                 self.store.set_approved(key);
                 Some(Published {
-                    kind: Kind::Story {
+                    // `Kind::Approved` y no `Kind::Story`: el agregado cuenta las
+                    // dos poblaciones por separado porque una aprobacion no es un
+                    // bloqueo. Ver `Kind::Approved`.
+                    kind: Kind::Approved {
                         key: key.to_string(),
-                        ok: true,
                     },
                     msg: approved_summary(key),
                 })
@@ -1867,19 +1910,25 @@ impl App {
             // trabajar: mismo criterio que el aviso de bloqueo, porque un aviso
             // local solo vale mientras el hecho que lo motivo siga siendo cierto.
             // Con la sesion otra vez en marcha, "esta publicada y esperando
-            // revision" ya no describe lo que pasa.
-            self.store.clear_published(&id);
-            // Y con ella todo el rastro del review: la marca de agua y las dos
-            // marcas de la tarjeta. Mismo criterio y el mismo momento, porque es
-            // el mismo hecho el que deja de ser cierto — con la sesion otra vez
-            // en marcha, "el revisor pidio cambios" describe trabajo que se esta
-            // haciendo ya, y "esta aprobada" describe un PR que va a cambiar.
+            // revision" ya no describe lo que pasa. Y con ella todo el rastro del
+            // review: la marca de agua y las dos marcas de la tarjeta, porque es el
+            // mismo hecho el que deja de ser cierto — "el revisor pidio cambios"
+            // describe trabajo que se esta haciendo ya, y "esta aprobada" describe
+            // un PR que va a cambiar.
             //
-            // Va por `story_key`, no por `pane_id`: ver `store::Store::reviews`.
-            // El `if let` no es defensivo — una sesion sin story (continuous sobre
-            // un pane propio del usuario) no tiene reviews que borrar.
+            // Las DOS van por `story_key`, no por `pane_id`: ver
+            // `store::Store::published`. El `if let` no es defensivo — una sesion
+            // sin story (continuous sobre un pane propio del usuario) no tiene ni
+            // PR ni reviews que borrar.
+            //
+            // Aqui se llaman las dos a mano y en `publish_done` no hace falta
+            // ninguna: alli `set_published` ya se lleva el rastro consigo, porque
+            // republicar SIEMPRE lo invalida. Este camino es distinto —la story
+            // vuelve a trabajar sin PR nuevo— y por eso retira ademas la marca de
+            // publicada, que republicar no retira sino que sustituye.
             if let Source::Jira(j) = &self.source {
                 if let Some(key) = j.assignments.for_pane(&id).map(|a| a.story_key.clone()) {
+                    self.store.clear_published(&key);
                     self.store.clear_reviews(&key);
                 }
             }
@@ -2163,10 +2212,28 @@ impl App {
                 // que ya se esta haciendo, y con la marca de agua vieja, o sea
                 // ciega al proximo review de ese mismo id.
                 //
+                // La marca de publicada se va CON el, y por lo mismo: una story que
+                // vuelve a desarrollo no esta "publicada esperando revision", y
+                // dejarla en la lista la seguiria poleando —un proceso `gh` por
+                // ciclo— por un PR que el trabajo nuevo va a sustituir.
+                //
                 // Va aqui y no en la confirmacion porque solo es cierto si el
                 // arranque SALIO BIEN: en el camino de error la story sigue
                 // esperando exactamente lo que el review pidio.
+                self.store.clear_published(&s.story_key);
                 self.store.clear_reviews(&s.story_key);
+                // Y AL DISCO. `assignments.save` de arriba guarda el registro, que
+                // es otro fichero: sin esto la retirada vivia solo en memoria.
+                // MEDIDO ejecutando el binario: tras `s`, la tarjeta se pintaba
+                // limpia y `board.json` seguia con `reviews: {PROJECT-1234: REV-1}`
+                // y la marca de cambios puesta, asi que al reabrir ckan la story
+                // volvia a pedir unos cambios ya entregados — y con la marca de
+                // agua vieja, ciega al proximo review de ese id. Un estado que
+                // decide si algo se vuelve a procesar TIENE que llegar al disco.
+                //
+                // `persist` y no `save_without_pruning`: es el mismo guardado que
+                // hacen los demas caminos, con la poda que a este tablero le toca.
+                self.persist();
                 // La tarjeta y la seleccion, en `land_card`: es el mismo aterrizaje
                 // que hace el bloqueo y esta explicado alli. Aqui el foco SI la
                 // sigue siempre: arrancar es una accion del usuario y hay una
@@ -2614,6 +2681,16 @@ enum Kind {
     /// publicado es un bloqueo publicado, y sus desenlaces parciales (tarjeta sin
     /// mover, comentario sin escribir) ya los cuenta `block_summary`.
     Story { key: String, ok: bool },
+    /// Una story cuyo review APROBO.
+    ///
+    /// Poblacion propia y no un `Story` mas, porque el agregado la nombraria con
+    /// el vocabulario de otra: MEDIDO, dos aprobaciones en el mismo ciclo daban
+    /// `2 stories blocked · RM-9, RM-10 · see the cards`. Cabia en 78 columnas y
+    /// MENTIA — una aprobacion no bloquea a nadie— y ademas fundia dos noticias
+    /// que piden al usuario cosas OPUESTAS: una peticion de cambios le manda a
+    /// trabajar, una aprobacion no le pide nada. Es el hermano de contar como
+    /// publicado lo que fallo.
+    Approved { key: String },
     /// Tablero de Jira, pane sin asignacion: no habia clave a la que comentar.
     NoStory,
     /// Tablero de tmux: no hay Jira en esta vista, asi que no hay nada que
@@ -2699,11 +2776,17 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
         ([], [one]) => Some(one.msg.clone()),
         _ => {
             let mut keys: Vec<&str> = Vec::new();
+            let mut approved: Vec<&str> = Vec::new();
             let mut orphans = 0usize;
             let mut no_jira = 0usize;
             for p in published {
                 match &p.kind {
                     Kind::Story { key, .. } => keys.push(key),
+                    // APARTE de `keys`, que es la lista de las BLOQUEADAS. Meterlas
+                    // ahi las contaba y las nombraba como bloqueos: MEDIDO, `2
+                    // stories blocked · RM-9, RM-10` de dos aprobaciones. Ver
+                    // `Kind::Approved`.
+                    Kind::Approved { key } => approved.push(key),
                     Kind::NoStory => orphans += 1,
                     Kind::NoJira => no_jira += 1,
                 }
@@ -2731,6 +2814,12 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                 match &p.kind {
                     Kind::Story { ok: true, .. } => done_keys += 1,
                     Kind::Story { ok: false, .. } => failed += 1,
+                    // Inalcanzable: `Approved` solo lo construye `review_one`, que
+                    // no alimenta la lista de `Done`. Se cuenta con las
+                    // aprobaciones y no se descarta, para que si algun dia otro
+                    // camino lo produjera no desapareciera del recuento en
+                    // silencio.
+                    Kind::Approved { key } => approved.push(key),
                     Kind::NoStory => orphans += 1,
                     Kind::NoJira => no_jira += 1,
                 }
@@ -2758,6 +2847,23 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                 }
                 head.push_str(&format!("{} FAILED", failed));
             }
+            // Las APROBACIONES, con su propio verbo y su propio recuento. Van en
+            // la cabeza, que es de tamano fijo y no se recorta, porque son una
+            // noticia distinta de un bloqueo y no pueden compartir ni palabras ni
+            // recuento con el: "blocked" describe algo que espera por el usuario y
+            // una aprobacion no le pide nada.
+            //
+            // Sus CLAVES se nombran solo cuando no hay ninguna story bloqueada
+            // —abajo, donde toman el sitio de la lista recortable—, y cuando las
+            // hay se quedan en el recuento. Es la regla de siempre: solo hay un
+            // campo de longitud libre por linea, y ese sitio se lo queda lo que
+            // pide trabajo al usuario.
+            if !approved.is_empty() {
+                if !head.is_empty() {
+                    head.push_str(" · ");
+                }
+                head.push_str(&format!("{} approved", approved.len()));
+            }
             // Los bloqueos de tmux se cuentan como panes, sin hablar de Jira: en
             // esa vista no hay tarjetas ni comentarios que echar en falta.
             let panes = orphans + no_jira;
@@ -2775,23 +2881,27 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                         head.push_str(" · no story registered · nothing written to Jira");
                     }
                 }
-                // Solo publicaciones: se manda a las tarjetas, que es donde esta
-                // el detalle de cada una (si el PR se abrio, a donde fue la
-                // tarjeta, la url en el comentario). Antes se decia "continuous
-                // off" porque no habia nada mas que contar de un `Done`; desde
-                // T12 si lo hay, y mandar al usuario a mirar el modo en vez de
-                // sus tarjetas seria mandarlo al sitio equivocado.
-                if panes == 0 {
-                    head.push_str(" · see the cards");
-                }
                 // Ni una cosa ni la otra: N eventos y ninguno con tarjeta ni pane
                 // que contar no puede pasar —cada `Published` cae en uno de los
-                // tres `Kind`—, pero si algun dia pasara, una cadena vacia
+                // cuatro `Kind`—, pero si algun dia pasara, una cadena vacia
                 // borraria la barra sin decir nada. Se dice lo unico cierto.
                 if head.is_empty() {
                     head.push_str("continuous off");
                 }
-                return Some(head);
+                // Solo publicaciones (o aprobaciones): se manda a las tarjetas, que
+                // es donde esta el detalle de cada una (si el PR se abrio, a donde
+                // fue la tarjeta, la url en el comentario). Antes se decia
+                // "continuous off" porque no habia nada mas que contar de un `Done`;
+                // desde T12 si lo hay, y mandar al usuario a mirar el modo en vez
+                // de sus tarjetas seria mandarlo al sitio equivocado.
+                let tail = if panes == 0 { " · see the cards" } else { "" };
+                // Sin ninguna story bloqueada, el campo de longitud libre queda
+                // vacante y lo ocupan las claves de las APROBADAS: `2 approved ·
+                // RM-9, RM-10 · see the cards`. Nombrarlas es lo que permite llegar
+                // a la tarjeta sin buscarla, y se recortan con el mismo presupuesto
+                // que las bloqueadas porque es la misma linea de 78 columnas.
+                let list = key_list(&approved, head.chars().count() + tail.chars().count());
+                return Some(format!("{}{}{}", head, list, tail));
             }
             if !head.is_empty() {
                 head.push_str(" · ");
@@ -2821,39 +2931,50 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
             } else {
                 format!(" · {} {} blocked", panes, plural(panes, "pane", "panes"))
             };
-            // Se mide en CARACTERES porque una clave de Jira es ASCII por
-            // construccion (`ABC-123`), y ahi caracter y columna coinciden. Lo
-            // de alrededor es literal nuestro, tambien ASCII salvo el `·`, que
-            // ocupa una.
-            let budget = STATUS_COLS
-                .saturating_sub(head.chars().count())
-                .saturating_sub(tail.chars().count());
-            const MARK: &str = ", …";
-            let mut list = String::new();
-            let mut left = keys.len();
-            for k in &keys {
-                // ` · ` la primera, `, ` las siguientes.
-                let sep = if list.is_empty() { " · " } else { ", " };
-                // Si aun quedan claves detras hay que dejar sitio al `, …` que
-                // avisa de ellas: recortar sin marcarlo diria que la lista esta
-                // entera cuando no lo esta.
-                let mark = if left > 1 { MARK.chars().count() } else { 0 };
-                let need = sep.chars().count() + k.chars().count() + mark;
-                if list.chars().count() + need > budget {
-                    // La marca se pone TAMBIEN cuando no cupo ni la primera
-                    // clave: sin ella la linea diria un recuento y ninguna clave,
-                    // que se lee como "no hay claves" en vez de "no caben". Con
-                    // `, …` delante no queda bien, asi que ahi es ` · …`.
-                    list.push_str(if list.is_empty() { " · …" } else { MARK });
-                    break;
-                }
-                list.push_str(sep);
-                list.push_str(k);
-                left -= 1;
-            }
+            let list = key_list(&keys, head.chars().count() + tail.chars().count());
             Some(format!("{}{}{}", head, list, tail))
         }
     }
+}
+
+/// La lista de claves que va en el hueco libre de la barra, recortada a lo que
+/// quepa en las `STATUS_COLS` una vez descontado el resto de la linea.
+///
+/// Es UNA funcion y no dos copias porque hay dos poblaciones que pueden ocupar ese
+/// hueco —las stories bloqueadas y las aprobadas— y las dos tienen que recortarse
+/// igual. Con la poda escrita dos veces, una de las dos acabaria pasandose de las
+/// 78 columnas, que es como se pierde el final de la linea sin que nadie avise.
+///
+/// `used` son las columnas que ya se llevan la cabeza y la cola.
+fn key_list(keys: &[&str], used: usize) -> String {
+    // Se mide en CARACTERES porque una clave de Jira es ASCII por construccion
+    // (`ABC-123`), y ahi caracter y columna coinciden. Lo de alrededor es literal
+    // nuestro, tambien ASCII salvo el `·`, que ocupa una.
+    let budget = STATUS_COLS.saturating_sub(used);
+    const MARK: &str = ", …";
+    let mut list = String::new();
+    let mut left = keys.len();
+    for k in keys {
+        // ` · ` la primera, `, ` las siguientes.
+        let sep = if list.is_empty() { " · " } else { ", " };
+        // Si aun quedan claves detras hay que dejar sitio al `, …` que avisa de
+        // ellas: recortar sin marcarlo diria que la lista esta entera cuando no lo
+        // esta.
+        let mark = if left > 1 { MARK.chars().count() } else { 0 };
+        let need = sep.chars().count() + k.chars().count() + mark;
+        if list.chars().count() + need > budget {
+            // La marca se pone TAMBIEN cuando no cupo ni la primera clave: sin
+            // ella la linea diria un recuento y ninguna clave, que se lee como "no
+            // hay claves" en vez de "no caben". Con `, …` delante no queda bien,
+            // asi que ahi es ` · …`.
+            list.push_str(if list.is_empty() { " · …" } else { MARK });
+            break;
+        }
+        list.push_str(sep);
+        list.push_str(k);
+        left -= 1;
+    }
+    list
 }
 
 /// Que contarle al usuario tras un arranque con exito.
@@ -3680,6 +3801,15 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// Ningun `Done`, que es lo normal en las pruebas del agregado de bloqueos.
     const NO_DONE: &[Published] = &[];
 
+    /// Una story APROBADA, para el agregado. Su mensaje es el de
+    /// `approved_summary`.
+    fn approved_ev(key: &str) -> Published {
+        Published {
+            kind: Kind::Approved { key: key.into() },
+            msg: approved_summary(key),
+        }
+    }
+
     /// Una story ya publicada, para el agregado. Su mensaje es el que
     /// `done_summary` produce en el caso bueno.
     fn done_pub(key: &str) -> Published {
@@ -3730,6 +3860,92 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // Un refresco sin NINGUN evento no puede pisar lo que la barra dijera:
         // en la misma pasada puede haberse escrito un `continuous · nudged …`.
         assert_eq!(refresh_summary(NO_DONE, &[]), None);
+    }
+
+    #[test]
+    fn an_approval_and_a_block_in_the_same_refresh_never_share_a_word() {
+        // Son noticias OPUESTAS: una pide trabajo al usuario y la otra no le pide
+        // nada. Mientras compartieron poblacion, dos aprobaciones se anunciaban
+        // como `2 stories blocked`, y una mezcla como esta contaba tres bloqueos
+        // habiendo uno. Etiquetar una poblacion con el vocabulario de otra es
+        // mentir, exactamente igual que contar como publicado lo que fallo.
+        //
+        // Se mide con la CLAVE REAL del usuario en longitud (`PROJECT-1234`), que
+        // es mas larga que los `VT-3` de los demas tests: una linea que solo cabe
+        // con claves cortas no cabe. MEDIDO con esos datos:
+        //
+        //   59 · `2 approved · 1 story blocked · PROJECT-1234 · see the cards`
+        //   55 · `2 approved · PROJECT-1234, PROJECT-1235 · see the cards`
+        //   73 · `12 approved · PROJECT-1200, PROJECT-1201, PROJECT-1202, … · see the cards`
+        let msg = refresh_summary(
+            NO_DONE,
+            &[
+                published("PROJECT-1234"),
+                approved_ev("PROJECT-1235"),
+                approved_ev("PROJECT-1236"),
+            ],
+        )
+        .expect("tres eventos tienen mensaje");
+        // UN bloqueo, y se nombra: es lo que espera por el usuario y por eso se
+        // queda con el campo de longitud libre.
+        assert!(msg.contains("1 story blocked"), "{}", msg);
+        assert!(msg.contains("PROJECT-1234"), "{}", msg);
+        // Y DOS aprobadas, contadas con SU verbo. Que no se cuelen en el recuento
+        // de bloqueos es lo que este test protege.
+        assert!(msg.contains("2 approved"), "{}", msg);
+        assert!(
+            !msg.contains("3 stories blocked"),
+            "una aprobacion no es un bloqueo: {}",
+            msg
+        );
+        assert!(
+            msg.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            msg.chars().count(),
+            msg
+        );
+
+        // Y SOLO aprobaciones: ni una palabra de bloqueo, y las claves SI se
+        // nombran, porque el hueco libre queda vacante.
+        let only = refresh_summary(
+            NO_DONE,
+            &[approved_ev("PROJECT-1234"), approved_ev("PROJECT-1235")],
+        )
+        .expect("dos aprobaciones tienen mensaje");
+        assert!(
+            !only.contains("blocked"),
+            "dos aprobadas no bloquean nada: {}",
+            only
+        );
+        assert!(only.contains("2 approved"), "{}", only);
+        assert!(only.contains("PROJECT-1234"), "{}", only);
+        assert!(only.contains("PROJECT-1235"), "{}", only);
+        assert!(only.contains("see the cards"), "{}", only);
+        assert!(
+            only.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            only.chars().count(),
+            only
+        );
+    }
+
+    #[test]
+    fn a_long_list_of_approvals_is_cut_and_says_so() {
+        // El mismo presupuesto que las bloqueadas, y por eso la poda es UNA
+        // funcion: doce aprobaciones no caben en 78 columnas, y una lista recortada
+        // sin marcarlo se leeria como la lista entera.
+        let many: Vec<Published> = (0..12)
+            .map(|i| approved_ev(&format!("PROJECT-12{:02}", i)))
+            .collect();
+        let msg = refresh_summary(NO_DONE, &many).expect("doce aprobaciones tienen mensaje");
+        assert!(msg.contains("12 approved"), "{}", msg);
+        assert!(msg.contains('…'), "un recorte tiene que decirse: {}", msg);
+        assert!(
+            msg.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            msg.chars().count(),
+            msg
+        );
     }
 
     #[test]
@@ -5876,6 +6092,70 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
              'pr create'*) echo https://github.com/me/repo/pull/46; exit 0;;\n\
              esac\nexit 0",
         ),
+        // DOS REVIEWS NUEVOS EN EL MISMO CICLO: `r1` (la marca de agua de
+        // partida), y en cuanto exista `../.gh-second-review` aparecen `r2`
+        // (CHANGES_REQUESTED) y `r3` (COMMENTED) JUNTOS.
+        //
+        // Es el caso que el defecto B2 pierde: el tramo nuevo es `[r2, r3]` y su
+        // ultimo elemento no es el que actua, asi que quedarse con `fresh.last()`
+        // entierra el CHANGES_REQUESTED para siempre. Y no es exotico: pedir
+        // cambios y dejar acto seguido un comentario general es el gesto natural
+        // de un revisor, dentro del mismo minuto.
+        //
+        // `r1` es `COMMENTED` a proposito: asi el primer ciclo deja la marca de
+        // agua SIN mover la tarjeta, y el segundo mide solo lo que trae el tramo
+        // nuevo.
+        (
+            "gh-review-two-in-one-cycle",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*)\n\
+             if [ -f ../.gh-second-review ]; then\n\
+             echo '{\"url\":\"https://github.com/me/repo/pull/47\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"COMMENTED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"},\
+             {\"id\":\"r2\",\"state\":\"CHANGES_REQUESTED\",\"submittedAt\":\"2026-01-02T11:00:00Z\"},\
+             {\"id\":\"r3\",\"state\":\"COMMENTED\",\"submittedAt\":\"2026-01-02T11:00:05Z\"}]}'\n\
+             else\n\
+             echo '{\"url\":\"https://github.com/me/repo/pull/47\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"COMMENTED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'\n\
+             fi\n\
+             exit 0;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/47; exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Publica, y el revisor pide cambios (`r1`) y DESCARTA su propio review
+        // acto seguido (`r2` = DISMISSED). No queda nada que pida trabajo, asi que
+        // la tarjeta NO puede volver a desarrollo ni comentarse: es el defecto M1,
+        // donde `DISMISSED` se tiraba por desconocido y el ultimo review visible
+        // volvia a ser el CHANGES_REQUESTED ya descartado.
+        (
+            "gh-review-dismissed",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*) echo '{\"url\":\"https://github.com/me/repo/pull/48\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"CHANGES_REQUESTED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"},\
+             {\"id\":\"r2\",\"state\":\"DISMISSED\",\"submittedAt\":\"2026-01-02T01:00:00Z\"}]}'; exit 0;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/48; exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // SE CUELGA al leer los reviews, y solo ahi: `pr create` contesta al
+        // instante para que la publicacion no sea lo que se mide.
+        //
+        // `exec sleep` y no `sleep` a secas: sin `exec`, el `sh` sigue vivo como
+        // padre y `kill` mata al padre dejando al nieto con la tuberia abierta —el
+        // caso MEDIDO en `Gh::run` que hacia que `run` tardara el sleep entero.
+        // Con `exec`, el proceso que ckan mata ES el que duerme.
+        (
+            "gh-review-hangs",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *reviews*) exec sleep 30;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/49; exit 0;;\n\
+             esac\nexit 0",
+        ),
         // Publica bien, pero la LECTURA de los reviews falla. Es la sonda de "si
         // el polling falla, la tarjeta NO se mueve".
         (
@@ -7539,7 +7819,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // SIN publicar: la story esta arrancada y en curso.
         let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
         a.poll_reviews_every(Duration::from_millis(0));
-        assert!(!a.store.is_published("%88001"), "sonda: no esta publicada");
+        assert!(!a.store.is_published("RM-9"), "sonda: no esta publicada");
 
         assert!(a.poll_reviews(), "el ciclo corre");
 
@@ -7711,7 +7991,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "la marca de agua se va con ella: si no, la tarjeta limpia no releeria su review"
         );
         assert!(
-            !a.store.is_published("%88001"),
+            !a.store.is_published("RM-9"),
             "y la de publicada, que es el mismo criterio"
         );
 
@@ -7784,8 +8064,22 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         }
         a.store.changes_requested.clear();
         a.store.approved.clear();
+        a.store.set_published("RM-9", "/x", "feat/rm-9");
         a.store.set_changes_requested("RM-9");
         a.store.set_last_review("RM-9", "r1");
+        // AL DISCO ANTES DE EMPEZAR, que es como llega el estado en produccion: lo
+        // escribio el ciclo de review de la sesion anterior. Sin esto el
+        // `Store::load` del final leeria un fichero que no existe y devolveria un
+        // `Store` vacio, o sea que el assert del disco pasaria SIN QUE NADIE
+        // hubiera borrado nada — una prueba negativa sin sonda de control.
+        a.persist();
+        let on_disk = crate::store::Store::load(a.state());
+        assert!(
+            on_disk.wants_changes("RM-9") && on_disk.is_published("RM-9"),
+            "sonda de control: el estado tiene que estar EN EL DISCO antes de \
+             re-arrancar, o el assert del final no mide nada"
+        );
+        assert_eq!(on_disk.last_review("RM-9"), Some("r1"), "sonda de control");
 
         // SONDA DE CONTROL, primero: un arranque que FALLA no retira nada. La
         // retirada esta en el brazo de EXITO, y sin esta mitad un `clear_reviews`
@@ -7818,6 +8112,604 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "y la marca de agua con el, o el proximo review con ese id no dispararia \
              nada: {}",
             a.status
+        );
+        // Y LA MARCA DE PUBLICADA, que ademas para el polling: una story que vuelve
+        // a desarrollo no esta esperando revision, y dejarla en la lista seria un
+        // proceso `gh` por ciclo por un PR que el trabajo nuevo va a sustituir.
+        assert!(
+            !a.store.is_published("RM-9"),
+            "re-arrancar tiene que sacar la story de la lista que se pollea: {}",
+            a.status
+        );
+
+        // Y LAS TRES, EN EL DISCO. MEDIDO ejecutando el binario antes de este
+        // assert: `run_start` guardaba el registro de asignaciones —que es OTRO
+        // fichero— y no el board, asi que la tarjeta se pintaba limpia y
+        // `board.json` seguia con `reviews: {PROJECT-1234: REV-1}` y la marca de
+        // cambios puesta. Al reabrir ckan, la story volvia a pedir unos cambios ya
+        // entregados. Un estado que decide si algo se vuelve a procesar TIENE que
+        // llegar al disco.
+        let back = crate::store::Store::load(a.state());
+        assert!(
+            !back.wants_changes("RM-9"),
+            "la retirada tiene que llegar al disco, no quedarse en memoria"
+        );
+        assert_eq!(back.last_review("RM-9"), None, "y la marca de agua tambien");
+        assert!(!back.is_published("RM-9"), "y la de publicada");
+    }
+
+    #[test]
+    fn the_published_mark_reaches_the_disk_so_the_polling_survives_a_restart() {
+        // EL ENGANCHE DE `persist()` DESPUES DE PUBLICAR, medido LEYENDO EL DISCO.
+        // Ya no es solo el badge: desde que `published` es la puerta de entrada al
+        // polling (ver `App::stories_awaiting_review`), una marca que se quedara en
+        // memoria significa que al cerrar ckan la story deja de poleearse PARA
+        // SIEMPRE — el mismo desenlace de B1 por otra puerta.
+        //
+        // MEDIDO con una tabla de mutaciones: quitar ese `persist()` no lo detectaba
+        // NINGUNO de los 420 tests, aunque el badge y el ciclo de review estaban
+        // cubiertos de sobra. El estado que decide si algo se vuelve a procesar
+        // tiene que llegar al disco, y tiene que haber quien lo mida.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-published-disk") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews();
+        // SONDA DE CONTROL: el disco empieza sin la marca. Sin esto, un board que
+        // ya la trajera pasaria el assert de abajo sin que publicar hiciera nada.
+        let gh = crate::github::Gh::at(fake_gh_script("gh-e2e"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        assert!(
+            !Store::load(a.state()).is_published("RM-9"),
+            "sonda: el disco tiene que empezar limpio"
+        );
+
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+
+        // Se relee con `Store::load`, que es lo que `App` hace al arrancar.
+        let back = Store::load(a.state());
+        assert!(
+            back.is_published("RM-9"),
+            "la marca de publicada tiene que llegar al DISCO: si no, al cerrar ckan \
+             la story deja de poleearse y el review no llega nunca"
+        );
+        // Y CON EL WORKTREE Y LA RAMA, que es lo que el polling necesita para
+        // preguntar. Una marca sin ellos seria una lista de claves que no se puede
+        // pollear.
+        assert_eq!(
+            back.published_stories(),
+            vec![(
+                "RM-9".to_string(),
+                crate::store::PublishedPr {
+                    worktree_path: repo.to_string_lossy().into_owned(),
+                    branch: "feat/rm-9".into(),
+                }
+            )],
+            "sin worktree ni rama no hay a quien preguntar"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_polling_survives_the_pane_dying_and_the_card_still_reacts() {
+        // EL DEFECTO B1, Y EL PEOR DE LOS TRES: las MARCAS sobrevivian al pane
+        // —eso ya estaba bien— pero LA PUERTA DE ENTRADA AL POLLING seguia siendo
+        // el `pane_id`. `stories_awaiting_review` cruzaba `assignments.items` con
+        // `is_published(pane_id)`, y las asignaciones se podan contra los panes
+        // vivos, asi que al cerrar el pane —lo NORMAL justo despues de publicar—
+        // la lista quedaba vacia: cero invocaciones a `gh`, para siempre. El
+        // usuario volvia al problema que T13 existe para resolver.
+        //
+        // Este test mide el EFECTO, no el texto: se cierra el pane de verdad
+        // (podando el registro, que es lo que hace `apply_refresh`) y DESPUES
+        // llega el review. Si el enganche se rompiera dejando todos los mensajes
+        // correctos, este test caeria igual.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-poll-after-pane-dies") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-changes");
+
+        // SONDA DE CONTROL: se esta usando el `gh` de mentira.
+        assert!(
+            gh_log(&repo).iter().any(|l| l.contains("pr create")),
+            "ckan tiene que estar usando el gh de mentira: {:?}",
+            gh_log(&repo)
+        );
+        assert_eq!(a.cards_in(0, Col::Waiting), 1, "sonda: publicada");
+
+        // EL PANE MUERE, antes de que llegue ningun review: tmux contesta una
+        // lista de vivos que ya no lo incluye y el refresco poda la asignacion.
+        a.apply_refresh(Vec::new(), Some(Vec::new()));
+        if let Source::Jira(j) = &a.source {
+            assert!(
+                j.assignments.for_story("RM-9").is_none(),
+                "sonda de control: la asignacion tiene que haberse podado, o este \
+                 test no mide el caso"
+            );
+        }
+
+        // Y AHORA EL REVIEW. Con el defecto, aqui no se lanzaba ni un proceso.
+        assert!(a.poll_reviews(), "el periodo esta a cero");
+        assert_eq!(
+            review_reads(&repo),
+            1,
+            "el polling no puede morir con el pane: {:?}",
+            gh_log(&repo)
+        );
+
+        // LA TARJETA REACCIONA: vuelve a desarrollo.
+        assert_eq!(
+            a.cards_in(0, Col::InProgress),
+            1,
+            "la tarjeta tiene que volver a desarrollo: {}",
+            a.status
+        );
+        // Y SE COMENTO EN JIRA, leido por API.
+        let cs = comments(&seen);
+        assert_eq!(cs.len(), 2, "uno al publicar y uno al pedir cambios: {:?}", cs);
+        assert!(
+            cs.last().is_some_and(|c| c.contains("changes requested")),
+            "{:?}",
+            cs
+        );
+        // Y LA MARCA SIGUE PINTANDOSE, que es la otra mitad de B1: `published_here`
+        // resolvia via `for_story` y moria por lo mismo.
+        assert!(a.store.wants_changes("RM-9"), "la marca durable");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_published_badge_is_painted_with_no_assignment_left() {
+        // LA OTRA INSTANCIA DE B1, la de `ui::published_here`: resolvia la marca de
+        // publicada cruzando `for_story` con `is_published(pane_id)`, asi que moria
+        // con el pane igual que el polling. Es la clase, no la instancia.
+        //
+        // Se mide sobre el ESTADO QUE PRODUCE EL CAMINO DE VERDAD —se publica y
+        // luego se poda el registro—, no construyendolo a mano: una sonda que
+        // fabricara el estado probaria el dibujado y no el camino.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-badge-no-assignment") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-e2e"));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+        assert!(a.store.is_published("RM-9"), "sonda: publicada");
+
+        // El pane muere y el registro se poda.
+        a.apply_refresh(Vec::new(), Some(Vec::new()));
+        if let Source::Jira(j) = &a.source {
+            assert!(
+                j.assignments.for_story("RM-9").is_none(),
+                "sonda de control: sin asignacion"
+            );
+        }
+        assert!(
+            a.store.is_published("RM-9"),
+            "la marca de publicada no puede depender del registro que se poda"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn two_reviews_in_one_cycle_never_bury_the_one_that_acts() {
+        // EL DEFECTO B2, MEDIDO EN UN SOLO CICLO. `read_reviews` cortaba por
+        // posicion y se quedaba con `fresh.last()`: si en la ventana de 60 s
+        // llegaban dos reviews y el ULTIMO no era el que actua, el anterior no se
+        // procesaba NUNCA — y no habia recuperacion, porque la marca de agua ya
+        // habia pasado de largo.
+        //
+        // El test que parecia cubrirlo medía la misma pareja en DOS ciclos
+        // separados, o sea el orden que ya funcionaba. Este los mete en UNO.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-two-in-one") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-two-in-one-cycle");
+
+        // Ciclo 1: solo `r1`, un COMMENTED. Se ve y no actua; la marca avanza.
+        assert!(a.poll_reviews(), "primer ciclo");
+        assert_eq!(a.store.last_review("RM-9"), Some("r1"), "sonda: marca en r1");
+        assert_eq!(
+            a.cards_in(0, Col::Waiting),
+            1,
+            "sonda de control: un COMMENTED no mueve la tarjeta: {}",
+            a.status
+        );
+        let comments_before = comments(&seen).len();
+
+        // Y AHORA LOS DOS JUNTOS: `r2` = CHANGES_REQUESTED y `r3` = COMMENTED, en
+        // el MISMO ciclo. El ultimo no es el que actua.
+        let flag = repo.parent().unwrap_or(&repo).join(".gh-second-review");
+        std::fs::write(&flag, "").expect("el flag del segundo review");
+        assert!(a.poll_reviews(), "segundo ciclo");
+
+        // 1. LA TARJETA VUELVE A DESARROLLO. Es el efecto: con el defecto, se
+        //    quedaba en revision y no lo decia nadie.
+        assert_eq!(
+            a.cards_in(0, Col::InProgress),
+            1,
+            "el CHANGES_REQUESTED del tramo no puede perderse por venir antes del \
+             ultimo: {}",
+            a.status
+        );
+        assert_eq!(a.cards_in(0, Col::Waiting), 0, "{}", a.status);
+
+        // 2. Y SE COMENTO EN JIRA, leido por API.
+        let cs = comments(&seen);
+        assert_eq!(
+            cs.len(),
+            comments_before + 1,
+            "tiene que haber un comentario de cambios pedidos: {:?}",
+            cs
+        );
+        assert!(
+            cs.last().is_some_and(|c| c.contains("changes requested")),
+            "{:?}",
+            cs
+        );
+
+        // 3. LA MARCA DURABLE en la tarjeta.
+        assert!(
+            a.store.wants_changes("RM-9"),
+            "la tarjeta tiene que llevar la marca: {}",
+            a.status
+        );
+
+        // 4. Y LA MARCA DE AGUA AVANZA HASTA EL FINAL DEL TRAMO, no hasta el que
+        //    actuo: si se quedara en `r2`, `r3` se releeria cada ciclo para volver
+        //    a no hacer nada.
+        assert_eq!(
+            a.store.last_review("RM-9"),
+            Some("r3"),
+            "la marca de agua es el ultimo del tramo"
+        );
+
+        // 5. IDEMPOTENCIA: el ciclo siguiente no vuelve a mover ni a comentar.
+        let cs_after = comments(&seen).len();
+        let moves_after = transitions_posted(&seen);
+        assert!(a.poll_reviews(), "tercer ciclo");
+        assert_eq!(comments(&seen).len(), cs_after, "no se comenta dos veces");
+        assert_eq!(transitions_posted(&seen), moves_after, "ni se mueve dos veces");
+
+        let _ = std::fs::remove_file(&flag);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn republishing_never_brings_back_the_old_review_nor_duplicates_the_comment() {
+        // EL DEFECTO B3, y la CUARTA vez que la instancia se arregla y la clase no:
+        // `clear_reviews` se llamaba en dos sitios (`c` y `s`) y `set_published` en
+        // un TERCERO que se olvidaba. MEDIDO antes de esto: tras un
+        // CHANGES_REQUESTED, arreglar y republicar sin pulsar `s` dejaba la marca
+        // vieja pegada (`⚑ review changes` con el review `r1`) y el ciclo siguiente
+        // volvia a comentar en Jira el MISMO review — el usuario leia "te piden
+        // cambios" sobre trabajo que acababa de entregar.
+        //
+        // El arreglo no es un tercer sitio que acordarse de tocar: `set_published`
+        // se lleva el rastro CONSIGO, y por eso olvidarse es inexpresable.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-republish-clears") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-changes");
+
+        // El revisor pide cambios.
+        assert!(a.poll_reviews(), "primer ciclo");
+        assert!(a.store.wants_changes("RM-9"), "sonda: la marca esta puesta");
+        assert_eq!(a.store.last_review("RM-9"), Some("r1"), "sonda");
+
+        // EL USUARIO ARREGLA Y REPUBLICA SIN PULSAR NADA: la sesion sigue viva —el
+        // pane no se cerro— y vuelve a decir `done`. Ni `c` ni `s`, o sea NINGUNO
+        // de los dos caminos que limpiaban: este es el TERCERO, el que se olvidaba.
+        //
+        // El modo continuous se rearma en el store y no con `toggle_continuous` a
+        // proposito: la tecla `c` ES uno de los dos caminos que ya limpiaban, y
+        // usarla aqui mediria el arreglo que ya existia en vez del que falta. Lo
+        // que se rearma es solo el modo; la marca de publicada y el rastro del
+        // review se quedan EXACTAMENTE como los dejo el review.
+        a.store.toggle_continuous("%88001");
+        assert!(
+            a.store.wants_changes("RM-9"),
+            "sonda de control: se republica CON la marca vieja puesta, que es el \
+             estado del defecto"
+        );
+        assert!(
+            a.store.is_published("RM-9"),
+            "sonda de control: y con la story aun marcada como publicada"
+        );
+        let comments_before = comments(&seen).len();
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+
+        // 1. LA MARCA VIEJA NO REAPARECE.
+        assert!(
+            !a.store.wants_changes("RM-9"),
+            "republicar invalida el review viejo: la marca no puede quedarse \
+             pegada: {}",
+            a.status
+        );
+        assert_eq!(
+            a.store.last_review("RM-9"),
+            None,
+            "y la marca de agua se va con ella, o el review viejo no se releeria \
+             nunca mas"
+        );
+        // Sonda de control: la story SI vuelve a estar publicada, con su PR nuevo.
+        assert!(
+            a.store.is_published("RM-9"),
+            "republicar deja la story publicada: {}",
+            a.status
+        );
+
+        // 2. Y EL COMENTARIO NO SE DUPLICA. El ciclo siguiente relee `r1` —es el
+        //    unico review que hay— y actua UNA vez sobre el PR nuevo, no dos sobre
+        //    el viejo.
+        let after_publish = comments(&seen).len();
+        assert_eq!(
+            after_publish,
+            comments_before + 1,
+            "republicar escribe su comentario de pull request y ninguno mas: {:?}",
+            comments(&seen)
+        );
+        assert!(a.poll_reviews(), "ciclo siguiente");
+        let cs = comments(&seen);
+        assert_eq!(
+            cs.len(),
+            after_publish + 1,
+            "un solo comentario de cambios pedidos, no dos del mismo review: {:?}",
+            cs
+        );
+        // Y no hay DOS `changes requested` del mismo review en toda la tarjeta.
+        assert_eq!(
+            cs.iter().filter(|c| c.contains("changes requested")).count(),
+            2,
+            "uno por cada ciclo que de verdad pidio cambios, no un duplicado: {:?}",
+            cs
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_dismissed_review_never_sends_the_card_back_for_changes_already_dropped() {
+        // EL DEFECTO M1. `DISMISSED` EXISTE en GitHub: es lo que queda cuando
+        // alguien DESCARTA una peticion de cambios. `parse_reviews` lo tiraba por
+        // desconocido, asi que el ultimo review visible pasaba a ser el
+        // CHANGES_REQUESTED anterior y ckan devolvia la tarjeta a desarrollo y
+        // comentaba por unos cambios YA DESCARTADOS.
+        //
+        // La regla "un estado que GitHub invente no dispara trabajo" sigue intacta
+        // para `PENDING` y para lo que de verdad no conocemos: `DISMISSED` no es un
+        // estado futuro, es un evento que RETIRA el veredicto anterior.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-dismissed") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-dismissed");
+        let comments_before = comments(&seen).len();
+        let moves_before = transitions_posted(&seen);
+
+        assert!(a.poll_reviews(), "el ciclo corre");
+        // SONDA DE CONTROL: se leyeron los reviews de verdad. Sin esto, un polling
+        // que no llegara a `gh` pasaria todos los asserts de abajo.
+        assert_eq!(
+            review_reads(&repo),
+            1,
+            "los reviews tienen que haberse leido: {:?}",
+            gh_log(&repo)
+        );
+
+        // LA TARJETA NO SE MUEVE.
+        assert_eq!(
+            a.cards_in(0, Col::Waiting),
+            1,
+            "un review descartado no devuelve la tarjeta a desarrollo: {}",
+            a.status
+        );
+        assert_eq!(a.cards_in(0, Col::InProgress), 0, "{}", a.status);
+        assert_eq!(
+            transitions_posted(&seen),
+            moves_before,
+            "ni una transicion por unos cambios ya descartados"
+        );
+        // NI SE COMENTA.
+        assert_eq!(
+            comments(&seen).len(),
+            comments_before,
+            "ni un comentario: {:?}",
+            comments(&seen)
+        );
+        // NI LLEVA MARCA.
+        assert!(
+            !a.store.wants_changes("RM-9"),
+            "la tarjeta no puede pedir un trabajo que ya nadie pide"
+        );
+        assert!(!a.store.is_approved("RM-9"));
+        // PERO LA MARCA DE AGUA AVANZA: leido esta, y sin esto se releeria cada
+        // ciclo para volver a no hacer nada.
+        assert_eq!(
+            a.store.last_review("RM-9"),
+            Some("r2"),
+            "la marca de agua avanza hasta el final del tramo"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn two_approvals_in_one_cycle_are_never_announced_as_blocked() {
+        // EL DEFECTO M2, MEDIDO ATRAVESANDO EL POLLING. El agregado contaba las
+        // aprobaciones en la misma poblacion que los bloqueos, asi que dos stories
+        // aprobadas en el mismo ciclo daban `2 stories blocked · RM-9, RM-12 · see
+        // the cards`. Cabia en 78 columnas y MENTIA: una aprobacion no bloquea a
+        // nadie, y ademas fundia dos noticias que piden al usuario cosas OPUESTAS.
+        // Es el hermano del `2 published` con una fallida, que ya costo una ronda.
+        //
+        // Se atraviesa el camino de verdad —dos publicaciones y un polling que lee
+        // del `gh` falso— y no se fabrican los `Published`: un test que los
+        // construyera a mano protegeria el cuerpo de `refresh_summary` y dejaria el
+        // enganche desnudo, que es el defecto numero 2 de este proyecto.
+        let Some((repo_a, _bare_a)) = scratch_repo_with_remote("e2e-two-approved-a") else {
+            return;
+        };
+        let Some((repo_b, _bare_b)) = scratch_repo_with_remote("e2e-two-approved-b") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews();
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-approved"));
+        let mut a = publishing_app_with_two(
+            &base,
+            ("RM-9", &repo_a, "feat/rm-9"),
+            ("RM-12", &repo_b, "feat/rm-9"),
+            gh,
+        );
+        signal_done(a.state(), "%88001");
+        signal_done(a.state(), "%88002");
+        a.drive_continuous();
+        // SONDA DE CONTROL: las dos publicadas de verdad, o el polling de abajo no
+        // tendria nada que leer.
+        assert!(a.store.is_published("RM-9"), "sonda: {}", a.status);
+        assert!(a.store.is_published("RM-12"), "sonda: {}", a.status);
+        a.poll_reviews_every(Duration::from_millis(0));
+
+        // LOS DOS REVIEWS EN EL MISMO CICLO: los dos APRUEBAN.
+        assert!(a.poll_reviews(), "el periodo esta a cero");
+        assert!(
+            a.store.is_approved("RM-9") && a.store.is_approved("RM-12"),
+            "sonda de control: las dos tienen que quedar aprobadas, o el agregado \
+             de abajo no mide el caso: {}",
+            a.status
+        );
+
+        // 1. NO DICE "blocked". Es lo que miente.
+        assert!(
+            !a.status.contains("blocked"),
+            "una aprobacion no bloquea a nadie: {}",
+            a.status
+        );
+        // 2. Y SI dice lo que pasó, con su recuento y sus claves.
+        assert!(a.status.contains("2 approved"), "{}", a.status);
+        assert!(a.status.contains("RM-9"), "{}", a.status);
+        assert!(a.status.contains("RM-12"), "{}", a.status);
+        // 3. Y CABE en la barra.
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{}: {}",
+            a.status.chars().count(),
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo_a.parent().unwrap_or(&repo_a));
+        let _ = std::fs::remove_dir_all(repo_b.parent().unwrap_or(&repo_b));
+    }
+
+    #[test]
+    fn a_hung_gh_never_freezes_the_board_for_a_minute() {
+        // EL DEFECTO M3, MEDIDO CON UN RELOJ. El tope de `gh` eran los 60 s de
+        // `pr create` para TODAS las invocaciones, y el bucle del polling es
+        // SECUENCIAL: con las 6 stories del limite por proyecto serian hasta 6
+        // minutos de TUI muerta, sin que el usuario hubiera pedido nada.
+        //
+        // Leer los reviews es una lectura que no deja nada a medias y que se
+        // reintenta sola cada minuto, asi que tiene su propio tope, mas corto
+        // (`GH_REVIEWS_TIMEOUT`). Aqui se mide que el corte OCURRE y cuanto tarda.
+        //
+        // El `gh` falso duerme con `exec`: sin el, `kill` mataria al `sh` padre y
+        // el nieto dormido mantendria la tuberia abierta — el caso ya MEDIDO en
+        // `Gh::run`, que hacia que `run` tardara el sleep entero.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-hangs") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews();
+        // El tope del `Gh` ACOTA al de produccion: con 400 ms se mide el corte sin
+        // esperar los 8 s de verdad. Lo que se prueba es que el corte existe y que
+        // vuelve dentro del tope, no el valor de la constante.
+        let gh = crate::github::Gh::at(fake_gh_script("gh-review-hangs"))
+            .with_timeout(Duration::from_millis(400));
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        signal_done(a.state(), "%88001");
+        a.drive_continuous();
+        assert!(a.store.is_published("RM-9"), "sonda: publicada: {}", a.status);
+        a.poll_reviews_every(Duration::from_millis(0));
+
+        // LA PANTALLA DICE ALGO ANTES DE BLOQUEAR. Es lo que `main.rs` dibuja: sin
+        // esto la interfaz se queda muerta sin explicacion, y esta operacion ocurre
+        // SIN que el usuario haya pedido nada.
+        let pending = a.poll_pending().expect("hay una story que pollear");
+        assert!(
+            pending.contains("checking reviews"),
+            "el aviso tiene que decir que se esta esperando: {}",
+            pending
+        );
+        assert!(
+            pending.contains("1 story"),
+            "y cuantas, en singular: {}",
+            pending
+        );
+        assert!(
+            pending.chars().count() <= STATUS_COLS,
+            "{}: {}",
+            pending.chars().count(),
+            pending
+        );
+
+        // Y AHORA EL RELOJ.
+        let t0 = std::time::Instant::now();
+        assert!(a.poll_reviews(), "el periodo esta a cero");
+        let waited = t0.elapsed();
+        // Se compara con el tope de ESTE `Gh` y con holgura, no con un numero
+        // suelto: lo que se mide es que el corte lo decide el tope y no el `sleep`
+        // de 30 s del falso. MEDIDO con esta version: 0,401 s con el tope de 400 ms,
+        // y 8,014 s con el de produccion (`GH_REVIEWS_TIMEOUT`) cuando se quita el
+        // acotamiento del test. Con el tope viejo, el de `pr create`, habrian sido
+        // 60 s POR STORY.
+        assert!(
+            waited < Duration::from_secs(5),
+            "un gh colgado no puede congelar la TUI: {:?}",
+            waited
+        );
+        assert!(
+            waited >= Duration::from_millis(400),
+            "sonda de control: si volviera antes del tope, el falso no se estaria \
+             colgando y este test no mediria el corte: {:?}",
+            waited
+        );
+
+        // Y LA TARJETA NO SE MUEVE: un polling que no pudo leer no decide nada.
+        assert_eq!(
+            a.cards_in(0, Col::Waiting),
+            1,
+            "sin lectura no hay movimiento: {}",
+            a.status
+        );
+        assert_eq!(a.store.last_review("RM-9"), None, "ni marca de agua");
+        // Y en Jira no se escribio nada por este ciclo.
+        let posts = comments(&seen).len();
+        assert_eq!(posts, 1, "solo el de la publicacion: {:?}", comments(&seen));
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_review_read_gets_a_shorter_leash_than_the_publish() {
+        // LA SONDA DE CONTROL DE ARRIBA, y lo que hace que el tope corto no sea
+        // solo un numero escrito: son DOS topes distintos y el de la lectura es el
+        // corto. Sin esto, `GH_REVIEWS_TIMEOUT` podria valer lo mismo que
+        // `GH_TIMEOUT` y el test del reloj pasaria igual —mide que corta, no CON
+        // QUE tope—, que es justo el defecto que M3 senala.
+        assert!(
+            crate::github::reviews_timeout() < crate::github::publish_timeout(),
+            "la lectura de reviews, que se reintenta sola cada minuto y corre en un \
+             bucle secuencial, no puede llevar el tope de una escritura que sube la \
+             rama: {:?} vs {:?}",
+            crate::github::reviews_timeout(),
+            crate::github::publish_timeout()
         );
     }
 

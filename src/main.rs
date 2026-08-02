@@ -372,6 +372,17 @@ fn run<B: Backend>(
         // Se llama en cada vuelta y no cada `REFRESH` a proposito: quien decide
         // si toca es el reloj de `App`, que es donde vive el estado que lo
         // implementa. Colgarlo del `if` de arriba ataria los dos periodos.
+        //
+        // SE DIBUJA ANTES DE BLOQUEAR, igual que la recarga y el arranque de
+        // arriba, y aqui CON MAS MOTIVO: aquellas las pidio el usuario con una
+        // tecla y esta ocurre sola. Un `gh` lento congela el bucle de eventos —ni
+        // `q` responde— y sin este aviso la interfaz parecia colgada sin decir por
+        // que. El texto lo pone `App::poll_pending`, que es quien sabe si hay algo
+        // que pollear; si no lo hay, no se dibuja de mas.
+        if let Some(msg) = app.poll_pending() {
+            app.status = msg;
+            term.draw(|f| ui::draw(f, &app))?;
+        }
         app.poll_reviews();
 
         if app.should_quit {
