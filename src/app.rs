@@ -510,12 +510,25 @@ const REVIEW_BUDGET: Duration = Duration::from_secs(45);
 /// Porque el presupuesto real da 5 lecturas por ciclo (45 s / 9 s del peor caso
 /// por story) y el cupo tiene que ser lo bastante pequeño para que un pico de
 /// aprobadas no se coma el turno de las que esperan: con 1, las que esperan se
-/// llevan 4 de cada 5 lecturas en el peor caso, y con 2 esperando —el escenario
-/// medido— entran LAS DOS en dos ciclos. El coste es el retardo de un
-/// `DISMISSED`: con N aprobadas se mira una por ciclo, o sea como mucho N ciclos
-/// = N minutos. MEDIDO con 19 aprobadas y la que pierde la aprobacion EN EL PEOR
-/// SITIO del orden: 19 ciclos, o sea la cota exacta. Ver
+/// llevan 4 de cada 5 lecturas, y con 2 esperando —el escenario medido— entran
+/// LAS DOS en dos ciclos. El coste es el retardo de un `DISMISSED`: con N
+/// aprobadas se mira una por ciclo, o sea como mucho N ciclos = N minutos. MEDIDO
+/// con 19 aprobadas y la que pierde la aprobacion EN EL PEOR SITIO del orden: 19
+/// ciclos, o sea la cota exacta. Ver
 /// `an_approved_story_still_gets_looked_at_in_the_background`.
+///
+/// # Y ESA COTA LA GARANTIZA LA RESERVA, no el cupo
+///
+/// El cupo dice cuantas aprobadas se miran COMO MUCHO; quien garantiza que se
+/// mire ALGUNA es la reserva de tiempo que la cola de las que esperan le deja al
+/// segundo plano (ver `QUOTA_SHARE_DIVISOR` y `poll_reviews`). Un cupo sin
+/// reserva es un techo sin suelo: con mas stories esperando veredicto que
+/// lecturas caben en un ciclo, la primera cola agotaba el presupuesto entero y al
+/// segundo plano no le llegaba NINGUNA — con lo que el retardo del `DISMISSED` no
+/// era N ciclos sino INFINITO, y el "4 de cada 5" de arriba solo describia el
+/// caso en que la cola principal no llenaba el ciclo. MEDIDO con 20 esperando y 5
+/// aprobadas: 60 ciclos, 450 lecturas, CERO al segundo plano. Ver
+/// `the_background_queue_keeps_its_turn_when_the_waiting_queue_is_full`.
 ///
 /// El cupo se cuenta ADEMAS contra el presupuesto de tiempo, no en vez de el: es
 /// el tope del CICLO el que garantiza que no se pase de su periodo, y dos topes
@@ -530,6 +543,15 @@ const APPROVED_QUOTA: usize = 1;
 /// de `REVIEW_BUDGET` entre los 9 s del peor caso por story (1 s de `is_usable`
 /// mas los 8 s del tope de `gh`). O sea que `APPROVED_QUOTA / 5` del tiempo es lo
 /// que se le aparta a las aprobadas, y las que esperan corren contra el resto.
+///
+/// Esa aritmetica esta ATADA POR UN TEST
+/// (`the_quota_share_divisor_is_the_reads_that_fit_in_a_cycle`) y no solo escrita
+/// aqui: dos de los tres operandos viven en OTROS modulos —el tope de reviews de
+/// `github.rs` y el de `is_usable` de `worktree.rs`— asi que quien los cambie no
+/// pasa por este fichero, y sin el test el divisor mentiria en silencio. Leerlos
+/// desde produccion para calcularlo se descarto: `github.rs` es el unico que
+/// habla de `gh`, y cruzar esa frontera por una division es peor que duplicar el
+/// numero cuando la duplicacion queda atada.
 ///
 /// Se reserva TIEMPO y no un numero de lecturas porque el tiempo es la moneda en
 /// la que el corte real esta escrito: asi la reserva vale igual con el
@@ -12765,6 +12787,47 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             per_story * 6 <= REVIEW_POLL,
             "y 6 —el limite de 3 tareas × 2 proyectos— tiene que caber: {:?}",
             per_story * 6
+        );
+    }
+
+    #[test]
+    fn the_quota_share_divisor_is_the_reads_that_fit_in_a_cycle() {
+        // `QUOTA_SHARE_DIVISOR` CODIFICA A MANO una aritmetica de otras tres
+        // constantes —`REVIEW_BUDGET` entre el peor caso por story, que son
+        // `usable_timeout` mas `reviews_timeout`— y DOS DE ELLAS VIVEN EN OTROS
+        // MODULOS. Sin esto, subir el tope de `gh` a 14 s o bajar el presupuesto a
+        // 30 s dejaria el divisor MINTIENDO EN SILENCIO: la reserva del segundo
+        // plano seguiria calculandose como si cupieran 5 lecturas por ciclo cuando
+        // ya no caben, y el reparto se desviaria sin que fallara nada.
+        //
+        // Se ata con un test —y no leyendo los topes desde `app.rs` en
+        // produccion— porque `github.rs` es el UNICO modulo que habla de `gh`:
+        // cruzar esa frontera por una division es peor que duplicar el numero, si
+        // la duplicacion queda atada. Los topes se leen por los accesos de solo
+        // test que YA existian, que no es lo mismo que abrirlos en produccion.
+        // Y esto falla DONDE ESTA EL ERROR —en la constante— y no tres capas mas
+        // abajo, en un reparto que sale torcido.
+        let per_story = crate::worktree::usable_timeout() + crate::github::reviews_timeout();
+        // La division se hace en la MISMA moneda que la reserva de `poll_reviews`:
+        // tiempo en `f64`, no lecturas enteras.
+        let reads = REVIEW_BUDGET.as_secs_f64() / per_story.as_secs_f64();
+        assert_eq!(
+            QUOTA_SHARE_DIVISOR, reads,
+            "el divisor ({}) tiene que ser las lecturas que caben en un ciclo: \
+             {:?} / {:?} = {}. Si has cambiado REVIEW_BUDGET, GH_REVIEWS_TIMEOUT \
+             o USABLE_TIMEOUT, actualiza el divisor Y su doc",
+            QUOTA_SHARE_DIVISOR, REVIEW_BUDGET, per_story, reads
+        );
+        // Y LA COTA QUE HACE FALTA PARA QUE LA RESERVA SIGNIFIQUE ALGO: con un
+        // divisor por debajo del cupo, la reserva se llevaria el presupuesto
+        // ENTERO y la exclusion cambiaria de lado —las que esperan veredicto sin
+        // turno—, que es el mismo defecto al reves.
+        assert!(
+            QUOTA_SHARE_DIVISOR > APPROVED_QUOTA as f64,
+            "la reserva del segundo plano ({} de {}) no puede ser el presupuesto \
+             entero: dejaria sin turno a las que esperan veredicto",
+            APPROVED_QUOTA,
+            QUOTA_SHARE_DIVISOR
         );
     }
 
