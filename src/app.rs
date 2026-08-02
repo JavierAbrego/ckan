@@ -2499,30 +2499,54 @@ impl App {
                 // arranque SALIO BIEN: en el camino de error la story sigue
                 // esperando exactamente lo que el review pidio.
                 //
-                // PERO SOLO PARA LA POBLACION QUE DESCRIBE. Ese razonamiento vale
-                // para quien vuelve a desarrollo —tipicamente tras un
-                // `CHANGES_REQUESTED`— porque ahi HAY trabajo nuevo que va a
-                // sustituir al Pull Request. NO vale para quien pulsa `s` porque
-                // ckan le acaba de ofrecer esa tecla al perder el worktree
-                // (`polling_stopped_summary`): ahi no hay PR que sustituir —solo faltaba un
-                // directorio— y `published` es LA PUERTA DE ENTRADA AL POLLING, asi
-                // que retirarla no lo "reanuda": lo hace dejar de existir para esa
-                // story. MEDIDO pulsando `s` por el camino real: `worktree created`
-                // en la barra, worktree en disco, y CERO lecturas de review cinco
-                // ciclos despues, con la tarjeta sin ninguna marca — o sea peor que
-                // antes, porque hasta el rastro durable que decia la verdad se
-                // habia perdido. Una regla correcta aplicada a la poblacion
-                // equivocada es el mismo defecto al reves.
+                // PERO LAS DOS RETIRADAS SON DE LA MISMA POBLACION, Y NO DE
+                // TODAS. Ese razonamiento vale para quien vuelve a desarrollo
+                // —tipicamente tras un `CHANGES_REQUESTED`— porque ahi HAY trabajo
+                // nuevo que va a sustituir al Pull Request: el review viejo deja
+                // de describir donde esta la story y el PR deja de ser el que hay.
+                // NO vale para quien pulsa `s` porque ckan le acaba de ofrecer esa
+                // tecla al perder el worktree (`polling_stopped_summary`): ahi no
+                // hay PR que sustituir ni review que invalidar —solo faltaba un
+                // directorio— asi que lo unico que ha dejado de ser cierto es el
+                // aviso, y lo unico que se retira es el aviso.
+                //
+                // `published` es LA PUERTA DE ENTRADA AL POLLING, asi que retirarla
+                // no lo "reanuda": lo hace dejar de existir para esa story. MEDIDO
+                // pulsando `s` por el camino real: `worktree created` en la barra,
+                // worktree en disco, y CERO lecturas de review cinco ciclos
+                // despues, con la tarjeta sin ninguna marca — o sea peor que antes,
+                // porque hasta el rastro durable que decia la verdad se habia
+                // perdido.
+                //
+                // Y la marca de agua es la otra mitad del mismo defecto: dejar
+                // `published` pero llevarse `reviews` conserva la puerta y pierde
+                // HASTA DONDE SE LEYO, asi que el ciclo siguiente vuelve a leer el
+                // MISMO review y a ACTUAR sobre el. MEDIDO pulsando `s` contra un
+                // Jira que registra los cuerpos, sobre una story parada con un
+                // `CHANGES_REQUESTED` ya procesado: antes 2 comentarios y 2
+                // transiciones, despues del ciclo siguiente 3 y 3, y el cuerpo del
+                // tercero IDENTICO al segundo. Es justo el defecto que
+                // `set_published` documenta haber cerrado, reabierto por la puerta
+                // nueva — y cae sobre la escritura que la ayuda llama irreversible,
+                // porque una transicion de Jira deja una entrada permanente en el
+                // Jira REAL del usuario cada vez que sigue la instruccion que ckan
+                // le dio. Una regla correcta aplicada a la poblacion equivocada es
+                // el mismo defecto al reves.
                 //
                 // Las dos poblaciones se distinguen con `pr_effect`, que es la
                 // MISMA funcion con la que la confirmacion lo anuncio: si aqui se
                 // decidiera con una regla propia, el cuadro podria prometer una
-                // cosa y esto hacer otra. Y se lee ANTES de `clear_reviews`, que se
-                // lleva el flag del que sale.
-                if pr_effect(&self.store, &s.story_key) != PrEffect::Resumed {
+                // cosa y esto hacer otra. Se lee ANTES de tocar nada, porque
+                // `clear_reviews` se lleva el flag del que sale.
+                if pr_effect(&self.store, &s.story_key) == PrEffect::Resumed {
+                    // Lo unico que dejo de ser cierto: no habia directorio desde el
+                    // que preguntar, y ahora lo hay. El veredicto y la marca de
+                    // agua siguen describiendo el mismo PR, que sigue abierto.
+                    self.store.clear_polling_stopped(&s.story_key);
+                } else {
                     self.store.clear_published(&s.story_key);
+                    self.store.clear_reviews(&s.story_key);
                 }
-                self.store.clear_reviews(&s.story_key);
                 // Y AL DISCO. `assignments.save` de arriba guarda el registro, que
                 // es otro fichero: sin esto la retirada vivia solo en memoria.
                 // MEDIDO ejecutando el binario: tras `s`, la tarjeta se pintaba
@@ -10057,6 +10081,9 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
         // Y AHORA SE PULSA `s`, POR EL CAMINO REAL.
         let shown = press_s(&mut a);
+        // Lo que la tarjeta dice JUSTO DESPUES DE LA TECLA, antes de que ningun
+        // ciclo haya podido arreglarlo por su cuenta.
+        let stopped_right_after_key = a.store.polling_stopped("RM-9");
         kill_session(&session);
 
         // SONDAS DE CONTROL: antes de nada el polling FUNCIONABA y con el `gh`
@@ -10101,7 +10128,19 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "no hay trabajo nuevo que sustituya al PR: solo faltaba un directorio: {}",
             a.status
         );
-        // 3. Y EL POLLING VUELVE, MEDIDO POR EL EFECTO: hay invocaciones nuevas a
+        // 3. LA MARCA SE RETIRA CON LA TECLA, no en el ciclo siguiente. El
+        //    polling la retira solo en cuanto ve el worktree, pero eso tarda hasta
+        //    60 s, y en ese hueco la tarjeta seguiria diciendo `⚑ polling stopped`
+        //    sobre un worktree que ckan ACABA de rehacer, justo despues de que el
+        //    usuario siguiera su instruccion. Un aviso que miente es peor que
+        //    ningun aviso. Se mide ANTES de `poll_reviews` a proposito: medirlo
+        //    despues es medir al polling, no a la tecla.
+        assert!(
+            !stopped_right_after_key,
+            "la tecla tiene que retirar el aviso, sin esperar al ciclo: {}",
+            a.status
+        );
+        // 4. Y EL POLLING VUELVE, MEDIDO POR EL EFECTO: hay invocaciones nuevas a
         //    `gh`. Mirar el campo no vale — el campo se puede limpiar sin que la
         //    puerta de entrada se reabra, que es exactamente lo que pasaba.
         assert!(a.poll_reviews(), "el ciclo de despues de la tecla");
@@ -10110,8 +10149,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "seguir la instruccion tiene que devolver el polling: {:?}",
             gh_log(&repo)
         );
-        // 4. Y LA MARCA SE RETIRA, en memoria y EN DISCO: al reabrir ckan la
-        //    tarjeta no puede seguir diciendo `⚑ polling stopped`.
+        // 5. Y SIGUE RETIRADA, en memoria y EN DISCO: al reabrir ckan la tarjeta
+        //    no puede seguir diciendo `⚑ polling stopped`.
         assert!(!a.store.polling_stopped("RM-9"), "en memoria");
         assert!(
             !Store::load(a.state()).polling_stopped("RM-9"),
@@ -10119,6 +10158,193 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    /// Lo que hay que medir dos veces: una pulsando `s` y otra sin pulsarlo.
+    ///
+    /// Se recogen los cuatro numeros en un struct en vez de devolver una tupla
+    /// suelta porque la sonda de control compara CADA UNO con el suyo, y con
+    /// cuatro `usize` en fila un cambio de orden pasaria desapercibido.
+    #[derive(Debug, PartialEq)]
+    struct JiraWrites {
+        comments: usize,
+        transitions: usize,
+    }
+
+    /// Monta la story parada CON UN `CHANGES_REQUESTED` YA PROCESADO, pulsa `s` o
+    /// no segun se le diga, y devuelve lo que Jira recibio antes y despues del
+    /// ciclo siguiente.
+    ///
+    /// Los dos brazos comparten montaje A PROPOSITO: la sonda de control tiene que
+    /// diferenciarse en UNA sola cosa —la tecla— o no probaria que el extra lo
+    /// causa `s` en vez del fixture.
+    fn writes_after_maybe_pressing_s(name: &str, press: bool) -> Option<(JiraWrites, JiraWrites)> {
+        let (pane_id, session) = disposable_pane(name)?;
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let Some((mut a, worktree, repo)) =
+            published_with_a_sibling_worktree(&base, name, "gh-review-changes")
+        else {
+            kill_session(&session);
+            return None;
+        };
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: pane_id.clone(),
+                worktree_path: worktree.to_string_lossy().into_owned(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+
+        // 1. EL REVIEW SE PROCESA DE VERDAD: `r1` pide cambios, ckan comenta y
+        //    mueve la tarjeta, y la marca de agua queda en `r1`.
+        a.poll_reviews();
+        // La tarjeta se ha MOVIDO a `In Progress` —eso es lo que hace un
+        // `CHANGES_REQUESTED`— y la seleccion va por columna, asi que hay que
+        // volver a apuntarla o `start_selected` diria "no story selected" y el
+        // test mediria un `s` que nunca ocurrio. Es el usuario poniendo el cursor
+        // encima antes de pulsar, no un atajo: la tecla se sigue pulsando entera.
+        a.select_story("RM-9");
+        // 2. SE BORRA EL WORKTREE y el polling se para: esta es la poblacion a la
+        //    que ckan le ofrece la tecla.
+        let deleted = std::fs::remove_dir_all(&worktree).is_ok();
+        a.poll_reviews();
+        let stopped = a.store.polling_stopped("RM-9");
+        let watermark_before = a.store.last_review("RM-9").map(|s| s.to_string());
+        let before = JiraWrites {
+            comments: comments(&seen).len(),
+            transitions: transitions_posted(&seen),
+        };
+
+        // 3. LA TECLA, o no. Lo unico que separa los dos brazos.
+        let effect = if press {
+            press_s(&mut a).map(|s| s.pr_effect)
+        } else {
+            // El brazo de control tiene que restaurar el worktree por su cuenta:
+            // sin worktree usable no hay ciclo siguiente que pueda comentar, y la
+            // sonda mediria 0 pase lo que pase — que es justo la trampa que
+            // invalida una prueba negativa. Es lo mismo que hace `s` por dentro,
+            // y con el `prune` delante por lo mismo: un `rm -rf` deja el worktree
+            // REGISTRADO y `worktree add` se niega sobre una ruta que git cree
+            // suya (MEDIDO: la sonda de arriba lo cazo en rojo).
+            let git = |args: &[&str]| {
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .output();
+            };
+            git(&["worktree", "prune"]);
+            git(&[
+                "worktree",
+                "add",
+                "-q",
+                &worktree.to_string_lossy(),
+                "feat/rm-9",
+            ]);
+            None
+        };
+
+        // 4. EL CICLO SIGUIENTE. `gh-review-changes` sigue contestando el MISMO
+        //    `r1`: con la marca de agua puesta no hay nada nuevo que leer, y sin
+        //    ella se vuelve a comentar y a mover.
+        a.poll_reviews();
+        let after = JiraWrites {
+            comments: comments(&seen).len(),
+            transitions: transitions_posted(&seen),
+        };
+        let usable = crate::worktree::is_usable(&worktree);
+        let status = a.status.clone();
+
+        kill_session(&session);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+
+        // Las sondas de montaje se afirman DESPUES de limpiar, por lo mismo que en
+        // los demas tests con tmux: una asercion roja aqui dejaria la sesion
+        // colgada en la maquina del usuario.
+        assert!(deleted, "el worktree lo creo el test y tiene que poder borrarlo");
+        assert!(stopped, "sonda: parado antes de la tecla: {}", status);
+        assert_eq!(
+            watermark_before.as_deref(),
+            Some("r1"),
+            "sonda: el review tiene que estar PROCESADO antes de nada, o no habria \
+             marca de agua que perder: {}",
+            status
+        );
+        assert!(
+            before.comments > 0 && before.transitions > 0,
+            "sonda: el ciclo del review tiene que haber escrito en Jira: {:?}",
+            before
+        );
+        assert!(
+            usable,
+            "sonda: sin worktree usable el ciclo siguiente no pregunta nada y la \
+             prueba mediria 0 pase lo que pase: {}",
+            status
+        );
+        if press {
+            assert_eq!(
+                effect,
+                Some(PrEffect::Resumed),
+                "sonda: la tecla tiene que caer sobre la poblacion que se reanuda"
+            );
+        }
+        Some((before, after))
+    }
+
+    #[test]
+    fn pressing_s_on_a_stopped_story_never_rewrites_the_review_in_jira() {
+        // EL BLOQUEANTE DE ESTA RONDA, MEDIDO POR EL EFECTO. `run_start` ya no
+        // hacia `clear_published` sobre esta poblacion —eso se arreglo— pero
+        // seguia llamando a `clear_reviews` INCONDICIONALMENTE, y `clear_reviews`
+        // se lleva la MARCA DE AGUA. O sea que la story conservaba la puerta de
+        // entrada al polling y perdia HASTA DONDE SE LEYO: el ciclo siguiente
+        // volvia a leer el MISMO review y a ACTUAR sobre el.
+        //
+        // MEDIDO pulsando `s` por el camino real contra el servidor que registra
+        // los cuerpos: antes 2 comentarios y 2 transiciones, despues del ciclo
+        // siguiente 3 y 3, con el cuerpo del tercero IDENTICO al segundo. Es el
+        // defecto que `set_published` documenta haber cerrado, reabierto por la
+        // puerta nueva — y cae sobre la escritura que la propia ayuda llama
+        // irreversible: una transicion deja una entrada PERMANENTE en el Jira real
+        // del usuario, cada vez que sigue la instruccion que ckan le dio.
+        //
+        // SE CUENTAN LOS POST A JIRA y no `last_review`: mirar el campo pasaba con
+        // el defecto delante —`is_published` seguia en `true`— y no veia nada. El
+        // mejor test es el que falla en el EFECTO aunque los textos esten
+        // correctos.
+        let Some((before, after)) =
+            writes_after_maybe_pressing_s("s-no-rewrite", true)
+        else {
+            return;
+        };
+        assert_eq!(
+            after, before,
+            "seguir la instruccion de ckan no puede volver a comentar ni a mover la \
+             tarjeta por un review que YA se proceso"
+        );
+    }
+
+    #[test]
+    fn without_the_key_the_same_story_writes_nothing_extra_either() {
+        // LA SONDA DE CONTROL del test de arriba: mismo montaje, mismo review ya
+        // procesado, mismo worktree restaurado, y NO se pulsa `s`. Si esto tambien
+        // escribiera de mas, el extra seria del fixture —un `gh` que inventa un
+        // review nuevo cada ciclo, un servidor que cuenta mal— y el test de arriba
+        // no estaria midiendo la tecla.
+        //
+        // Una prueba negativa necesita una sonda de control.
+        let Some((before, after)) =
+            writes_after_maybe_pressing_s("s-control", false)
+        else {
+            return;
+        };
+        assert_eq!(
+            after, before,
+            "sin tocar nada, un review ya procesado no se vuelve a escribir: es la \
+             idempotencia que ya existia y con la que se compara la tecla"
+        );
     }
 
     #[test]

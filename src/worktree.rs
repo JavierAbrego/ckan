@@ -12,11 +12,19 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Prefijo de la rama. Mismo valor por defecto que `wt` (`WT_BRANCH_PREFIX`),
 /// para que las ramas que crea ckan sean indistinguibles de las que ya hay.
 const BRANCH_PREFIX: &str = "feat";
+
+/// El tope de `is_usable`. Un segundo: la pregunta es LOCAL —git mirando un
+/// `.git` en disco— asi que en el caso sano vuelve en milisegundos, y lo que el
+/// tope protege es el caso enfermo, un disco de red colgado. Se multiplica por
+/// el numero de stories publicadas, que es la otra razon para que sea corto:
+/// `stories_awaiting_review` las recorre en serie.
+const USABLE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// SUPUESTO FRAGIL, aislado aqui: si `origin/HEAD` no esta configurado (pasa en
 /// repos clonados con git antiguo o creados a mano, y esta MEDIDO en
@@ -200,14 +208,44 @@ pub fn branch_preview(repo: &Path, path: &Path, nominal: &str) -> String {
 ///
 /// Un fallo de git —no esta instalado— devuelve `false`: sin git no hay worktree
 /// utilizable, que es exactamente lo que esta funcion contesta.
+///
+/// # CON TOPE DE TIEMPO, al reves que el resto del modulo
+///
+/// Es la UNICA llamada a git que corre dentro del polling, y encima sobre la
+/// ruta que MAS probable es que este colgada: uno de los huecos que esta funcion
+/// existe para detectar es un DISCO DE RED DESMONTADO, y ahi un `stat` puede
+/// bloquearse indefinidamente. Con `output()` —lo que hace el resto del modulo,
+/// que corre siempre bajo una accion del usuario— eso congela la TUI entera, y
+/// la guia lo dice: una llamada a un proceso externo sin timeout cuelga la
+/// interfaz. Es la misma regla que ya aplica `github.rs` a `gh`.
+///
+/// Que sea deliberadamente distinta de `run`/`status_ok` es el motivo de que
+/// tenga runner propio y no se cambien aquellas: las demas llamadas se disparan
+/// con una tecla y el usuario sabe que esta esperando algo suyo.
 pub fn is_usable(path: &Path) -> bool {
+    is_usable_within(path, USABLE_TIMEOUT)
+}
+
+/// `is_usable` con el tope suelto, que es la funcion de verdad.
+///
+/// El tope es un parametro y no una constante leida aqui dentro para que el test
+/// pueda medir ESTA MISMA funcion —la que corre en produccion— con un tope corto
+/// en vez de tener que esperar el segundo real o, peor, medir el runner por
+/// separado y dejar sin cubrir el cable entre los dos: con el tope cableado
+/// aqui, quitarselo a `is_usable` no rompia ningun test. MEDIDO como mutacion
+/// superviviente antes de partirla en dos.
+fn is_usable_within(path: &Path, limit: Duration) -> bool {
     if !path.is_dir() {
         return false;
     }
     // `-C <ruta>` y no `--git-dir`: lo que se pregunta es si git, ENTRANDO ahi,
     // encuentra un repositorio. Un codigo distinto de cero es la RESPUESTA "no",
-    // no un fallo, y por eso se mira el estado en vez de usar `run`.
-    status_ok(path, &["rev-parse", "--git-dir"]).unwrap_or(false)
+    // no un fallo, y por eso se mira el estado y no la salida.
+    //
+    // Agotar el tope tambien es "no usable", y es la respuesta correcta: un
+    // worktree del que git no consigue decir nada en un segundo no es un sitio
+    // desde el que preguntarle a `gh` por un review.
+    status_within(path, &["rev-parse", "--git-dir"], limit).unwrap_or(false)
 }
 
 /// Crea el worktree de una story, o devuelve el que ya hubiera.
@@ -728,6 +766,58 @@ fn status_ok(repo: &Path, args: &[&str]) -> Result<bool, WorktreeError> {
             source: e.to_string(),
         })?;
     Ok(out.status.success())
+}
+
+/// Como `status_ok` pero con TOPE DE TIEMPO: agotarlo es `TimedOut`, no un
+/// bloqueo. Ver `is_usable`, que es quien lo necesita y por que.
+///
+/// Las tuberias se anulan (`Stdio::null()`) en vez de capturarse, y eso es lo
+/// que hace seguro sondear sin drenar: `github.rs` necesita un hilo por tuberia
+/// porque LEE la salida —y midio que a 64 KB el hijo se bloquea escribiendo y el
+/// tope no protege—, pero aqui la salida no se usa para nada, asi que sin
+/// tuberia no hay nada que se pueda llenar. Lo que se mira es el codigo, que es
+/// justo lo que `status_ok` promete.
+///
+/// El sondeo es a mano porque la stdlib no trae `wait_timeout` y no se anaden
+/// dependencias, igual que en `github.rs`. Y al agotarse se MATA y se recoge con
+/// `wait`, que es lo que evita dejar un zombi.
+fn status_within(repo: &Path, args: &[&str], limit: Duration) -> Result<bool, WorktreeError> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| WorktreeError::GitMissing {
+            source: e.to_string(),
+        })?;
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            // Sigue vivo: o queda tiempo y se sondea otra vez, o se acabo.
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(WorktreeError::GitMissing {
+                        source: format!("git {} timed out", args.join(" ")),
+                    });
+                }
+                // 20 ms: no se nota —el polling corre cada 60 s— y no gasta el
+                // procesador dando vueltas. Es el mismo criterio que el sondeo de
+                // `github.rs`.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                return Err(WorktreeError::GitMissing {
+                    source: e.to_string(),
+                })
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1450,6 +1540,177 @@ mod tests {
             let _ = Command::new("git").arg("-C").arg(&repo).args(&args).output();
         }
         assert_eq!(base_branch(&repo), "trunk");
+    }
+
+    #[test]
+    fn a_git_that_hangs_does_not_hang_the_interface() {
+        // EL TOPE DE `is_usable`, MEDIDO. La ruta que se le pregunta puede estar en
+        // un disco de red colgado —es uno de los huecos que la funcion existe para
+        // detectar— y ahi `output()` espera SIN LIMITE con la TUI congelada: el
+        // bucle de eventos no vuelve hasta que el refresco termina.
+        //
+        // SE MIDE `is_usable_within`, QUE ES LA FUNCION DE PRODUCCION, y no el
+        // runner por separado: con el tope cableado dentro de `is_usable`, una
+        // mutacion que se lo quitaba —volver a `status_ok`— no rompia nada, porque
+        // el unico test del tope llamaba al runner directamente y no pasaba por el
+        // cable entre los dos. MEDIDO como mutacion superviviente. El tope se pasa
+        // suelto solo para no alargar la suite un segundo por vuelta.
+        //
+        // Y SE CUELGA A GIT DE VERDAD, sin `git` falso en el `PATH`: la suite corre
+        // en HILOS del mismo proceso y tocar el entorno lo verian todos los tests a
+        // la vez. La forma es un `include.path` del config que apunta a un FIFO que
+        // nadie abre para escribir: git lo lee al arrancar —antes de contestar
+        // `rev-parse`— y se queda ahi. MEDIDO: `timeout 5 git rev-parse --git-dir`
+        // devuelve 124.
+        //
+        // Se prefiere a un disco de red o a un FUSE colgado, que es el escenario
+        // real: montar uno dejaria un punto de montaje colgado en la maquina del
+        // usuario si el test muriera a mitad, y un test que puede dejar basura es
+        // peor que ninguno. El FIFO se va con el directorio.
+        let repo = scratch_repo("wt-hang");
+        let fifo = repo.join(".git").join("hangcfg");
+        if !make_fifo(&fifo) {
+            // Sin FIFO no hay forma de colgar a git aqui, y un test que no puede
+            // medir lo que dice no afirma nada: se sale en vez de pasar en falso.
+            return;
+        }
+        let cfg = repo.join(".git").join("config");
+        let Ok(sane_config) = std::fs::read_to_string(&cfg) else {
+            return;
+        };
+        let hung_config = format!("{}[include]\n\tpath = {}\n", sane_config, fifo.display());
+        if std::fs::write(&cfg, hung_config).is_err() {
+            return;
+        }
+        // SONDA DE QUE EL MONTAJE CUELGA DE VERDAD: sin esto, un `include` que git
+        // ignorase haria que la funcion contestara enseguida y el test pasaria sin
+        // haber medido ningun tope. Es la trampa del fixture, que ya ha caido seis
+        // veces.
+        let limit = Duration::from_millis(300);
+        let t = Instant::now();
+        let hung = is_usable_within(&repo, limit);
+        let took = t.elapsed();
+
+        // 1. VUELVE, y no se queda esperando a git. El margen es generoso a
+        //    proposito: lo que seria un fallo es colgarse para siempre, no tardar
+        //    unos milisegundos mas en el sondeo.
+        assert!(
+            took < Duration::from_secs(5),
+            "un git colgado tiene que cortarse por el tope, no esperarle: {:?}",
+            took
+        );
+        // 2. SONDA DE QUE EL MONTAJE COLGABA: si git hubiera contestado enseguida,
+        //    esto habria vuelto antes del tope y el test estaria midiendo un git
+        //    sano, o sea nada. Es la trampa del fixture: un test que no puede
+        //    fallar no mide.
+        assert!(
+            took >= limit,
+            "sonda: el git de este repo tiene que estar COLGADO, o el tope no se \
+             estaria midiendo: {:?}",
+            took
+        );
+        // 3. Y AGOTAR EL TOPE ES `false`, no `true`: un worktree del que git no
+        //    consigue decir nada no es un sitio desde el que preguntarle a `gh` por
+        //    un review. Contestar que si mandaria al polling a gastar un proceso
+        //    contra la ruta colgada, que es justo lo que esto evita.
+        assert!(
+            !hung,
+            "el tope agotado no puede pasar por worktree usable"
+        );
+
+        // 4. Y EL CABLE: `is_usable`, que es la que llama el polling, tiene que
+        //    heredar el tope. Lo de arriba mide `is_usable_within` con un tope
+        //    corto; si `is_usable` no pasara por ella —volviendo a `status_ok`, la
+        //    mutacion que probe— se colgaria igual y lo de arriba seguiria verde.
+        //
+        //    SE MIDE EN OTRO HILO, y no llamandola aqui, porque el fallo de esta
+        //    afirmacion es COLGARSE: llamada en linea, la version rota no llega
+        //    nunca a la asercion y el test se queda pendiente para siempre en vez
+        //    de ponerse rojo. MEDIDO al probar la mutacion —el `cargo test` no
+        //    volvio y dejo dos `git rev-parse` colgados—, que es exactamente el
+        //    sintoma que el tope evita en la TUI. Un test que se cuelga es peor que
+        //    uno que falla, asi que el hilo se SUELTA y lo que se afirma es si
+        //    contesto a tiempo.
+        //
+        //    El margen sobre `USABLE_TIMEOUT` es para no depender del reloj de la
+        //    maquina: lo que se afirma es que VUELVE, no cuanto tarda.
+        let repo_for_thread = repo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(is_usable(&repo_for_thread));
+        });
+        let answered = rx.recv_timeout(USABLE_TIMEOUT * 5);
+        // Y EL CEBO SE SUELTA ANTES DE AFIRMAR NADA. Si esta asercion se pusiera
+        // roja —o sea, si `is_usable` NO tuviera tope— su `git` seguiria bloqueado
+        // en el FIFO, sobreviviria al proceso de test y acabaria reparentado a
+        // `init` en la maquina del usuario. MEDIDO probando la mutacion: quedaban
+        // `git rev-parse` huerfanos que hubo que matar a mano.
+        //
+        // SE DESBLOQUEA ABRIENDO EL OTRO EXTREMO DEL FIFO, y no borrandolo: un
+        // lector ya bloqueado en el `open` retiene el inodo, asi que `remove_file`
+        // no le llega —MEDIDO: el huerfano seguia ahi—. Abriendo para escribir, el
+        // `open` del lector completa, lee vacio y termina.
+        //
+        // Y ESA APERTURA VA EN OTRO HILO QUE SE SUELTA, que es la otra mitad: un
+        // `open` de escritura sobre un FIFO se bloquea hasta que haya lector, asi
+        // que en el caso VERDE —donde el tope ya mato a git y no queda lector— el
+        // que se quedaria colgado seria el test. MEDIDO: con la apertura en linea
+        // el `cargo test` no volvia. Soltando el hilo, el caso verde no espera a
+        // nadie y el rojo desbloquea a su git.
+        //
+        // Una prueba que puede dejar basura no se deja al azar del resultado, y
+        // por eso esto va ANTES del `assert` y no despues.
+        let fifo_for_thread = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fifo_for_thread);
+        });
+        // Un respiro para que ese hilo llegue al `open` antes de retirar el FIFO:
+        // si se borrase primero, el lector bloqueado seguiria con su inodo y este
+        // hilo abriria una ruta que ya no existe.
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = std::fs::remove_file(&fifo);
+        let _ = std::fs::write(&cfg, sane_config);
+        assert_eq!(
+            answered.ok(),
+            Some(false),
+            "`is_usable` tiene que heredar el tope de `is_usable_within` y contestar \
+             que no es usable; si no contesta, el polling se cuelga con la TUI \
+             congelada"
+        );
+
+        // 5. SONDA DE CONTROL: LA MISMA funcion sobre un repo sano contesta que si
+        //    y vuelve enseguida. Sin esto, un `is_usable` que devolviera `false`
+        //    siempre pasaria todo lo de arriba.
+        let sane = scratch_repo("wt-hang-control");
+        let t = Instant::now();
+        let ok = is_usable_within(&sane, limit);
+        let took_sane = t.elapsed();
+        assert!(ok, "sonda: un repo sano tiene que ser usable");
+        assert!(
+            took_sane < limit,
+            "sonda: y sin esperar al tope: {:?}",
+            took_sane
+        );
+        assert!(
+            is_usable(&sane),
+            "sonda: y por la funcion publica tambien, o el cable de arriba pasaria \
+             con un `is_usable` que dijera que no siempre"
+        );
+    }
+
+    /// Un FIFO en esa ruta, o `false` si el sistema no deja crearlo.
+    ///
+    /// Se hace con `mkfifo` y no con una llamada a libc porque no se anaden
+    /// dependencias y la stdlib no lo trae. Que falle no es un error del producto,
+    /// asi que se devuelve el hecho en vez de entrar en panico: quien llama decide.
+    fn make_fifo(path: &Path) -> bool {
+        Command::new("mkfifo")
+            .arg(path)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     }
 
     #[test]

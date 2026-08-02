@@ -1417,10 +1417,12 @@ const JIRA_HELP: &str = "\
    stops the polling; publishing again replaces them with
    the pull request you just opened. The one exception is a
    story whose polling already stopped: there s keeps the
-   pull request and puts the polling back, because nothing
-   is going to replace that PR — only a directory was
-   missing. The confirmation says which of the two you are
-   about to do before you accept.
+   pull request AND the review it already read, and puts the
+   polling back, because nothing is going to replace that PR
+   — only a directory was missing, so nothing that was true
+   about the review stopped being true. The confirmation
+   says which of the two you are about to do before you
+   accept.
 
    The WORKTREE is the one thing the polling cannot do
    without: gh is asked from inside it. Remove it — or
@@ -1811,6 +1813,11 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
                 Style::default().fg(Color::Yellow),
             ),
         ])),
+        // "kept" es literal y tiene que seguir siendolo: esta poblacion no pierde
+        // el PR, ni el veredicto, ni la marca de agua — solo faltaba un
+        // directorio. Si algun dia este camino volviera a retirar el rastro del
+        // review, esta linea prometeria de mas y habria que decirlo aqui: una
+        // instruccion que promete de mas es una instruccion que no funciona.
         crate::app::PrEffect::Resumed => lines.push(Line::from(vec![
             label("pull request"),
             value("kept, and ckan starts watching it again".to_string()),
