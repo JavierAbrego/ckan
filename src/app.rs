@@ -1399,6 +1399,15 @@ impl App {
         // El presupuesto ENTERO vuelve para el segundo plano: lo que se le reservo
         // es justo lo que puede gastar ahora, y su propio cupo es lo que le impide
         // pasarse.
+        //
+        // Y NO ES REDUNDANTE, aunque lo parezca por estar justo antes de un `if`
+        // que vuelve a leer el campo: `review_budget` es un CAMPO y no una local,
+        // asi que sin esto la reserva del ciclo SIGUIENTE se calcularia sobre un
+        // presupuesto ya recortado y el recorte se compondria consigo mismo.
+        // VERIFICADO borrando esta linea: la suite entera seguia verde, y el
+        // reparto por ciclo pasaba de [5,5,5,5,5,5,5,5] a [4,3,2,2,1,1,1,1]. Lo
+        // ata `the_reserved_budget_is_restored_and_does_not_decay_cycle_after_
+        // cycle`, que es quien mantiene vivo este invariante.
         self.review_budget = full_budget;
         if cursor != self.store.review_cursor {
             self.store.review_cursor = cursor;
@@ -12830,6 +12839,133 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             on_waiting,
             on_background
         );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_reserved_budget_is_restored_and_does_not_decay_cycle_after_cycle() {
+        // UN CAMPO QUE SE RECORTA Y SE RESTAURA DECAE SI ALGUIEN QUITA LA
+        // RESTAURACION, y hay que atarlo con un test PORQUE PARECE REDUNDANTE:
+        // `self.review_budget = full_budget;` esta justo antes de un `if` que
+        // vuelve a leer el campo, asi que se lee como una asignacion que sobra.
+        //
+        // No sobra. `review_budget` es un CAMPO y no una variable local: sin
+        // restaurarlo, la reserva del ciclo siguiente se calcula sobre un
+        // presupuesto YA recortado y el recorte se compone consigo mismo ciclo tras
+        // ciclo. VERIFICADO borrando esa linea: la suite entera seguia en verde,
+        // 494 passed / 0 failed. Con el presupuesto real y `APPROVED_QUOTA / 3` de
+        // reserva, lo que el usuario acaba teniendo es:
+        //
+        //   ciclo 1: 45 s     ciclo 4: 13,3 s     ciclo 8: 1,2 s
+        //
+        // o sea un ciclo de reviews que se apaga solo, en silencio, cuanto mas
+        // lleva ckan abierto — que es la clase "degrada con el uso" que ya costo
+        // una ronda con las aprobadas.
+        //
+        // SE MIDE EL EFECTO Y NO EL CAMPO: lo que se compara es CUANTAS STORIES SE
+        // PREGUNTAN en el primer ciclo y en el ultimo. Un test que leyera
+        // `review_budget` fijaria la implementacion; este falla con cualquier
+        // version que deje el presupuesto encogiendose, y por eso ata la clase.
+        //
+        // Y CON EL RELOJ, no con `review_cut`: el corte por numero SUSTITUYE al
+        // presupuesto de tiempo, asi que un test que lo usara mediria justo el
+        // mecanismo que no decae. Es la razon por la que la mutacion sobrevivia a
+        // los 494.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-budget-decay") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let path = repo.to_string_lossy().into_owned();
+        // Un `gh` que SE CUELGA: asi cada lectura cuesta su tope entero y el
+        // presupuesto de tiempo es quien decide cuantas caben, que es lo que hay
+        // que medir. Con un `gh` rapido cabrian todas siempre y el decaimiento no
+        // se veria hasta ser brutal.
+        let per_read = Duration::from_millis(100);
+        let gh =
+            crate::github::Gh::at(fake_gh_script("gh-review-always-hangs")).with_timeout(per_read);
+        let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
+        a.poll_reviews_every(Duration::from_millis(0));
+
+        // MAS STORIES QUE LECTURAS CABEN, para que el corte muerda en TODOS los
+        // ciclos: si en algun ciclo sobrara presupuesto, ese ciclo leeria todas y
+        // el decaimiento quedaria tapado.
+        let waiting = 40usize;
+        for i in 0..waiting {
+            a.store.set_published(
+                &format!("RM-{}", 900 + i),
+                &path,
+                &format!("feat/wait-{}", i),
+            );
+        }
+        // Y UNA APROBADA, que es la CONDICION DE LA RESERVA: sin trabajo de
+        // segundo plano no se reserva nada, no se recorta nada, y no hay nada que
+        // restaurar. Sin esta story el test no puede fallar ni con la linea
+        // borrada — seria un test que no mide.
+        let approved_key = "RM-100";
+        a.store.set_published(approved_key, &path, "feat/settled-0");
+        a.store.set_approved(approved_key);
+
+        // El presupuesto por RELOJ, con sitio para varias lecturas: tiene que
+        // quedar margen para que el decaimiento se note ANTES de llegar a cero.
+        let budget = per_read * 6;
+        a.review_budget_of(budget);
+
+        // Se cuentan las lecturas DE CADA CICLO por separado, contra el log.
+        let cycles = 8usize;
+        let mut per_cycle = Vec::new();
+        let mut before = 0usize;
+        for c in 1..=cycles {
+            assert!(a.poll_reviews(), "el ciclo {} corre", c);
+            let now = review_reads(&repo);
+            per_cycle.push(now - before);
+            before = now;
+        }
+
+        // SONDA DE CONTROL 1: el primer ciclo leyo VARIAS. Si leyera una sola, el
+        // assert de abajo pasaria por un presupuesto ya minimo en vez de por la
+        // restauracion, y el test mediria el cuadro mas vacio.
+        assert!(
+            per_cycle[0] >= 2,
+            "sonda: el primer ciclo tiene que leer varias para que el decaimiento \
+             se pueda ver: {:?}",
+            per_cycle
+        );
+        // SONDA DE CONTROL 2: SE ESTA CORTANDO. Si cupieran las 40, el presupuesto
+        // no estaria mordiendo y su decaimiento no cambiaria ningun recuento.
+        assert!(
+            per_cycle[0] < waiting,
+            "sonda: el presupuesto tiene que cortar para que esto mida algo: {:?}",
+            per_cycle
+        );
+        // LO QUE SE MIDE: EL ULTIMO CICLO LEE LO MISMO QUE EL PRIMERO. Con la
+        // restauracion borrada, el presupuesto del ciclo 8 es una fraccion del del
+        // ciclo 1 y este recuento se desploma.
+        let first = per_cycle[0];
+        let last = per_cycle[cycles - 1];
+        assert!(
+            last >= first,
+            "el presupuesto decae ciclo a ciclo: {} lecturas en el primero y {} en \
+             el ultimo — reparto {:?}. Si has quitado la restauracion de \
+             `review_budget` en `poll_reviews`, NO era redundante: el campo se \
+             recorta sobre si mismo",
+            first,
+            last,
+            per_cycle
+        );
+        // Y NINGUN CICLO SE QUEDA POR DEBAJO DEL PRIMERO, no solo el ultimo: el
+        // decaimiento es monotono, asi que mirar solo los extremos dejaria pasar
+        // una version que se hundiera en medio y se recuperara.
+        for (i, n) in per_cycle.iter().enumerate() {
+            assert!(
+                *n >= first,
+                "el ciclo {} leyo {} contra las {} del primero — reparto {:?}",
+                i + 1,
+                n,
+                first,
+                per_cycle
+            );
+        }
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
