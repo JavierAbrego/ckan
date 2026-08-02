@@ -1782,15 +1782,6 @@ fn plural_attachments(n: usize) -> &'static str {
 /// Se mide en COLUMNAS (`Span::width`, la misma unidad con la que ratatui pinta)
 /// y no en bytes ni en caracteres: un summary con acentos o con CJK descuadraria
 /// las otras dos cuentas.
-/// El mismo recorte, para que `app.rs` pueda comprobar que su copia
-/// (`app::clip_cols`) coincide con esta. Solo tests: produccion no cruza esta
-/// frontera —`app.rs` no depende de `ui.rs`—, y es justo por eso por lo que la
-/// duplicacion necesita quedar atada. Ver `app::tests::the_two_column_clips_agree`.
-#[cfg(test)]
-pub(crate) fn clip_value_for_test(text: &str, budget: usize) -> String {
-    clip_value(text, budget)
-}
-
 fn clip_value(text: &str, budget: usize) -> String {
     if Span::raw(text).width() <= budget {
         return text.to_string();
@@ -1809,6 +1800,15 @@ fn clip_value(text: &str, budget: usize) -> String {
     }
     out.push('…');
     out
+}
+
+/// El mismo recorte, para que `app.rs` pueda comprobar que su copia
+/// (`app::clip_cols`) coincide con esta. Solo tests: produccion no cruza esta
+/// frontera —`app.rs` no depende de `ui.rs`—, y es justo por eso por lo que la
+/// duplicacion necesita quedar atada. Ver `app::tests::the_two_column_clips_agree`.
+#[cfg(test)]
+pub(crate) fn clip_value_for_test(text: &str, budget: usize) -> String {
+    clip_value(text, budget)
 }
 
 /// Confirmacion del arranque de una story.
