@@ -2313,8 +2313,6 @@ mod tests {
             evil
         );
         assert!(dir.join(&safe).exists(), "{} -> {} no se escribio", evil, safe);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2391,8 +2389,6 @@ mod tests {
         assert_ne!(second, safe);
         assert!(second.len() <= 255, "{} bytes con sufijo", second.len());
         assert!(std::fs::write(root.join(&second), b"real").is_ok(), "{}", second);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2635,7 +2631,7 @@ mod tests {
             token: crate::config::Secret::new("t"),
         };
         let client = JiraClient::new(&cfg);
-        let out = fetch_attachments(&client, &root, &story());
+        let out = fetch_attachments(&client, root, &story());
 
         assert!(out.is_empty(), "{:?}", out);
         assert!(out.saved.is_empty());
@@ -2644,7 +2640,7 @@ mod tests {
         assert!(!root.join(ATTACHMENTS_DIR).exists(), "se creo {}", ATTACHMENTS_DIR);
         assert!(!root.join(".ckan").exists(), "se creo .ckan");
         // Y el worktree queda EXACTAMENTE como estaba: ni un fichero suelto.
-        let left: Vec<_> = std::fs::read_dir(&root)
+        let left: Vec<_> = std::fs::read_dir(root)
             .into_iter()
             .flatten()
             .flatten()
@@ -2665,14 +2661,12 @@ mod tests {
             description: "",
             description_truncated: false,
         };
-        let _ = fetch_attachments(&client, &root, &probe);
+        let _ = fetch_attachments(&client, root, &probe);
         assert!(
             root.join(ATTACHMENTS_DIR).exists(),
             "la sonda no disparo: con un adjunto tendria que haberse creado {}",
             ATTACHMENTS_DIR
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

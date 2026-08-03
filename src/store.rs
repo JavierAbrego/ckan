@@ -1355,7 +1355,6 @@ mod tests {
             )],
             "el polling necesita el worktree y la rama, no solo la clave"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1626,7 +1625,6 @@ mod tests {
         // El cursor del reparto tampoco estaba: arranca por el principio, que es
         // exactamente lo que hacia antes de persistirse.
         assert_eq!(s.review_cursor, 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1707,7 +1705,5 @@ mod tests {
             old.approved_cursor, 0,
             "sin el campo, el segundo plano arranca por el principio"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
