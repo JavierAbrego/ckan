@@ -3201,6 +3201,10 @@ const PREPARE_CLOSING: &str = "Nothing is deployed. The session waits for you.";
 /// un despliegue—, que es la misma decision que toma el prompt (ver
 /// `orchestrator::NO_PR_URL`). Aqui el texto es mas corto porque la fila del cuadro
 /// tiene etiqueta y menos presupuesto que una linea del prompt.
+///
+/// MEDIDO: 41 columnas, para las 47 que deja la etiqueta a 80x24. Cabe entera, que
+/// es lo que hace falta: una explicacion cortada a media palabra se lee peor que
+/// ninguna.
 const PREPARE_NO_URL: &str = "not recorded — published by an older ckan";
 
 /// Confirmacion antes de PREPARAR el despliegue de una story.
@@ -3276,9 +3280,28 @@ fn draw_prepare_confirm(f: &mut Frame, area: Rect, p: &Prepare) {
             value(format!("{}  {}", p.story_key, p.summary)),
         ]),
         Line::from(vec![label("branch"), value(p.branch.clone())]),
+        // LA URL SE RECORTA POR EL MEDIO y no por el final, al reves que las demas
+        // filas etiquetadas de este cuadro y por lo mismo que la ruta: lo que
+        // IDENTIFICA un Pull Request esta AL FINAL (`…/pull/128` contra
+        // `…/pull/1280`), asi que un recorte por la cola dibujaria dos urls
+        // identicas — y es el dato que el usuario lee para saber QUE se despliega.
+        // MEDIDO a 80x24 con una url real del usuario: al presupuesto de 47
+        // columnas que deja la etiqueta, `clip_value` cortaba justo en `…/pull` y
+        // el numero desaparecia.
+        //
+        // La frase de "no consta" NO se recorta por el medio: no es un
+        // identificador, es una explicacion, y cortarla por el medio la haria
+        // ilegible. Por eso el brazo se elige con el `Option`, que es donde consta
+        // cual de las dos cosas es.
         Line::from(vec![
             label("pull request"),
-            Span::styled(clip_value(&url, budget), Style::default().fg(url_color)),
+            Span::styled(
+                match &p.pr_url {
+                    Some(_) => clip_middle(&url, budget),
+                    None => clip_value(&url, budget),
+                },
+                Style::default().fg(url_color),
+            ),
         ]),
         Line::from(vec![
             label("repo"),
@@ -5031,10 +5054,14 @@ mod tests {
             // polling parado: su longitud es el mismo supuesto fragil, y dejarla
             // fuera seria medir la instancia en vez de la clase.
             MERGED_MARK,
-            // Y la de la duda del merge, que es LA MAS ANCHA de las cinco (19
+            // Y la de la duda del merge, que es LA MAS ANCHA de las seis (19
             // columnas, 21 con el `⟳ `) o sea el peor caso vigente: quien anada una
             // palabra ahi es quien primero se sale.
             MERGE_UNCONFIRMED_MARK,
+            // Y la del despliegue preparado, que entra el dia que nace por la misma
+            // razon que las dos de arriba: su longitud es el mismo supuesto fragil.
+            // MEDIDO: 14 columnas, 16 con el `⟳ `, asi que no mueve el peor caso.
+            DEPLOY_READY_MARK,
         ] {
             let worst = format!("⟳ {}", mark);
             assert!(
@@ -7454,5 +7481,286 @@ mod tests {
                 name
             );
         }
+    }
+
+    // ---- T15: el cuadro de la preparacion del despliegue --------------------
+
+    /// La ruta REAL del prompt en la maquina del usuario, con SU clave larga.
+    ///
+    /// Medir con `deploy-RM-9.md` mediria el caso mas corto, que no es el que el
+    /// usuario tiene: sus proyectos son `PROJECT-1234` y su estado cuelga de
+    /// `~/.local/state`.
+    const REAL_PROMPT_PATH: &str = "/home/ubuntu/.local/state/ckan/deploy-PROJECT-1234.md";
+
+    fn prepare_mode(pr_url: Option<&str>) -> Prepare {
+        Prepare {
+            story_key: "PROJECT-1234".into(),
+            summary: "Arreglar el reproductor de audio en Safari".into(),
+            repo: std::path::PathBuf::from("/home/ubuntu/me/revolucionmusic.com"),
+            branch: "feat/project-1234".into(),
+            pr_url: pr_url.map(|s| s.to_string()),
+            prompt_path: std::path::PathBuf::from(REAL_PROMPT_PATH),
+        }
+    }
+
+    #[test]
+    fn the_prepare_confirmation_shows_the_prompt_path_at_80x24() {
+        // EL DATO QUE EL USUARIO PIDIO LEER, MEDIDO EN LA PANTALLA DIBUJADA: un
+        // texto que no se renderiza no existe, y el modelo puede llevar la ruta
+        // correcta con la pantalla sin ensenarla.
+        //
+        // A 80x24, que es el minimo declarado y donde ckan vive de verdad.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::PrepareConfirm(prepare_mode(Some(
+            "https://github.com/me/revolucionmusic.com/pull/128",
+        )));
+        let screen = render_board(&a, 80, 24);
+
+        // LA COLA DE LA RUTA, que es lo que distingue el prompt de una story del de
+        // otra (`…deploy-PROJECT-1234.md` contra `…deploy-PROJECT-12340.md`).
+        // `clip_middle` la conserva a proposito; un recorte por el final dibujaria
+        // dos rutas identicas.
+        assert!(
+            screen.contains("deploy-PROJECT-1234.md"),
+            "la cola de la ruta tiene que verse a 80x24:\n{}",
+            screen
+        );
+        // Y EL PRINCIPIO TAMBIEN, para que el usuario sepa que NO esta en su
+        // worktree —que es lo que `w` destruye—.
+        assert!(
+            screen.contains("/home/ubuntu"),
+            "y el principio de la ruta, para saber DONDE queda:\n{}",
+            screen
+        );
+        // LA FRASE QUE DICE QUE AQUI NO SE DESPLIEGA NADA, dibujada. Es lo que el
+        // usuario pidio poder leer antes de aceptar.
+        assert!(
+            screen.contains("Nothing is deployed"),
+            "el cuadro tiene que decir que no se despliega nada:\n{}",
+            screen
+        );
+        // Y NINGUNA PALABRA QUE AFIRME UN DESPLIEGUE.
+        assert!(
+            !screen.contains("Deploying") && !screen.contains("Deployed"),
+            "el cuadro no puede afirmar un despliegue:\n{}",
+            screen
+        );
+
+        // LA TECLA QUE EL CUADRO ANUNCIA ES LA QUE `main.rs` ACEPTA, extraida del
+        // dibujado y comparada con la FUENTE: lo que el usuario LEE contra lo que
+        // el binario HACE. Mismo par de fuentes independientes que en el cuadro de
+        // la limpieza.
+        let box_row = screen
+            .lines()
+            .find(|l| l.contains('\u{255a}'))
+            .expect("el pie del cuadro tiene que estar dibujado");
+        let announced = box_row
+            .split_once('[')
+            .and_then(|(_, r)| r.split_once(']'))
+            .map(|(k, _)| k.to_string())
+            .unwrap_or_else(|| panic!("el cuadro no anuncia ninguna tecla:\n[{}]", box_row));
+        assert_eq!(announced.chars().count(), 1, "[{}]", box_row);
+        let arm = include_str!("main.rs")
+            .split("Mode::PrepareConfirm(p) => match k.code {")
+            .nth(1)
+            .and_then(|s| s.split("_ =>").next())
+            .expect("el brazo `PrepareConfirm` tiene que existir en main.rs");
+        assert!(
+            arm.contains(&format!("KeyCode::Char('{}')", announced)),
+            "el CUADRO anuncia `{}` y `main.rs` NO la acepta:\ncuadro: [{}]\nmain.rs:{}",
+            announced,
+            box_row,
+            arm
+        );
+        // SONDA DE CONTROL: una tecla que el brazo NO ata tiene que fallarlo.
+        assert!(
+            !arm.contains("KeyCode::Char('z')"),
+            "esta sonda demuestra que la comprobacion de arriba puede fallar:\n{}",
+            arm
+        );
+        // Y NO SE ACEPTA CON LA TECLA QUE LO ABRE: con `p` aqui, `pp` de una
+        // tecleada prepararia sin pintar un solo frame.
+        assert!(
+            !arm.contains("KeyCode::Char('p')"),
+            "`p` ABRE el cuadro; aceptarlo con ella no confirma nada:\n{}",
+            arm
+        );
+    }
+
+    #[test]
+    fn the_prepare_confirmation_says_when_the_url_is_not_recorded() {
+        // LA FILA DE LA URL NO DESAPARECE cuando no consta: un cuadro al que le
+        // falta una fila se lee como completo, y el usuario no sabria que el prompt
+        // sale sin ese dato. Se mide EN LA PANTALLA.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::PrepareConfirm(prepare_mode(None));
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains("pull request"),
+            "la fila del Pull Request sigue estando:\n{}",
+            screen
+        );
+        assert!(
+            screen.contains("not recorded"),
+            "y DICE que la url no consta:\n{}",
+            screen
+        );
+        // Y NO SE INVENTA NINGUNA.
+        assert!(
+            !screen.contains("http"),
+            "no puede aparecer ninguna url inventada:\n{}",
+            screen
+        );
+
+        // SONDA DE CONTROL: con la url puesta SI se dibuja, y ya no dice que falta.
+        // Sin ella, un cuadro que nunca pintara la url pasaria lo de arriba.
+        a.mode = crate::app::Mode::PrepareConfirm(prepare_mode(Some(
+            "https://github.com/me/revolucionmusic.com/pull/128",
+        )));
+        let with = render_board(&a, 80, 24);
+        assert!(
+            with.contains("pull/128"),
+            "sonda: con url puesta, el cuadro la ensena:\n{}",
+            with
+        );
+        assert!(
+            !with.contains("not recorded"),
+            "y no puede decir ademas que no consta:\n{}",
+            with
+        );
+    }
+
+    #[test]
+    fn the_number_of_the_pull_request_survives_the_clip_at_80x24() {
+        // EL DEFECTO QUE ESTE TEST CIERRA, medido dibujando: la fila de la url se
+        // recortaba por el FINAL como las demas filas etiquetadas, y con una url
+        // real del usuario el corte caia justo en `…/pull` — el NUMERO desaparecia.
+        //
+        // Y ese numero es lo unico que distingue un Pull Request de otro. Con dos
+        // urls del mismo repo, el cuadro dibujaba EXACTAMENTE lo mismo para las dos,
+        // que es justo lo que el usuario lee para saber QUE se va a desplegar.
+        let mut a = board_with_assigned_pane("%260", true);
+        let long = "https://github.com/revoluciontech/revolucionmusic.com/pull/128";
+        a.mode = crate::app::Mode::PrepareConfirm(prepare_mode(Some(long)));
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains("pull/128"),
+            "el numero del Pull Request tiene que verse a 80x24:\n{}",
+            screen
+        );
+
+        // SONDA DE CONTROL: DOS urls que solo se diferencian AL FINAL tienen que
+        // dibujarse DISTINTAS. Sin esto, un recorte que conservara solo la cabeza
+        // pasaria la comprobacion de arriba si la cabeza casualmente la contuviera.
+        let other = "https://github.com/revoluciontech/revolucionmusic.com/pull/1280";
+        a.mode = crate::app::Mode::PrepareConfirm(prepare_mode(Some(other)));
+        let second = render_board(&a, 80, 24);
+        assert!(
+            second.contains("pull/1280"),
+            "y la otra tambien:\n{}",
+            second
+        );
+        assert_ne!(
+            screen, second,
+            "dos Pull Requests distintos no pueden dibujarse igual: es el dato que \
+             decide si el usuario acepta"
+        );
+    }
+
+    #[test]
+    fn the_prepare_bar_announces_the_key_the_box_announces() {
+        // DOS TEXTOS DEL MISMO BINARIO NO PUEDEN CONTRADECIRSE SOBRE EL MISMO
+        // FLUJO: el pie del cuadro y la barra salen de LA MISMA constante, y esto
+        // lo ata leyendo la PANTALLA. Con dos literales iguales escritos aparte,
+        // cambiar la tecla en un sitio dejaba al otro anunciando la vieja.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.status = "ready".into();
+        a.mode = crate::app::Mode::PrepareConfirm(prepare_mode(Some("https://x/pull/1")));
+        let bar = drawn_status_bar(&a);
+        assert!(
+            bar.contains("[y] prepare"),
+            "la barra tiene que anunciar la misma tecla que el cuadro:\n[{}]",
+            bar
+        );
+        // Y NO el `[esc] cancel` generico, que escondia la unica tecla que importa.
+        assert!(
+            !bar.contains("[esc] cancel"),
+            "la confirmacion tiene su propia linea:\n[{}]",
+            bar
+        );
+        // Y LA LINEA COMPUESTA CABE. Es la sonda de que se lee la PANTALLA.
+        assert!(
+            columns(bar.trim_end()) <= DRAWN_STATUS_COLS,
+            "la barra mide {} columnas para las {} que hay:\n[{}]",
+            columns(bar.trim_end()),
+            DRAWN_STATUS_COLS,
+            bar
+        );
+    }
+
+    #[test]
+    fn no_row_of_the_prepare_box_is_lost_at_80x24() {
+        // UN DESCARTE SILENCIOSO TAMBIEN CUENTA EN EL DIBUJADO: el `Paragraph` del
+        // cuadro no hace scroll, asi que lo que no cabe desaparece SIN MARCA. Aqui
+        // se mide con los datos MAS LARGOS que el cuadro puede recibir —clave larga,
+        // summary largo, url larga, rutas reales— que es el caso que empuja filas
+        // fuera.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::PrepareConfirm(Prepare {
+            story_key: "PROJECT-1234".into(),
+            summary: "Arreglar el reproductor de audio en Safari y en el iPad viejo".into(),
+            repo: std::path::PathBuf::from("/home/ubuntu/work/proyectos/revolucionmusic.com"),
+            branch: "feat/project-1234-reproductor-de-audio".into(),
+            pr_url: Some(
+                "https://github.com/revoluciontech/revolucionmusic.com/pull/12345".into(),
+            ),
+            prompt_path: std::path::PathBuf::from(REAL_PROMPT_PATH),
+        });
+        let screen = render_board(&a, 80, 24);
+        // LAS CUATRO ETIQUETAS Y LAS DOS FRASES, todas dibujadas. Si alguna se
+        // cayera por abajo, el aviso que dice que no se despliega nada seria justo
+        // lo que se pierde.
+        for needle in [
+            "story",
+            "branch",
+            "pull request",
+            "repo",
+            "writes the prompt to",
+            "Nothing is deployed",
+        ] {
+            assert!(
+                screen.contains(needle),
+                "la fila «{}» no se dibuja a 80x24 con los datos largos:\n{}",
+                needle,
+                screen
+            );
+        }
+        // Y NINGUNA fila del cuadro se pasa del interior: lo que no cabe a lo ancho
+        // tambien desaparece sin marca.
+        let widths: Vec<usize> = screen
+            .lines()
+            .filter(|l| l.contains('\u{2551}'))
+            .map(|l| {
+                l.chars()
+                    .skip_while(|c| *c != '\u{2551}')
+                    .skip(1)
+                    .take_while(|c| *c != '\u{2551}')
+                    .count()
+            })
+            .collect();
+        assert!(
+            !widths.is_empty(),
+            "el cuadro tiene que estar dibujado:\n{}",
+            screen
+        );
+        // Todas las filas del cuadro miden lo mismo: el interior. Si alguna midiera
+        // mas, se habria salido del marco.
+        let inner = widths.iter().copied().max().unwrap_or(0);
+        assert!(
+            widths.iter().all(|w| *w == inner),
+            "las filas del cuadro no miden todas el interior ({:?}):\n{}",
+            widths,
+            screen
+        );
     }
 }
