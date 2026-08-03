@@ -101,6 +101,23 @@ pub struct PublishedPr {
     /// acaba de imprimir— y no se vuelve a preguntar despues: sobre una story ya
     /// mergeada el pane lleva rato cerrado y `gh` costaria un proceso en el camino
     /// de una tecla.
+    ///
+    /// El `#[serde(default)]` es REDUNDANTE aqui y se queda como documentacion, no
+    /// como mecanismo: serde rellena solo los `Option` ausentes. MEDIDO con las
+    /// tres formas sobre `{"worktree_path":"/wt","branch":"feat/x"}` —el board
+    /// viejo— con serde de verdad:
+    ///
+    /// ```text
+    ///   Option + default   -> encaja
+    ///   Option sin default -> encaja
+    ///   String obligatorio -> NO encaja
+    /// ```
+    ///
+    /// O sea que lo que compra la compatibilidad es el `Option`, no el atributo.
+    /// Decirlo importa porque quien lo lea al reves creera que quitarlo rompe algo
+    /// —no lo hace— y, peor, que ponerlo salvaria un campo obligatorio: no lo
+    /// salva, `default` sobre un `String` daria la cadena VACIA, que es afirmar una
+    /// url que nadie escribio.
     #[serde(default)]
     pub url: Option<String>,
 }
@@ -1730,6 +1747,88 @@ mod tests {
         assert_eq!(
             st.published.get("RM-9").and_then(|p| p.url.as_deref()),
             Some("https://github.com/me/repo/pull/42")
+        );
+    }
+
+    #[test]
+    fn what_makes_the_old_board_fit_is_the_option_and_not_the_attribute() {
+        // LO QUE COMPRA LA COMPATIBILIDAD ES EL `Option`, y esto lo ata con serde de
+        // verdad sobre la entrada REAL del board viejo.
+        //
+        // Importa decirlo porque el doc-comment de `PublishedPr::url` lleva un
+        // `#[serde(default)]` que es REDUNDANTE, y quien lo lea al reves creera dos
+        // cosas falsas: que quitarlo rompe la compatibilidad (no la rompe) y —peor—
+        // que ponerlo salvaria un campo OBLIGATORIO. No lo salva de nada util:
+        // `default` sobre un `String` da la cadena VACIA, que es afirmar una url que
+        // nadie escribio, y este proyecto ya decidio que "no consta" y "vacia" son
+        // cosas distintas.
+        //
+        // Las tres formas se declaran AQUI, no se importan: lo que se mide es que
+        // serde se comporta como el comentario dice, no la definicion de `store.rs`.
+        let old = r#"{"worktree_path":"/wt","branch":"feat/rm-9"}"#;
+
+        #[derive(Deserialize)]
+        struct WithDefault {
+            #[allow(dead_code)]
+            branch: String,
+            #[serde(default)]
+            url: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct WithoutDefault {
+            #[allow(dead_code)]
+            branch: String,
+            url: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Mandatory {
+            #[allow(dead_code)]
+            branch: String,
+            #[allow(dead_code)]
+            url: String,
+        }
+
+        assert_eq!(
+            serde_json::from_str::<WithDefault>(old).map(|v| v.url).ok(),
+            Some(None),
+            "con `Option` y `default`, el board viejo encaja y la url queda en `None`"
+        );
+        assert_eq!(
+            serde_json::from_str::<WithoutDefault>(old).map(|v| v.url).ok(),
+            Some(None),
+            "y SIN el atributo TAMBIEN: serde rellena los `Option` ausentes solo, \
+             asi que el atributo es documentacion y no mecanismo"
+        );
+        // Y LA SONDA QUE HACE QUE ESTO MIDA ALGO: el campo OBLIGATORIO no encaja.
+        // Sin ella, las dos comprobaciones de arriba pasarian aunque serde aceptara
+        // cualquier cosa.
+        assert!(
+            serde_json::from_str::<Mandatory>(old).is_err(),
+            "un campo obligatorio NO puede encajar en el board viejo: es justo el \
+             coste que `Option` evita, y toda la entrada se habria descartado"
+        );
+
+        // Y EL PRECIO REAL de aquel camino, para que quede escrito: `published_compat`
+        // descarta ENTRADA A ENTRADA lo que no encaja, asi que con el campo
+        // obligatorio la story habria perdido su marca y su polling.
+        //
+        // El JSON lleva los campos que `Store` exige de verdad: uno recortado a
+        // `published` a secas NO LO PARSEA ckan —falla por `lane_names`— y el test
+        // estaria midiendo su propia sonda mal escrita en vez del producto. Con
+        // `board.json` esto ha caido nueve veces.
+        let raw = r#"{"lane_names":["","","","","","","","",""],"prompts":[],
+            "pane_lane":{},"notes":{},
+            "published":{"RM-9":{"branch":"feat/rm-9"}}}"#;
+        let st: Store = serde_json::from_str(raw).expect("el lector tolerante no se cae");
+        assert!(
+            st.published.is_empty(),
+            "sonda: una entrada que NO encaja si se descarta, que es lo que le habria \
+             pasado a todas con un campo obligatorio"
+        );
+        assert_eq!(
+            dropped_published_in(raw),
+            Dropped::Marks(1),
+            "y se CUENTA, para que alguien pueda decirlo"
         );
     }
 
