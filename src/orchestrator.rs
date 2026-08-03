@@ -5473,6 +5473,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pane_that_tmux_cannot_confirm_is_never_given_up_for_alive() {
+        // LA TERCERA POBLACION DE `pane_exists_on`, la que faltaba:
+        //
+        //     Some(true)  -> el pane esta vivo -> SE REUTILIZA
+        //     Some(false) -> el pane no esta   -> se abre uno nuevo
+        //     None        -> NO SE SABE        -> NO se reutiliza
+        //
+        // El comentario del brazo de reutilizacion declara la consecuencia: *"darlo
+        // por vivo dejaria al usuario mirando un pane que quiza no esta y creyendo
+        // que su despliegue esta listo"*. Nadie lo protegia: MEDIDO, cambiar el
+        // `== Some(true)` por `!= Some(false)` —que funde "no lo se" con "vivo"—
+        // dejaba la suite entera EN VERDE.
+        //
+        // *Un fallo de un comando externo no es un valor de negocio*: un `None` es
+        // que tmux NO CONTESTO, y eso no puede leerse como un si.
+        //
+        // # COMO SE FABRICA UN `None` DE VERDAD, Y QUE SE PUEDE AFIRMAR CON EL
+        //
+        // Con un socket INALCANZABLE: `tmux -L <que-no-existe> list-panes` sale con
+        // codigo distinto de cero y `tmux()` colapsa eso en `None`. NO vale un
+        // servidor vivo con un id inventado — `list-panes -a` LISTA TODOS y el id
+        // solo se compara en Rust, asi que sobre un servidor vivo la respuesta es
+        // siempre `Some(_)`: eso es la poblacion de al lado.
+        //
+        // Ese mismo socket inalcanzable hace fallar tambien al `split-window`
+        // —`pane_exists_on` y `split_pane_on` comparten el parametro `server`—, asi
+        // que por aqui NO se puede llegar a ver el pane nuevo: la preparacion acaba
+        // en `NoPane`. Y eso es EXACTAMENTE lo que hace medible el invariante, que
+        // es una afirmacion sobre lo que NO se hace:
+        //
+        //     ORIGINAL -> `Err(NoPane)`: no se pudo confirmar, no se reutiliza.
+        //     MUTANTE  -> `Ok(reused_pane: true)` con el id FANTASMA, y ni siquiera
+        //                 intenta abrir nada, porque vuelve ANTES del split.
+        //
+        // Las dos son distinguibles sin ambiguedad, que es lo que se mide abajo.
+        // La poblacion `Some(true)` —que SI reutiliza— la cubre
+        // `preparing_a_deployment_never_invokes_the_jenkins_skill`.
+        let scratch = crate::testtmp::Scratch::new("orch-deploy-unknown");
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(&repo).expect("el repo de mentira");
+        // La skill falsa es solo un fichero que EXISTE: lo unico que
+        // `prepare_deploy` hace legitimamente con esta ruta es `exists()`.
+        let skill = scratch.join("jenkins-skill");
+        std::fs::write(&skill, "").expect("la skill de mentira");
+        let state = crate::store::StateDir::at(scratch.join("state"));
+        let story = a_deploy(Some("https://github.com/me/repo/pull/42"), &repo);
+
+        // El socket que no existe. Lleva el pid para que no pueda colarse el de
+        // otro proceso, y NO se crea ningun servidor con el: el punto es que no
+        // haya nadie al otro lado. Al no existir, no hay nada que retirar despues.
+        let unreachable = format!("ckan-t15-unreachable-{}", std::process::id());
+        let ghost = "%9999";
+
+        // SONDA DE CONTROL DE LA POBLACION: lo que este test cree que mide tiene
+        // que ser cierto ANTES de medir nada. Si esto diera `Some(false)`, el test
+        // estaria andando la poblacion de al lado y no se enteraria.
+        assert_eq!(
+            tmux::pane_exists_on(Some(&unreachable), ghost),
+            None,
+            "sonda: un socket inalcanzable tiene que dar «no lo se» (`None`), no \
+             «no esta» (`Some(false)`) — si no, este test mide otra poblacion"
+        );
+
+        let out = prepare_deploy(
+            &state,
+            &story,
+            &skill,
+            Some(ghost),
+            Some((unreachable.as_str(), "w")),
+        );
+
+        // EL GATE: con un "no lo se" NO se reutiliza. Se comprueba por lo que la
+        // funcion DEVUELVE, que es lo unico que ve quien la llama.
+        match out {
+            Err(DeployError::NoPane { .. }) => {}
+            Ok(p) => panic!(
+                "con un `None` de tmux —«no lo se»— NO se puede dar el pane por vivo: \
+                 se devolvio `reused_pane: {}` sobre el pane «{}», que es justo dejar \
+                 al usuario mirando un pane que quiza no esta creyendo que su \
+                 despliegue esta listo",
+                p.reused_pane, p.pane_id
+            ),
+            Err(e) => panic!(
+                "el camino tenia que acabar en `NoPane` —el split tampoco alcanza ese \
+                 servidor—, y acabo en: {}",
+                e
+            ),
+        }
+    }
+
+    #[test]
     fn the_jenkins_script_is_not_invoked_on_any_of_the_failure_paths() {
         // LAS HERMANAS DE LA POBLACION: los caminos que FALLAN. Un disparo puesto
         // antes de una puerta que aborta no lo veria la sonda del camino feliz — y

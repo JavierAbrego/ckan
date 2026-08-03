@@ -19432,6 +19432,85 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn republishing_a_story_takes_the_deploy_pane_with_it() {
+        // EL INVARIANTE QUE `store::clear_published` DECLARA EN SU COMENTARIO, con
+        // su consecuencia escrita: *"Dejar el registro puesto haria que `p` diera
+        // por preparada una story cuyo prompt habla de OTRO despliegue."*
+        //
+        // Ese comentario no lo protegia nadie: MEDIDO, comentar la linea
+        // `self.deploy_panes.remove(story_key)` dejaba la suite entera EN VERDE.
+        // *Un invariante escrito en un comentario tiene que ser CIERTO* — y si el
+        // codigo depende de el, se ata con un test.
+        //
+        // # POR QUE EL PANE SE PREPARA DE VERDAD Y NO SE SIEMBRA A MANO
+        //
+        // Porque lo que se mide es que el rastro que deja LA PREPARACION lo retira
+        // LA REPUBLICACION. Un `set_deploy_pane` a mano mediria que un `HashMap`
+        // borra su clave, que ya lo sabemos; lo que puede romperse es la union de
+        // los dos caminos.
+        //
+        // # LO QUE SE COMPRUEBA DESPUES, Y POR QUE SON DOS COSAS
+        //
+        // `deploy_pane` es EL REGISTRO y `deploy_prepared` es LO QUE EL USUARIO VE.
+        // Se miran las dos porque el daño que el comentario describe esta en la
+        // segunda —`p` dando por preparada una story cuyo prompt es de otro PR— y
+        // la causa esta en la primera.
+        if !jenkins_skill_installed() {
+            // Sin la skill, `p` sale por `NoSkill` y no llegaria a registrar ningun
+            // pane: la sonda de control de abajo se caeria por el motivo
+            // equivocado. Fabricarla en el `$HOME` del usuario seria escribir en su
+            // configuracion.
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("clearpublished") else {
+            return;
+        };
+        let (mut a, _repo, scratch) = merged_story_ready_to_prepare(
+            "t15-clearpublished",
+            Some("https://github.com/me/repo/pull/42"),
+        );
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        assert!(press_p(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
+
+        // SONDA DE CONTROL: antes de republicar, el despliegue consta de verdad —el
+        // registro tiene el pane y la marca esta puesta—. Sin esto, un `None`
+        // despues no distinguiria "se limpio" de "nunca hubo nada que limpiar", que
+        // es como una prueba negativa se queda sin probar nada.
+        let prepared_pane = a
+            .store
+            .deploy_pane("RM-9")
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        assert!(
+            !prepared_pane.is_empty(),
+            "sonda: la preparacion tiene que dejar el pane en el registro: {}",
+            a.status
+        );
+        assert!(
+            a.deploy_prepared("RM-9"),
+            "sonda: y la story tiene que constar como PREPARADA antes de republicar: {}",
+            a.status
+        );
+
+        // LA REPUBLICACION: el PR que ese prompt describe ya no es el que hay.
+        a.store.clear_published("RM-9");
+
+        assert_eq!(
+            a.store.deploy_pane("RM-9"),
+            None,
+            "al retirar la marca de publicada, el registro del pane de despliegue se \
+             va con ella: su prompt habla de un Pull Request que ya no es el que hay"
+        );
+        assert!(
+            !a.deploy_prepared("RM-9"),
+            "y por eso `p` NO puede dar por preparada esa story: el prompt que \
+             quedaria en disco es el del despliegue ANTERIOR"
+        );
+        drop(srv);
+        drop(scratch);
+    }
+
+    #[test]
     fn the_deploy_mark_wins_over_merged_and_loses_to_a_blocked_session() {
         // EL ORDEN DE LA CADENA DE MARCAS, en la PANTALLA DIBUJADA.
         //
