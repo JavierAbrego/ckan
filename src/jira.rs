@@ -1269,9 +1269,39 @@ impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::T
     ) -> Result<bool, ureq::Error> {
         // ESTA es la mitad por la que entra el defecto medido: `TcpTransport`
         // hace un `read()` pelado, y un `read()` pelado NO reanuda solo.
+        //
+        // # Y EL BUCLE ESTA ACOTADO, que es lo que impide que este arreglo se
+        //   coma un tope
+        //
+        // El tope de lectura de `ureq` es el del SOCKET (`set_read_timeout`), o
+        // sea POR LLAMADA: cada `read()` que se reanuda arranca su cuenta otra
+        // vez. Un bucle infinito aqui convertiria `POLL_READ_TIMEOUT` en "3 s
+        // entre dos senales" en vez de "3 s en total", y bajo una tormenta de
+        // senales sostenida una peticion colgada no venceria NUNCA. Eso seria
+        // exactamente el defecto que este proyecto persigue —un tope que deja de
+        // sumar contra el periodo del ciclo— reintroducido por la puerta de
+        // atras, y encima por el codigo que venia a arreglar otra cosa.
+        //
+        // Asi que la reanudacion se acota con SU PROPIO reloj contra el mismo
+        // plazo que `ureq` acaba de calcular: se reanuda mientras quede plazo, y
+        // cuando se agota se devuelve el `Interrupted` tal cual para que la capa
+        // de arriba lo trate como lo que es —no se pudo leer— en vez de dar
+        // vueltas. En la practica NUNCA se llega aqui: un `EINTR` se reanuda al
+        // instante y la lectura sigue. Es la red de seguridad del caso
+        // patologico, no el camino normal.
+        let started = Instant::now();
+        let cap = timeout.not_zero();
         loop {
             match self.0.await_input(timeout) {
-                Err(e) if is_interrupted(&e) => continue,
+                Err(e) if is_interrupted(&e) => {
+                    // `None` es "sin plazo" en `ureq` (`not_zero`), y ahi la
+                    // unica cota es la del socket: se reanuda igual, porque el
+                    // socket sigue teniendo la suya.
+                    if cap.is_some_and(|c| started.elapsed() >= *c) {
+                        return Err(e);
+                    }
+                    continue;
+                }
                 other => return other,
             }
         }
