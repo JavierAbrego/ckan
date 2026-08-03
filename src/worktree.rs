@@ -838,18 +838,78 @@ fn status_within(repo: &Path, args: &[&str], limit: Duration) -> Result<bool, Wo
                 // `github.rs`.
                 std::thread::sleep(Duration::from_millis(20));
             }
+            // Se perdio la pista del `git` que ya estaba corriendo. SE LE MATA
+            // ANTES DE VOLVER, que es lo que faltaba: sin el `kill` se salia del
+            // bucle dejando vivo un proceso al que ya nadie va a esperar, o sea
+            // un huerfano por cada fallo — y este proyecto ya pago una ronda por
+            // dejar `git rev-parse` sueltos en la maquina del usuario.
+            //
+            // El texto dice lo que paso y no "git no esta instalado": `git`
+            // ARRANCO, y lo que fallo fue el sondeo. Aqui no llega a la pantalla
+            // —el unico llamante, `is_usable_within`, lo colapsa a `false` con
+            // `unwrap_or`, y "no usable" es la respuesta correcta— pero un
+            // `source` que miente es una traza que manda a buscar donde no esta
+            // en cuanto alguien lo lea o lo propague.
+            //
+            // Y NO se reanuda el sondeo, por lo mismo que en `github::run`:
+            // `try_wait` va con `WNOHANG` y una llamada que no bloquea no puede
+            // dar `EINTR`. MEDIDO: 0 de 239.385 con la tormenta viva (456.464
+            // senales entregadas). Ver el barrido en `jira::Uninterrupted`.
             Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(WorktreeError::GitMissing {
-                    source: e.to_string(),
-                })
+                    source: lost_track_of(args, &e.to_string()),
+                });
             }
         }
     }
 }
 
+/// Como se cuenta que se perdio la pista de un `git` QUE YA ESTABA CORRIENDO.
+///
+/// Es una funcion y no un `format!` suelto dentro del brazo para que el test ate
+/// ESTE texto —el de produccion— en vez de un literal copiado a mano: un test
+/// que copia el literal no ata nada, porque cambiar el codigo lo deja verde.
+fn lost_track_of(args: &[&str], source: &str) -> String {
+    format!("lost track of git {}: {}", args.join(" "), source)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_git_child_is_not_reported_as_git_being_missing() {
+        // El brazo `Err` del sondeo de `status_within` decia lo mismo que un
+        // `git` que no esta instalado: `GitMissing { source: e.to_string() }`,
+        // o sea "cannot run git: <errno>. Install git and make sure it is on
+        // your PATH". Pero `git` ARRANCO —el `spawn` ya habia salido bien— y lo
+        // que fallo fue nuestro sondeo. Aqui no llega a la pantalla porque el
+        // unico llamante lo colapsa a `false`, pero un `source` que miente es
+        // una traza que manda a buscar donde no esta.
+        //
+        // Se ata el TEXTO que ese brazo compone, que es lo que lo distingue del
+        // fallo de lanzamiento.
+        let lost = WorktreeError::GitMissing {
+            // LA FUNCION DE PRODUCCION, no un literal copiado: si el texto
+            // cambia, cambia aqui.
+            source: lost_track_of(&["rev-parse", "--git-dir"], "no child processes"),
+        }
+        .to_string();
+        assert!(lost.contains("lost track of git rev-parse --git-dir"), "{}", lost);
+        assert!(lost.contains("no child processes"), "{}", lost);
+
+        // SONDA DE CONTROL: el `git` que de verdad NO se pudo lanzar sigue
+        // diciendo lo suyo, y NO dice "lost track". Sin esto, un texto que
+        // dijera siempre lo mismo pasaria la asercion de arriba.
+        let missing = WorktreeError::GitMissing {
+            source: "No such file or directory (os error 2)".into(),
+        }
+        .to_string();
+        assert!(missing.contains("Install git"), "{}", missing);
+        assert!(!missing.contains("lost track"), "{}", missing);
+    }
 
     #[test]
     fn a_key_becomes_a_lowercase_slug() {

@@ -224,22 +224,48 @@ pub enum GhError {
     /// como "no hay reviews" seria dar por bueno lo que no consta, y el efecto
     /// seria callar un `CHANGES_REQUESTED` para siempre.
     BadReviews { detail: String },
+    /// Se perdio la pista de un `gh` que YA ESTABA CORRIENDO: el sondeo que
+    /// pregunta si termino fallo.
+    ///
+    /// Variante APARTE de `Missing`, y no un lujo. Mientras compartieron
+    /// variante, este caso le decia al usuario "Install the GitHub CLI and make
+    /// sure it is on your PATH" —o sea, le culpaba de no tener instalado el
+    /// programa QUE ACABABA DE LANZARSE y que en ese momento estaba vivo—. Un
+    /// nombre no puede mentir sobre lo que paso: `gh` esta, arranco, y lo que
+    /// fallo fue nuestro sondeo.
+    ///
+    /// Y su desenlace es el otro motivo, que pesa mas: es AMBIGUO como el de
+    /// `TimedOut`. Al perder la pista se le mata, pero puede que la operacion ya
+    /// hubiera llegado al servidor —un `pr create` que ya creo el PR—, asi que
+    /// afirmar "PR NOT created" seria afirmar lo que no consta. Por eso entra en
+    /// `pr_is_unconfirmed`, donde `Missing` no entraba: con la variante
+    /// compartida, este caso se reportaba como un PR que seguro no existe.
+    LostChild { what: String, source: String },
 }
 
 impl GhError {
     /// Si tras este error NO CONSTA si el Pull Request existe.
     ///
     /// Se decide con el error TIPADO y no mirando su texto, que es la regla de
-    /// este repo. Son los dos casos en que `gh` no dejo una respuesta que
-    /// interpretar: salio con 0 sin imprimir url (`NoUrl`) o no contesto a tiempo
-    /// (`TimedOut`). En los demas consta que no hay PR —`gh` fallo y lo explico—,
-    /// y afirmarlo es correcto.
+    /// este repo. Son los casos en que `gh` no dejo una respuesta que
+    /// interpretar: salio con 0 sin imprimir url (`NoUrl`), no contesto a tiempo
+    /// (`TimedOut`), o se perdio la pista del proceso que ya estaba corriendo
+    /// (`LostChild`). En los demas consta que no hay PR —`gh` fallo y lo
+    /// explico—, y afirmarlo es correcto.
     ///
     /// Existe porque quien redacta el aviso necesita saber QUE PUEDE AFIRMAR: en
-    /// estos dos desenlaces puede haber un PR huerfano en GitHub, y decir "PR NOT
+    /// estos desenlaces puede haber un PR huerfano en GitHub, y decir "PR NOT
     /// created" seria afirmar lo que el codigo no sabe.
+    ///
+    /// `LostChild` entra por lo mismo que los otros dos y es la mitad que
+    /// faltaba: el proceso ARRANCO, asi que su peticion pudo llegar a GitHub
+    /// antes de que dejaramos de poder preguntarle. Mientras caia en `Missing`
+    /// —que NO esta aqui— ese caso se reportaba como un PR que seguro no existe.
     pub fn pr_is_unconfirmed(&self) -> bool {
-        matches!(self, GhError::NoUrl { .. } | GhError::TimedOut { .. })
+        matches!(
+            self,
+            GhError::NoUrl { .. } | GhError::TimedOut { .. } | GhError::LostChild { .. }
+        )
     }
 
     /// Si este error NO se va a arreglar solo por reintentar.
@@ -330,6 +356,18 @@ impl std::fmt::Display for GhError {
                 f,
                 "gh {} did not answer in {}s and was stopped; it may have opened the PR anyway",
                 what, secs
+            ),
+            // Ni una palabra sobre instalar nada: `gh` ESTABA corriendo. Lo que
+            // paso —se perdio la pista y por eso se le paro— y que hacer —volver
+            // a intentarlo con `p`, que es la tecla literal que lo publica— van
+            // delante; el error del sistema, que es el campo de longitud libre,
+            // detras. Y se dice que PUDO abrirse el PR con las mismas palabras
+            // que `TimedOut`, porque el desenlace es el mismo de ambiguo.
+            GhError::LostChild { what, source } => write!(
+                f,
+                "lost track of gh {} and stopped it; it may have opened the PR anyway. \
+Press p to try again: {}",
+                what, source
             ),
             // Mismo reparto que en las demas: lo que paso y QUE HACER delante, la
             // salida de `gh` —el campo de longitud libre— detras.
@@ -736,21 +774,50 @@ impl Gh {
                     }
                     std::thread::sleep(POLL);
                 }
-                // No se puede ni preguntar por el hijo. Degradar con sentido:
-                // se trata como un fallo de lanzamiento, que es lo que mas se le
-                // parece, en vez de entrar en panico dentro del refresco.
+                // No se puede ni preguntar por el hijo. Degradar con sentido, en
+                // vez de entrar en panico dentro del refresco — pero DICIENDO LO
+                // QUE PASO.
+                //
+                // Esto era un `GhError::Missing`, o sea "cannot run gh: ...
+                // Install the GitHub CLI and make sure it is on your PATH", y era
+                // un aviso que MIENTE dos veces: `gh` esta instalado —acabamos de
+                // lanzarlo y estaba vivo cuando se le mato— y ademas el PR pudo
+                // haberse creado ya, asi que darlo por no creado afirma lo que no
+                // consta. Un nombre no puede mentir sobre su efecto, y aqui el
+                // efecto es que perdimos la pista de un proceso que corria. Ver
+                // `GhError::LostChild`, que ademas entra en `pr_is_unconfirmed`.
+                //
+                // Y NO se reanuda el sondeo: `try_wait` usa `WNOHANG`, y una
+                // llamada que no BLOQUEA no puede devolver `EINTR`. MEDIDO contra
+                // el syscall crudo con una tormenta de senales viva —456.464
+                // senales entregadas durante el bucle, contadas por el propio
+                // manejador—: `waitpid` BLOQUEANTE dio EINTR en 30.258 de 30.259
+                // llamadas y `waitpid(WNOHANG)` en 0 de 239.385. Reanudar aqui
+                // seria codigo muerto vendido como un arreglo. Ver el barrido
+                // entero en el doc de `jira::Uninterrupted`.
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     // Sin unirlos, por el mismo motivo que en el tope de tiempo.
                     drop(drain_out);
                     drop(drain_err);
-                    return Err(GhError::Missing {
-                        source: e.to_string(),
-                    });
+                    return Err(lost_child(args, &e));
                 }
             }
         }
+    }
+}
+
+/// El error de haber perdido la pista de un `gh` QUE YA ESTABA CORRIENDO.
+///
+/// Es una funcion y no un literal dentro del brazo `Err` para que el test ate
+/// ESTA construccion —la de produccion— y no una copia suya: con el `GhError`
+/// escrito a mano en el test, devolver aqui el `Missing` de antes seguia pasando
+/// la suite entera. MEDIDO como mutacion superviviente antes de extraerla.
+fn lost_child(args: &[&str], e: &std::io::Error) -> GhError {
+    GhError::LostChild {
+        what: args.join(" "),
+        source: e.to_string(),
     }
 }
 
@@ -1261,6 +1328,54 @@ mod tests {
     }
 
     #[test]
+    fn losing_track_of_a_running_gh_never_blames_the_installation() {
+        // EL DEFECTO: el brazo `Err` del sondeo de `run` devolvia
+        // `GhError::Missing`, o sea "cannot run gh: ... Install the GitHub CLI
+        // and make sure it is on your PATH". Ese aviso MIENTE dos veces sobre lo
+        // que acababa de pasar: `gh` esta instalado —se acababa de lanzar y
+        // estaba VIVO cuando se le mato— y ademas el PR pudo haberse creado ya.
+        // Al usuario se le mandaba a instalar lo que ya tenia mientras su PR
+        // quedaba huerfano en GitHub.
+        // LA FUNCION DE PRODUCCION, la misma que compone el brazo `Err` del
+        // sondeo de `run`. Con un `GhError::LostChild` escrito a mano aqui, este
+        // test no ataria nada: volver a poner `Missing` alli lo dejaba verde.
+        //
+        // `ECHILD` (os error 10) no es un errno inventado: es EL QUE SALE de
+        // verdad. MEDIDO con una sonda que se lleva el hijo con otro `waitpid`
+        // antes de que `try_wait` pregunte —que es como este brazo dispara en la
+        // practica—: `try_wait tras reaper -> Err(Uncategorized, os Some(10))`.
+        let e = lost_child(
+            &["pr", "create", "--fill"],
+            &std::io::Error::from_raw_os_error(10),
+        );
+        let s = e.to_string();
+        // NI UNA PALABRA sobre instalar ni sobre el PATH.
+        assert!(
+            !s.contains("Install"),
+            "gh estaba corriendo: no se le puede mandar a instalarlo: {}",
+            s
+        );
+        assert!(!s.contains("PATH"), "{}", s);
+        // Lo que SI: que se perdio la pista, que el PR PUEDE existir, y la TECLA
+        // literal con la que se reintenta.
+        assert!(s.contains("lost track of gh"), "{}", s);
+        assert!(s.contains("may have opened the PR"), "{}", s);
+        assert!(s.contains("Press p"), "{}", s);
+        // Y el error del sistema va detras, que es el campo de longitud libre.
+        assert!(s.contains("pr create --fill"), "{}", s);
+
+        // SONDA DE CONTROL: `Missing` —el `gh` que de verdad NO esta— sigue
+        // diciendo lo suyo. Sin esto, borrar la instruccion de las dos variantes
+        // pasaria el test de arriba.
+        let missing = GhError::Missing {
+            source: "No such file or directory".into(),
+        }
+        .to_string();
+        assert!(missing.contains("Install the GitHub CLI"), "{}", missing);
+        assert!(!missing.contains("lost track"), "{}", missing);
+    }
+
+    #[test]
     fn only_the_ambiguous_failures_are_unconfirmed() {
         // SONDA DE CONTROL de `pr_is_unconfirmed`: sin ella, una version que
         // dijera que si a todo pasaria el test de arriba igual — y entonces
@@ -1274,6 +1389,16 @@ mod tests {
         assert!(GhError::TimedOut {
             what: "pr create".into(),
             secs: 60
+        }
+        .pr_is_unconfirmed());
+        // Perder la pista del proceso deja el MISMO desenlace ambiguo que el
+        // tope: `gh` ARRANCO, asi que su peticion pudo llegar a GitHub antes de
+        // que dejaramos de poder preguntarle. Mientras esto era un `Missing`
+        // —que esta abajo, y NO es ambiguo— el caso se reportaba como un PR que
+        // seguro no existe.
+        assert!(GhError::LostChild {
+            what: "pr create".into(),
+            source: "no child processes".into()
         }
         .pr_is_unconfirmed());
         // Estos tres SI constan: `gh` fallo y dijo por que.
