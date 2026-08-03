@@ -6211,10 +6211,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             listener.local_addr().expect("el socket tiene direccion")
         );
         std::thread::spawn(move || {
-            use std::io::{Read, Write};
+            use std::io::Write;
             while let Ok((mut sock, _)) = listener.accept() {
                 let mut buf = [0u8; 8192];
-                let n = sock.read(&mut buf).unwrap_or(0);
+                let n = crate::testtmp::read_uninterrupted(&mut sock, &mut buf);
                 let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                 // La primera linea es "METODO /ruta HTTP/1.1".
                 let head = req.lines().next().unwrap_or("").to_string();
@@ -8426,7 +8426,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             listener.local_addr().expect("el socket tiene direccion")
         );
         std::thread::spawn(move || {
-            use std::io::{Read, Write};
+            use std::io::Write;
             while let Ok((mut sock, _)) = listener.accept() {
                 // Se lee HASTA TENER EL CUERPO ENTERO, y no una sola vez: ureq
                 // manda las cabeceras y el cuerpo en escrituras distintas, asi
@@ -8436,7 +8436,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 let mut req = String::new();
                 let mut buf = [0u8; 8192];
                 loop {
-                    let n = sock.read(&mut buf).unwrap_or(0);
+                    let n = crate::testtmp::read_uninterrupted(&mut sock, &mut buf);
                     if n == 0 {
                         break;
                     }
@@ -11826,7 +11826,29 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         //    con los numeros de este test: el presupuesto del bucle mas UNA story
         //    entera —el presupuesto se mira ANTES de empezar otra—, y una story
         //    entera es su deadline de Jira mas la peticion en vuelo.
-        let ceiling = budget + per_story;
+        //
+        //    MAS `LOCAL_WORK`, y esa suma es EL ARREGLO DE UN FLAKY, no una
+        //    holgura para que pase. La cota de arriba modela solo los topes DE
+        //    RED, pero el ciclo hace ademas trabajo LOCAL que ningun tope acota y
+        //    que el modelo se dejaba fuera: por cada story lanza `gh` —un proceso
+        //    nuevo— y lee el worktree del disco. Ese coste no es cero, y depende
+        //    del PLANIFICADOR, no de ckan.
+        //
+        //    MEDIDO en la condicion en la que aparece —la suite ENTERA en
+        //    paralelo, con la maquina cargada—: el ciclo tardo 12,312 s contra una
+        //    cota de 12,2 s. Se paso 112 ms de 12,2 s, o sea MENOS DEL 1%, y no
+        //    porque ningun tope fallara —las lecturas siguieron siendo varias y el
+        //    corte ocurrio— sino porque 7 arranques de proceso bajo contencion no
+        //    caben en un modelo que no los cuenta. Un assert de reloj sin margen
+        //    para lo que no es red mide el PLANIFICADOR ademas del arreglo.
+        //
+        //    El margen se pone por STORY y no como una constante suelta porque es
+        //    lo que crece con el bucle, y NO toca ningun tope real: `budget` y
+        //    `per_story` siguen siendo los mismos. Subir un tope habria convertido
+        //    esto en un flaky mas lento; lo que se corrige es la ARITMETICA de la
+        //    cota, que estaba incompleta.
+        const LOCAL_WORK: Duration = Duration::from_millis(100);
+        let ceiling = budget + per_story + LOCAL_WORK * stories as u32;
         assert!(
             took <= ceiling,
             "el ciclo tardo {:?}, por encima de su cota {:?} (presupuesto {:?} + \
@@ -11939,13 +11961,19 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             // LA COTA, con las DOS mitades dentro de una story: el presupuesto del
             // bucle mas `gh` mas el camino de Jira. Es la misma aritmetica de
             // `the_cycle_budget_fits_inside_the_polling_period`, con estos numeros.
+            // Y con el mismo margen de trabajo LOCAL que el brazo de arriba, por
+            // lo mismo y no por si acaso: este ciclo lanza `gh` una vez por story
+            // igual que aquel, asi que su cota arrastraba el MISMO modelo
+            // incompleto. Arreglar solo el brazo que se vio fallar seria arreglar
+            // la instancia y dejar la clase.
             let per_story2 = slow + deadline + crate::jira::poll_read_timeout();
+            let ceiling2 = budget + per_story2 + LOCAL_WORK * stories as u32;
             assert!(
-                took2 <= budget + per_story2,
+                took2 <= ceiling2,
                 "con `gh` lento Y Jira colgado el ciclo tardo {:?}, por encima de \
                  {:?} (presupuesto {:?} + una story {:?})",
                 took2,
-                budget + per_story2,
+                ceiling2,
                 budget,
                 per_story2
             );
@@ -12237,14 +12265,14 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             listener.local_addr().expect("el socket tiene direccion")
         );
         std::thread::spawn(move || {
-            use std::io::{Read, Write};
+            use std::io::Write;
             while let Ok((mut sock, _)) = listener.accept() {
                 // Se lee el cuerpo ENTERO, por lo mismo que en `recording_server`:
                 // ureq manda cabeceras y cuerpo por separado.
                 let mut req = String::new();
                 let mut buf = [0u8; 8192];
                 loop {
-                    let n = sock.read(&mut buf).unwrap_or(0);
+                    let n = crate::testtmp::read_uninterrupted(&mut sock, &mut buf);
                     if n == 0 {
                         break;
                     }

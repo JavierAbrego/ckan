@@ -3990,10 +3990,10 @@ mod tests {
         );
         let recorder = seen.clone();
         std::thread::spawn(move || {
-            use std::io::{Read, Write};
+            use std::io::Write;
             while let Ok((mut sock, _)) = listener.accept() {
                 let mut buf = [0u8; 8192];
-                let n = sock.read(&mut buf).unwrap_or(0);
+                let n = crate::testtmp::read_uninterrupted(&mut sock, &mut buf);
                 if n == 0 {
                     continue;
                 }

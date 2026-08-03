@@ -115,6 +115,38 @@ fn is_alive(pid: u32) -> bool {
     Path::new("/proc").join(pid.to_string()).exists()
 }
 
+/// Una lectura de socket que NO confunde "me han interrumpido" con "se acabo".
+///
+/// EL SEGUNDO FLAKY DE ESTA RONDA, y es de los fixtures, no del producto. Los
+/// servidores de mentira de la suite leian con `sock.read(..).unwrap_or(0)`, y
+/// un `0` significa FIN DE FLUJO: ante un `EINTR` —una lectura interrumpida por
+/// una señal, que es lo NORMAL cuando el proceso tiene muchos hilos y el
+/// planificador va justo— el servidor daba la peticion por terminada, contestaba
+/// a medias o cerraba, y el producto veia una conexion perdida.
+///
+/// MEDIDO: con la suite a 24 hilos sobre 12 nucleos,
+/// `a_slow_but_healthy_jira_still_gets_the_card_moved_and_commented` fallaba con
+/// `io: Interrupted system call (os error 4)` y `0 GET, 0 POST`. Aislado y sin
+/// carga, 0 fallos en 20 pasadas: el fallo no estaba en lo que el test mide sino
+/// en como su fixture lee.
+///
+/// Un fixture mal escrito que parece un fallo del codigo ya ha costado OCHO
+/// rondas en este proyecto, y la unica defensa es cerrar la raiz en vez de
+/// documentar la trampa. Por eso vive AQUI y no copiada en cada modulo: los
+/// cuatro servidores de la suite tenian el mismo defecto, y arreglar solo el que
+/// se vio fallar seria arreglar la instancia y dejar la clase.
+///
+/// `EINTR` se reintenta; cualquier otro error si es el final.
+pub fn read_uninterrupted(sock: &mut impl std::io::Read, buf: &mut [u8]) -> usize {
+    loop {
+        match sock.read(buf) {
+            Ok(n) => return n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return 0,
+        }
+    }
+}
+
 /// Un directorio desechable dentro de la raiz del proceso, que se borra solo.
 ///
 /// El nombre lleva la FAMILIA que lo pidio, para que lo que quede tras un panic
