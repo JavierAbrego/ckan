@@ -198,6 +198,17 @@ pub enum Mode {
     /// irreversible, y si la seleccion cambiara entre la pregunta y la respuesta
     /// caeria sobre OTRO directorio.
     CleanupConfirm(Cleanup),
+    /// Confirmacion antes de PREPARAR un despliegue. Lleva los datos ya resueltos
+    /// por el mismo motivo que los otros tres: lo que el usuario acepta tiene que
+    /// ser EXACTAMENTE lo que se ejecuta, y un refresco entre la pregunta y la
+    /// respuesta puede mover la seleccion a otra story.
+    ///
+    /// Aqui lo que se dispara NO es irreversible —se escribe un fichero y se abre
+    /// un pane, las dos cosas se deshacen— y aun asi hay confirmacion: lo que este
+    /// pane deja delante del usuario es un despliegue listo para lanzar sobre un
+    /// Jenkins COMPARTIDO, y el producto no abre esa puerta sin que alguien diga
+    /// que si. Es la decision 6 de T15.
+    PrepareConfirm(Prepare),
     Help,
 }
 
@@ -236,6 +247,43 @@ impl Cleanup {
     /// se escribe la ruta que el usuario lee antes de aceptar un borrado.
     pub fn path_display(&self) -> String {
         self.worktree_path.display().to_string()
+    }
+}
+
+/// La preparacion de despliegue que espera confirmacion.
+///
+/// # POR QUE LLEVA LA RUTA DEL PROMPT YA COMPUESTA
+///
+/// Porque es el dato que el usuario pidio LEER antes de aceptar: es donde va a
+/// quedar escrito lo que la sesion va a hacer, y lo unico que le permite
+/// verificarlo el mismo —o abrirlo si el pane no llega a abrirse—. Se compone
+/// AQUI, en el mismo sitio que la va a escribir (`StateDir::deploy_prompt`), para
+/// que lo que se ensena sea exactamente lo que se ejecuta.
+///
+/// `pr_url` es `Option` porque *no consta* NO es *vacia*: sobre los boards escritos
+/// antes de que `PublishedPr` ganara el campo no hay url en ningun sitio, y el
+/// prompt lo DICE en vez de omitirlo. Ver `store::PublishedPr::url`.
+pub struct Prepare {
+    pub story_key: String,
+    /// El summary, para que la confirmacion diga de QUE story se habla.
+    pub summary: String,
+    /// El repo del `[[mapping]]`: es lo que se despliega, y el `cwd` del pane.
+    pub repo: PathBuf,
+    /// La rama que se mergeo, del registro de PUBLICADAS.
+    pub branch: String,
+    /// La url del Pull Request, si consta.
+    pub pr_url: Option<String>,
+    /// DONDE VA A QUEDAR EL PROMPT. Se ensena en su propia fila del cuadro.
+    pub prompt_path: PathBuf,
+}
+
+impl Prepare {
+    /// La ruta tal y como se ENSENA. Existe por lo mismo que
+    /// `Cleanup::path_display`: el dibujado no puede componerla dentro de una
+    /// expresion —`display()` sobre un `PathBuf` prestado no vive lo suficiente— y
+    /// asi queda UN solo sitio donde se decide como se escribe.
+    pub fn path_display(&self) -> String {
+        self.prompt_path.display().to_string()
     }
 }
 
@@ -1276,7 +1324,15 @@ impl App {
             // sesion hace. Y esta misma llamada retira el rastro del review
             // anterior, que es lo que impide que una story republicada reaparezca
             // pidiendo unos cambios ya entregados: ver `Store::set_published`.
-            self.store.set_published(&key, &worktree_path, &branch);
+            //
+            // Y LA URL VA AQUI, que es EL UNICO SITIO DONDE CONSTA: `gh` acaba de
+            // imprimirla y `p.url` la trae leida, no deducida. Despues ya no se
+            // puede recuperar sin gastar un proceso —sobre una story mergeada el
+            // pane lleva rato cerrado— y componerla desde la rama seria adivinar.
+            // Sin esto, el prompt de despliegue de T15 sale sin el dato que el
+            // usuario necesita para verificar QUE se va a desplegar.
+            self.store
+                .set_published(&key, &worktree_path, &branch, Some(&p.url));
         }
         // El DESENLACE viaja con el `Kind`, no se descarta. Antes esto era
         // `Kind::Story(key)` en las dos ramas —el `Result` se miraba solo para la
@@ -3669,6 +3725,167 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Prepara el DESPLIEGUE de la story seleccionada. NO prepara nada todavia:
+    /// abre la confirmacion.
+    ///
+    /// # ESTO NO DESPLIEGA, Y EL NOMBRE DE LA TECLA LO DICE
+    ///
+    /// `p` es de *prepare*. No hay `d` de *deploy* porque `d` esta ocupada y —lo que
+    /// importa— porque *deploy* seria un nombre que MIENTE: lo que ocurre al
+    /// confirmar es que se escribe un fichero y se abre un pane. El disparo real lo
+    /// da el usuario despues, en esa sesion. Ese Jenkins lo comparte con otra gente
+    /// y un build a destiempo se nota.
+    ///
+    /// # Las puertas, y por que en este orden
+    ///
+    /// 1. **¿Esta mergeada?** Sobre una story sin merge no se ofrece nada: lo que
+    ///    hay en ese Pull Request todavia no esta en la rama que se despliega.
+    /// 2. **¿Hay repo mapeado?** Es lo que se despliega y el `cwd` del pane.
+    /// 3. **¿Consta el Pull Request?** De ahi salen la rama y la url. Sin registro
+    ///    no se compone ninguna: adivinar la rama de un despliegue es mandar a
+    ///    desplegar otra cosa.
+    ///
+    /// Ninguna se salta en silencio: cada una dice QUE PASA. La url SI puede faltar
+    /// y eso NO es una puerta —es el estado real de todos los boards escritos antes
+    /// de que se guardara—, asi que el prompt se escribe igual y dice que no consta.
+    pub fn prepare_selected(&mut self) {
+        let Source::Jira(j) = &self.source else {
+            // La tecla no esta atada en el tablero de tmux; esto es la segunda
+            // linea de defensa, igual que en `merge_selected` y `cleanup_selected`.
+            self.status = "preparing a deployment needs the Jira board — run ckan --jira".into();
+            return;
+        };
+        let Some((lane, i)) = self.selected() else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let Some(story) = j.board.stories(lane, self.col).get(i) else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let key = story.key.clone();
+        let summary = story.summary.clone();
+        // 1. SIN MERGE NO SE OFRECE. Se dice lo que falta, que es lo accionable: lo
+        // que se despliega es lo que ya esta en la rama principal.
+        if !self.store.is_merged(&key) {
+            self.status = format!("{} · not merged yet · nothing prepared", key);
+            return;
+        }
+        let Some(project_key) = j.board.lanes.get(lane).map(|l| l.key.clone()) else {
+            self.status = "no story selected".into();
+            return;
+        };
+        // 2. El repo. Es lo que se despliega, no un directorio cualquiera.
+        let Some(repo) = j.repos.get(&project_key).cloned() else {
+            self.status = format!(
+                "no repo mapped for {} — add a [[mapping]] block with its repo",
+                project_key
+            );
+            return;
+        };
+        // 3. La rama y la url, DEL REGISTRO de publicadas. No se componen: una rama
+        // adivinada mandaria a desplegar otra cosa.
+        let Some(pr) = self.store.published.get(&key) else {
+            self.status = format!("{} · no pull request registered · nothing prepared", key);
+            return;
+        };
+        self.mode = Mode::PrepareConfirm(Prepare {
+            story_key: key.clone(),
+            summary,
+            repo,
+            branch: pr.branch.clone(),
+            // `None` viaja tal cual: quien redacta el prompt dice que no consta, y
+            // rellenarlo aqui con una cadena vacia perderia la distincion.
+            pr_url: pr.url.clone(),
+            // LA MISMA composicion que va a usar la escritura, y no un literal
+            // parecido: lo que se ensena tiene que ser lo que se ejecuta.
+            prompt_path: self.state.deploy_prompt(&key),
+        });
+    }
+
+    /// Ejecuta la preparacion ya confirmada.
+    ///
+    /// # SE EJECUTA EN EL ACTO, sin pasar por un `_pending`
+    ///
+    /// Deliberadamente distinta de `confirm_start` y `confirm_merge`, y por el
+    /// mismo criterio que `confirm_cleanup`: aquellas difieren porque bloquean el
+    /// bucle SEGUNDOS —red a Jira y a GitHub— y sin pintar antes el aviso la
+    /// interfaz parece colgada. Esto es una escritura local y un `split-window`, o
+    /// sea milisegundos: el aviso previo se pintaria y se borraria en el mismo
+    /// frame. Y NO habla con Jenkins ni con la red por ningun camino — si algun dia
+    /// lo hiciera, tendria que pasar por un `_pending` como los otros dos.
+    pub fn confirm_prepare(&mut self, p: Prepare) {
+        self.mode = Mode::Board;
+        let key = p.story_key.clone();
+        let story = orchestrator::DeployRef {
+            key: &p.story_key,
+            branch: &p.branch,
+            pr_url: p.pr_url.as_deref(),
+            repo: &p.repo,
+        };
+        // El pane que ya constara para esta story: con el, `p` dos veces reutiliza
+        // en vez de abrir un segundo. Es una COPIA y no un prestamo porque abajo se
+        // escribe en el store.
+        let existing = self.store.deploy_pane(&key).map(|s| s.to_string());
+        match orchestrator::prepare_deploy(&self.state, &story, existing.as_deref()) {
+            Ok(done) => {
+                // LO QUE CKAN HIZO VA DELANTE y la ruta —el campo de longitud
+                // libre— detras, que es la regla de la barra.
+                //
+                // Dice "prepared" y NO "deployed": nada se ha desplegado, y una
+                // barra que afirmara lo segundo haria que el usuario se fiara de
+                // algo que no paso. La misma palabra que la marca de la tarjeta.
+                self.status = format!(
+                    "{} · {} · nothing deployed · {}",
+                    key,
+                    if done.reused_pane {
+                        "deploy pane reused"
+                    } else {
+                        "deploy pane ready"
+                    },
+                    done.prompt_path.display()
+                );
+                // El registro del pane, para que el segundo `p` no abra otro.
+                self.store.set_deploy_pane(&key, &done.pane_id);
+                self.persist();
+                // El pane existe: tmux nos acaba de dar su id. Sin esto la marca de
+                // la tarjeta —que mira el pane, no un flag— tardaria hasta el
+                // refresco siguiente en aparecer, y ese frame es JUSTO el que el
+                // usuario mira despues de aceptar.
+                if !self.live_panes.contains(&done.pane_id) {
+                    self.live_panes.push(done.pane_id.clone());
+                }
+            }
+            Err(e) => {
+                // EL ROJO DICE LA CAUSA: la skill no esta, el prompt no se pudo
+                // escribir, tmux no abrio el pane, o la sesion no se quedo. Cada
+                // variante de `DeployError` redacta la suya con su dato.
+                self.status = format!("{} · {}", key, e);
+            }
+        }
+    }
+
+    /// Si el despliegue de una story esta PREPARADO ahora mismo.
+    ///
+    /// # SE MIRA EL DISCO Y EL PANE, NO UN FLAG
+    ///
+    /// Las dos condiciones tienen que cumplirse A LA VEZ: el prompt sigue escrito y
+    /// el pane que lo lee sigue vivo. Es la decision 11 de T15, y no es una
+    /// preferencia de estilo — *un flag que sustituye a una comprobacion se queda
+    /// pegado*: un `bool` guardado seguiria diciendo "preparado" en cuanto el
+    /// usuario cerrara el pane a mano, que es literalmente como termina este flujo.
+    /// El usuario fue explicito: *"si veo una marca que parece «desplegado» y no lo
+    /// esta, me fio de algo que no paso"*.
+    ///
+    /// La existencia del pane se decide por ID contra `live_panes`, nunca por la
+    /// marca del titulo: la marca dice QUE ESTA HACIENDO la sesion y no si esta.
+    pub fn deploy_prepared(&self, key: &str) -> bool {
+        let Some(pane) = self.store.deploy_pane(key) else {
+            return false;
+        };
+        self.live_panes.iter().any(|id| id == pane) && self.state.deploy_prompt(key).exists()
     }
 
     /// Retira del registro lo que apuntaba a un worktree que ya no existe.
@@ -6521,8 +6738,8 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let (raw, published_today) = {
             let mut st = Store::default();
             st.lane_names[0] = "MIS LANES CON Ñ".into();
-            st.set_published("RM-9", "/tmp/rm-9", "feat/rm-9");
-            st.set_published("RM-12", "/tmp/rm-12", "feat/rm-12");
+            st.set_published("RM-9", "/tmp/rm-9", "feat/rm-9", None);
+            st.set_published("RM-12", "/tmp/rm-12", "feat/rm-12", None);
             let raw = serde_json::to_string(&st).expect("el store se serializa");
             (raw, st.published_stories().len())
         };
@@ -11313,7 +11530,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         }
         a.store.changes_requested.clear();
         a.store.approved.clear();
-        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_published("RM-9", "/x", "feat/rm-9", None);
         a.store.set_changes_requested("RM-9");
         a.store.set_last_review("RM-9", "r1");
         // AL DISCO ANTES DE EMPEZAR, que es como llega el estado en produccion: lo
@@ -11435,9 +11652,16 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 crate::store::PublishedPr {
                     worktree_path: repo.to_string_lossy().into_owned(),
                     branch: "feat/rm-9".into(),
+                    // Y LA URL DEL PULL REQUEST, que es la que el prompt de
+                    // despliegue necesita. La escribe `publish_block` con lo que
+                    // `gh` acaba de imprimir; el `gh` de mentira de este montaje la
+                    // devuelve, asi que esto ata la CADENA entera —senal `done` ->
+                    // publicacion -> disco— y no la ultima funcion.
+                    url: Some("https://github.com/me/repo/pull/42".into()),
                 }
             )],
-            "sin worktree ni rama no hay a quien preguntar"
+            "sin worktree ni rama no hay a quien preguntar, y sin url el prompt de \
+             despliegue no puede decir QUE se despliega"
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
@@ -12723,7 +12947,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let stories = 7usize;
         for i in 0..stories {
             a.store
-                .set_published(&format!("RM-{}", 100 + i), &path, "feat/rm-9");
+                .set_published(&format!("RM-{}", 100 + i), &path, "feat/rm-9", None);
         }
         // El presupuesto A ESCALA: tres lecturas de 200 ms caben, la cuarta no.
         let budget = Duration::from_millis(700);
@@ -12824,7 +13048,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let stories = 7usize;
         for i in 0..stories {
             a.store
-                .set_published(&format!("RM-{}", 100 + i), &path, "feat/rm-9");
+                .set_published(&format!("RM-{}", 100 + i), &path, "feat/rm-9", None);
         }
         // LOS TOPES A ESCALA, hasta donde se puede. El del ciclo y el DEADLINE de
         // Jira se bajan; lo que NO se puede bajar desde aqui es
@@ -13027,7 +13251,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             let path3 = repo3.to_string_lossy().into_owned();
             for i in 0..stories {
                 c.store
-                    .set_published(&format!("RM-{}", 100 + i), &path3, "feat/rm-9");
+                    .set_published(&format!("RM-{}", 100 + i), &path3, "feat/rm-9", None);
             }
             c.jira_write_deadline_of(deadline);
             // El presupuesto de tiempo se deja GENEROSO a proposito: si cortara el
@@ -13090,7 +13314,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             let path4 = repo4.to_string_lossy().into_owned();
             for i in 0..stories {
                 d.store
-                    .set_published(&format!("RM-{}", 100 + i), &path4, "feat/rm-9");
+                    .set_published(&format!("RM-{}", 100 + i), &path4, "feat/rm-9", None);
             }
             d.jira_write_deadline_of(deadline);
             d.review_budget_of(Duration::from_secs(3600));
@@ -13161,7 +13385,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             let path2 = repo2.to_string_lossy().into_owned();
             for i in 0..stories {
                 b.store
-                    .set_published(&format!("RM-{}", 100 + i), &path2, "feat/rm-9");
+                    .set_published(&format!("RM-{}", 100 + i), &path2, "feat/rm-9", None);
             }
             b.jira_write_deadline_of(deadline);
             b.review_budget_of(budget);
@@ -13269,7 +13493,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let stories = 6usize;
         for i in 0..stories {
             a.store
-                .set_published(&format!("RM-{}", 100 + i), &path, "feat/rm-9");
+                .set_published(&format!("RM-{}", 100 + i), &path, "feat/rm-9", None);
         }
         // EL PRESUPUESTO REAL, sin bajarlo: lo que se mide es que con Jira sano no
         // hace falta ningun corte.
@@ -13350,7 +13574,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
         a.poll_reviews_every(Duration::from_millis(0));
         let path = repo.to_string_lossy().into_owned();
-        a.store.set_published("RM-100", &path, "feat/rm-9");
+        a.store.set_published("RM-100", &path, "feat/rm-9", None);
         // EL DEADLINE REAL, sin bajarlo: lo que se mide es que 3 s LLEGAN para
         // este Jira, y bajarlo mediria otra cosa.
         assert!(a.poll_reviews(), "el ciclo corre");
@@ -13433,7 +13657,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let mut a = publishing_app(&base, &repo, "feat/rm-9", gh);
         a.poll_reviews_every(Duration::from_millis(0));
         let path = repo.to_string_lossy().into_owned();
-        a.store.set_published("RM-100", &path, "feat/rm-9");
+        a.store.set_published("RM-100", &path, "feat/rm-9", None);
         assert!(a.poll_reviews(), "el ciclo corre");
 
         let (_, posts, comments_sent) = jira_requests(&seen);
@@ -13667,6 +13891,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 &format!("RM-{}", 100 + i),
                 &path,
                 &format!("feat/branch-{}", i),
+                None,
             );
         }
         // Presupuesto para DOS lecturas por ciclo: con 7 stories hacen falta
@@ -13753,6 +13978,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                     &format!("RM-{}", 100 + i),
                     &path,
                     &format!("feat/branch-{}", i),
+                    None,
                 );
             }
             seed.save_without_pruning(&state);
@@ -13882,7 +14108,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         for i in 0..settled {
             let key = format!("RM-{}", 100 + i);
             a.store
-                .set_published(&key, &path, &format!("feat/settled-{}", i));
+                .set_published(&key, &path, &format!("feat/settled-{}", i), None);
             // La marca de aprobada la pone el propio ciclo de review; aqui se
             // siembra porque lo que se mide es el reparto DESDE ese estado, que es
             // el que el usuario tiene tras semanas de uso.
@@ -13890,9 +14116,9 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         }
         // 2 ESPERANDO VEREDICTO, con las claves MAS ALTAS.
         a.store
-            .set_published("RM-900", &path, "feat/verdict-changes");
+            .set_published("RM-900", &path, "feat/verdict-changes", None);
         a.store
-            .set_published("RM-901", &path, "feat/verdict-approved");
+            .set_published("RM-901", &path, "feat/verdict-approved", None);
 
         // UNA LECTURA UTIL POR CICLO. Es el caso duro: con el presupuesto real
         // caben cinco, y con una sola el defecto se ve sin ambiguedad —cada ciclo
@@ -13994,13 +14220,13 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         for i in 0..settled {
             let key = format!("RM-{}", 100 + i);
             a.store
-                .set_published(&key, &path, &format!("feat/settled-{}", i));
+                .set_published(&key, &path, &format!("feat/settled-{}", i), None);
             a.store.set_approved(&key);
         }
         // LA QUE PIERDE LA APROBACION, con la clave MAS ALTA: le toca la ultima
         // del orden, que es el peor caso del cupo.
         a.store
-            .set_published("RM-900", &path, "feat/settled-dismissed");
+            .set_published("RM-900", &path, "feat/settled-dismissed", None);
         a.store.set_approved("RM-900");
 
         // Sin cupo NO habria nada que medir: el corte por numero se deja en 1 para
@@ -14084,7 +14310,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         for i in 0..approved {
             let key = format!("RM-{}", 100 + i);
             a.store
-                .set_published(&key, &path, &format!("feat/settled-{}", i));
+                .set_published(&key, &path, &format!("feat/settled-{}", i), None);
             a.store.set_approved(&key);
         }
         // TRES ESPERANDO VEREDICTO, y que NO se lo den: `feat/quiet-*` cae en la
@@ -14102,6 +14328,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 &format!("RM-{}", 900 + i),
                 &path,
                 &format!("feat/verdict-changes-{}", i),
+                None,
             );
         }
 
@@ -14200,7 +14427,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             let mut seed = Store::load(&state);
             for i in 0..approved {
                 let key = format!("RM-{}", 100 + i);
-                seed.set_published(&key, &path, &format!("feat/settled-{}", i));
+                seed.set_published(&key, &path, &format!("feat/settled-{}", i), None);
                 // `set_published` limpia las marcas de review, asi que la
                 // aprobacion va DESPUES: al reves quedaria una poblacion de
                 // "esperando veredicto" y el test mediria la otra cola.
@@ -14316,9 +14543,9 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
         // DOS QUE ESPERAN VEREDICTO: el aviso dice DOS.
         a.store
-            .set_published("RM-900", &path, "feat/verdict-changes");
+            .set_published("RM-900", &path, "feat/verdict-changes", None);
         a.store
-            .set_published("RM-901", &path, "feat/verdict-approved");
+            .set_published("RM-901", &path, "feat/verdict-approved", None);
         let two = a.poll_pending().unwrap_or_default();
         assert!(
             two.contains("2 stories"),
@@ -14331,7 +14558,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         for i in 0..18 {
             let key = format!("RM-{}", 100 + i);
             a.store
-                .set_published(&key, &path, &format!("feat/settled-{}", i));
+                .set_published(&key, &path, &format!("feat/settled-{}", i), None);
             a.store.set_approved(&key);
         }
         let with_settled = a.poll_pending().unwrap_or_default();
@@ -14412,13 +14639,14 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 &format!("RM-{}", 900 + i),
                 &path,
                 &format!("feat/verdict-changes-{}", i),
+                None,
             );
         }
         let approved = 5usize;
         for i in 0..approved {
             let key = format!("RM-{}", 100 + i);
             a.store
-                .set_published(&key, &path, &format!("feat/settled-{}", i));
+                .set_published(&key, &path, &format!("feat/settled-{}", i), None);
             a.store.set_approved(&key);
         }
 
@@ -14486,6 +14714,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                     &format!("RM-{}", 900 + i),
                     &path2,
                     &format!("feat/verdict-changes-{}", i),
+                    None,
                 );
             }
             b.review_cut_after(per_cycle);
@@ -14574,6 +14803,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 &format!("RM-{}", 900 + i),
                 &path,
                 &format!("feat/wait-{}", i),
+                None,
             );
         }
         // Y UNA APROBADA, que es la CONDICION DE LA RESERVA: sin trabajo de
@@ -14581,7 +14811,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // restaurar. Sin esta story el test no puede fallar ni con la linea
         // borrada — seria un test que no mide.
         let approved_key = "RM-100";
-        a.store.set_published(approved_key, &path, "feat/settled-0");
+        a.store.set_published(approved_key, &path, "feat/settled-0", None);
         a.store.set_approved(approved_key);
 
         // El presupuesto por RELOJ, con sitio para varias lecturas: tiene que
@@ -14691,16 +14921,17 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         for i in 0..approved {
             let key = format!("RM-{}", 100 + i);
             a.store
-                .set_published(&key, &path, &format!("feat/settled-{}", i));
+                .set_published(&key, &path, &format!("feat/settled-{}", i), None);
             a.store.set_approved(&key);
         }
-        a.store.set_published("RM-150", &path, "feat/mover-one");
+        a.store.set_published("RM-150", &path, "feat/mover-one", None);
         a.store.set_approved("RM-150");
         for i in 0..2 {
             a.store.set_published(
                 &format!("RM-{}", 900 + i),
                 &path,
                 &format!("feat/verdict-changes-{}", i),
+                None,
             );
         }
         // TRES LECTURAS POR CICLO: las dos que esperan y una del cupo, que es el
@@ -14866,11 +15097,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // Las dos que contestan van PRIMERAS en el orden por clave (`RM-100`,
         // `RM-101`), que es el que `review_all` impone: asi son ellas las que
         // caben en el presupuesto y las 18 lentas las que quedan fuera.
-        a.store.set_published("RM-100", &path, "feat/news-changes");
-        a.store.set_published("RM-101", &path, "feat/news-approved");
+        a.store.set_published("RM-100", &path, "feat/news-changes", None);
+        a.store.set_published("RM-101", &path, "feat/news-approved", None);
         for i in 2..total {
             a.store
-                .set_published(&format!("RM-{}", 100 + i), &path, &format!("feat/slow-{}", i));
+                .set_published(&format!("RM-{}", 100 + i), &path, &format!("feat/slow-{}", i), None);
         }
         // El corte deja entrar a las DOS rapidas y a nadie mas. Se corta POR
         // NUMERO y no con un presupuesto de 60 ms, que es lo que hacia antes: con
@@ -14946,7 +15177,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         b.poll_reviews_every(Duration::from_millis(0));
         for i in 0..total {
             b.store
-                .set_published(&format!("RM-{}", 100 + i), &path2, &format!("feat/slow-{}", i));
+                .set_published(&format!("RM-{}", 100 + i), &path2, &format!("feat/slow-{}", i), None);
         }
         // EL MISMO CORTE que el brazo mixto, y por lo mismo contado y no
         // cronometrado: aqui todas se cuelgan, asi que con reloj el numero de
@@ -17860,7 +18091,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             });
         }
         a.store
-            .set_published("RM-9", &wt.path.to_string_lossy(), &wt.branch);
+            .set_published("RM-9", &wt.path.to_string_lossy(), &wt.branch, None);
         // Y la marca del merge, que es la puerta: sin ella `w` no ofrece nada.
         a.store.set_merged("RM-9");
         // El cursor SOBRE RM-9: sin esto la tecla actuaria sobre otra tarjeta y el
@@ -18085,7 +18316,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "las dos rutas tienen que ser DISTINTAS o el test no mide nada"
         );
         a.store
-            .set_published("RM-9", &published.to_string_lossy(), &published_branch);
+            .set_published("RM-9", &published.to_string_lossy(), &published_branch, None);
         // `set_published` RETIRA la marca del merge —registrar un Pull Request nuevo
         // invalida lo que se sabia del anterior—, y sin ella `w` no ofrece nada.
         a.store.set_merged("RM-9");
@@ -18205,7 +18436,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // directorio ya no esta —el usuario lo borro a mano entre las dos teclas—,
         // tambien se dice sin error feo. Son dos caminos distintos al mismo sitio y
         // el test de arriba solo anda uno.
-        a.store.set_published("RM-9", &path.to_string_lossy(), "feat/rm-9");
+        a.store.set_published("RM-9", &path.to_string_lossy(), "feat/rm-9", None);
         // `set_published` RETIRA la marca del merge a proposito —registrar un Pull
         // Request nuevo invalida lo que se sabia del anterior, ver `store`— asi que
         // hay que volver a ponerla o este montaje mediria la puerta equivocada.

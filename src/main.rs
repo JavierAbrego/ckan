@@ -642,6 +642,27 @@ pub(crate) fn on_key(app: &mut App, k: KeyEvent) {
                 app.status = "cleanup cancelled — nothing was removed".into();
             }
         },
+
+        // Por defecto NO, igual que los otros tres cuadros. Lo que se acepta aqui
+        // NO es irreversible —se escribe un fichero y se abre un pane— pero lo que
+        // deja delante del usuario es un despliegue listo para lanzar sobre un
+        // Jenkins COMPARTIDO, y esa puerta no se abre por un Enter de mas.
+        //
+        // Confirma `y`, la misma que los otros tres, y NO la `p` que lo abrio:
+        // repetir la tecla que acabas de pulsar es lo que hace cualquiera cuando no
+        // parece haber respondido —y lo que hace el autorepeat solo—. Es la leccion
+        // que el cuadro del merge ya pago.
+        //
+        // El mensaje dice "nothing was prepared" y no "nothing was deployed":
+        // afirmar lo segundo sugeriria que aceptar SI despliega, que es exactamente
+        // lo que esta tecla no hace.
+        Mode::PrepareConfirm(p) => match k.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_prepare(p),
+            _ => {
+                app.mode = Mode::Board;
+                app.status = "prepare cancelled — nothing was prepared".into();
+            }
+        },
     }
 }
 
@@ -701,6 +722,18 @@ fn on_jira_board_key(app: &mut App, k: KeyEvent) {
         // CON CONFIRMACION, y ademas con una NEGATIVA que la confirmacion no puede
         // levantar: si hay trabajo sin commitear dentro, no se borra aunque el
         // usuario diga que si. Aqui solo se PREPARA; nada se borra hasta confirmar.
+        // `p` de PREPARE, y ESTABA LIBRE: las ocupadas son
+        // `? J K R Y c d e h j k l m n q r s w y`. NO es `d` de *deploy*: `d` esta
+        // ocupada (borrar prompt en el tablero de tmux) y ademas *deploy* seria un
+        // nombre que MIENTE — esta tecla no despliega nada, prepara y se aparta.
+        // `p` esta lejos de `w`, la unica destructiva, y es minuscula como el resto
+        // de acciones sobre la story seleccionada.
+        //
+        // CON CONFIRMACION, como `s`, `m` y `w`: no porque sea irreversible —no lo
+        // es— sino porque lo que deja abierto es un despliegue listo para lanzar
+        // sobre un Jenkins compartido. Aqui solo se PREPARA; nada se escribe ni se
+        // abre hasta confirmar, y NADA se despliega ni siquiera despues.
+        KeyCode::Char('p') => app.prepare_selected(),
         KeyCode::Char('w') => app.cleanup_selected(),
         _ => {}
     }

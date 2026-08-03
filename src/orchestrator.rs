@@ -2341,6 +2341,281 @@ pub fn is_dev_state(status: &str) -> bool {
         .any(|d| crate::jira::normalize_status(d) == s)
 }
 
+/// Lo que hay que saber de una story para escribir su prompt de despliegue.
+///
+/// Se pasa junto y no como cuatro `&str` sueltos por lo mismo que `StoryRef`: son
+/// del mismo tipo y se podrian intercambiar sin que el compilador dijera nada, y
+/// aqui un cambiazo entre la rama y la url mandaria al usuario a desplegar otra
+/// cosa.
+pub struct DeployRef<'a> {
+    pub key: &'a str,
+    /// La rama que se mergeo. Del registro de PUBLICADAS, que es donde consta.
+    pub branch: &'a str,
+    /// LA URL DEL PULL REQUEST, si consta. `None` NO se rellena aqui con nada:
+    /// ver `deploy_prompt_for`.
+    pub pr_url: Option<&'a str>,
+    /// El repo del `[[mapping]]`, que es lo que la sesion tiene que desplegar.
+    pub repo: &'a Path,
+}
+
+/// LO QUE SE DICE CUANDO LA URL DEL PULL REQUEST NO CONSTA.
+///
+/// Se dice, no se omite: *si un dato se pierde, se AVISA — un descarte silencioso
+/// sigue siendo un defecto*. Un prompt al que le falta una linea sin explicacion
+/// se lee como un prompt completo, y la sesion daria por hecho que ese PR no
+/// existe.
+///
+/// Y no se INVENTA, que es la otra salida posible y la peor: componer la url a
+/// partir de la rama daria un enlace plausible y equivocado, y aqui el usuario lo
+/// abriria justo antes de lanzar un despliegue. *Adivinar un dato que no consta es
+/// peor que perderlo.*
+///
+/// Es el estado REAL de todos los boards escritos antes de que `PublishedPr` ganara
+/// el campo, asi que tratarlo como un fallo dejaria `p` inservible sobre el trabajo
+/// que el usuario ya tiene.
+const NO_PR_URL: &str = "not recorded (this story was published by an older ckan)";
+
+/// El prompt que recibe la sesion de despliegue. FUNCION PURA.
+///
+/// Entra un struct y sale un `String`: sin estado, sin disco y sin procesos, asi
+/// que se puede medir entera sin tmux. Quien lo escribe en disco es `store.rs` y
+/// quien lo entrega es `tmux.rs`; aqui solo se REDACTA.
+///
+/// # POR QUE ESTE TEXTO VA A UN FICHERO Y NO POR `send-keys`
+///
+/// Porque lleva rutas, una clave, una rama y una URL, y `send-keys` INTERPRETA lo
+/// que le llega: es el defecto que ya costo un ciclo en T11 —*un texto ajeno puede
+/// cerrar el bloque que lo contiene*—. Al pane solo se le pasa LA RUTA del fichero,
+/// que es corta y no lleva metacaracteres. Ver `tmux::deploy_cmd`.
+///
+/// # LO QUE EL PROMPT NO HACE
+///
+/// NO manda desplegar. Dice que hay que PREPARAR el despliegue y ESPERAR al
+/// usuario, porque el disparo real lo da el —ese Jenkins es un sistema compartido y
+/// un build a destiempo se nota—. Es la misma regla que gobierna el resto del
+/// producto: lo REVERSIBLE lo hace ckan solo, lo IRREVERSIBLE lo confirma una
+/// persona.
+pub fn deploy_prompt_for(story: &DeployRef) -> String {
+    // Los CUATRO datos van siempre, y la url tambien cuando no consta: lo que
+    // cambia es lo que dice, no si esta. Una linea que desaparece deja un prompt
+    // que parece completo.
+    let url = story.pr_url.unwrap_or(NO_PR_URL);
+    format!(
+        "# Prepare the deployment of {key}\n\
+         \n\
+         story: {key}\n\
+         branch: {branch}\n\
+         pull request: {url}\n\
+         repo: {repo}\n\
+         \n\
+         The pull request for this story is already merged. Use the `jenkins` \
+         skill to work out how this repo is deployed and get everything ready.\n\
+         \n\
+         DO NOT DEPLOY. Do not start a build, do not scan branches, and do not \
+         POST anything to Jenkins. This Jenkins is shared with other people and a \
+         build at the wrong time is noticed.\n\
+         \n\
+         Report what you would run and then wait. The person at this terminal \
+         fires the deployment.\n",
+        key = story.key,
+        branch = story.branch,
+        url = url,
+        repo = story.repo.display(),
+    )
+}
+
+/// Por que no se pudo PREPARAR el despliegue de una story.
+///
+/// Cada variante es una CAUSA distinta con su arreglo distinto, y por eso es un
+/// error TIPADO y no una cadena: *decide con el error tipado, no mirando la cadena
+/// por dentro*. Un "could not prepare" a secas no le dice al usuario si le falta
+/// la skill, si tmux no pudo partir la ventana o si la sesion se cayo nada mas
+/// abrirse.
+///
+/// Todas comparten una propiedad: NO SE HA DESPLEGADO NADA. Ninguna de ellas llega
+/// a hablar con Jenkins, porque ckan no habla con Jenkins en ningun caso.
+#[derive(Debug)]
+pub enum DeployError {
+    /// La skill `jenkins` no esta instalada. Se comprueba ANTES de crear nada: sin
+    /// ella la sesion se abriria para no poder hacer su trabajo, y el usuario
+    /// tendria un pane abierto y ningun sitio donde leer por que.
+    NoSkill { path: String },
+    /// No se pudo escribir el fichero del prompt. NO se abre pane: mandarlo a leer
+    /// una ruta que no existe es peor que no abrirlo, porque parece preparado.
+    PromptNotWritten { path: String },
+    /// tmux no pudo abrir el pane. El fichero del prompt SI quedo escrito y se
+    /// dice: es trabajo aprovechable, y el usuario puede abrirlo el mismo.
+    NoPane { path: String },
+    /// El pane se abrio y la sesion NO SIGUE AHI. Es el dialogo de confianza de
+    /// Claude respondido con "No, exit", que mata el pane — y se guarda por RUTA,
+    /// asi que aparece en cada worktree nuevo.
+    ///
+    /// Se distingue de `NoPane` porque el arreglo es otro: alli hay que mirar tmux,
+    /// y aqui hay que volver a abrirlo y aceptar la confianza.
+    ClaudeGone { path: String },
+}
+
+impl std::fmt::Display for DeployError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeployError::NoSkill { path } => write!(
+                f,
+                "the jenkins skill is not installed · nothing was prepared · expected it at {}",
+                path
+            ),
+            DeployError::PromptNotWritten { path } => write!(
+                f,
+                "the deploy prompt could NOT be written · no pane was opened · tried {}",
+                path
+            ),
+            DeployError::NoPane { path } => write!(
+                f,
+                "tmux could NOT open the pane · the prompt was written, open it yourself: {}",
+                path
+            ),
+            DeployError::ClaudeGone { path } => write!(
+                f,
+                "the session did not stay open · press p again and accept the trust prompt · {}",
+                path
+            ),
+        }
+    }
+}
+
+/// Lo que la preparacion dejo hecho, para poder contarlo.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    /// El pane en el que corre la sesion de despliegue.
+    pub pane_id: String,
+    /// Donde quedo el prompt. Es lo que el usuario puede leer y verificar.
+    pub prompt_path: std::path::PathBuf,
+    /// El pane ya existia y se reutilizo: `p` sobre una story ya preparada no abre
+    /// un segundo pane. Se dice, para que el usuario sepa que no ha pasado nada
+    /// nuevo.
+    pub reused_pane: bool,
+}
+
+/// Donde vive la skill `jenkins` dentro de la configuracion de Claude.
+///
+/// Es un supuesto sobre el entorno del usuario y por eso vive en una constante,
+/// igual que `CLAUDE_CMD`: si la ruta de las skills cambia, esto es la linea que
+/// hay que tocar.
+const JENKINS_SKILL: &str = ".claude/skills/jenkins/SKILL.md";
+
+/// La ruta en la que se espera encontrar la skill `jenkins`.
+///
+/// Sale de `$HOME`, que es donde Claude las guarda. Si no hay `HOME` la ruta queda
+/// relativa: no se inventa un `/root` ni un `/home/<algo>`, porque una ruta
+/// inventada en un mensaje de error manda a mirar donde no es.
+pub fn jenkins_skill_path() -> std::path::PathBuf {
+    match std::env::var("HOME") {
+        Ok(h) if !h.is_empty() => Path::new(&h).join(JENKINS_SKILL),
+        _ => std::path::PathBuf::from(JENKINS_SKILL),
+    }
+}
+
+/// PREPARA el despliegue de una story: escribe el prompt y abre el pane que lo lee.
+///
+/// # NO DESPLIEGA, y eso no es un matiz
+///
+/// No invoca `jenkins.sh`, no lanza un build, no escanea ramas y no hace ningun
+/// POST. Lo unico que ocurre aqui es: comprobar que la skill esta, escribir un
+/// fichero de texto y pedirle a tmux un pane. Quien despliega es el usuario,
+/// despues, con la sesion que este pane deja abierta.
+///
+/// # El orden, de menos a mas visible
+///
+/// 1. **¿Esta la skill?** Lo primero porque es lo unico que se comprueba sin crear
+///    nada: abrir un pane para que la sesion descubra que no puede trabajar seria
+///    gastarle al usuario una ventana y una explicacion.
+/// 2. **El prompt al disco.** Antes del pane porque el pane lo va a LEER: si se
+///    abriera primero, la sesion podria llegar al fichero antes de que existiera.
+/// 3. **El pane.** Con la ruta en el `argv` de Claude, no por `send-keys`.
+/// 4. **¿Sigue vivo?** Se pregunta por EXISTENCIA (`pane_exists`), nunca por la
+///    marca del titulo — ese es formato de presentacion y ya costo un defecto.
+///
+/// `existing` es el pane que ya constara para esa story. Con el, `p` dos veces
+/// reutiliza el pane en vez de abrir otro; el prompt se reescribe igual, que es
+/// idempotente por construccion —mismo nombre de fichero, mismo contenido—.
+pub fn prepare_deploy(
+    state: &crate::store::StateDir,
+    story: &DeployRef,
+    existing: Option<&str>,
+) -> Result<Prepared, DeployError> {
+    // 1. La skill. Se mira EL DISCO y no un flag guardado: instalarla o quitarla
+    // pasa fuera de ckan, asi que lo unico que vale es lo que hay ahora.
+    let skill = jenkins_skill_path();
+    if !skill.exists() {
+        return Err(DeployError::NoSkill {
+            path: skill.display().to_string(),
+        });
+    }
+
+    // 2. El prompt al disco, ANTES del pane.
+    let text = deploy_prompt_for(story);
+    let Some(prompt_path) = state.write_deploy_prompt(story.key, &text) else {
+        return Err(DeployError::PromptNotWritten {
+            path: state.deploy_prompt(story.key).display().to_string(),
+        });
+    };
+
+    // 3. El pane. Si ya habia uno vivo se reutiliza: `p` dos veces no puede dejar
+    // dos sesiones de despliegue sobre la misma story. Un `None` de `pane_exists`
+    // es "no lo se", y ahi NO se reutiliza — abrir uno nuevo es lo recuperable
+    // (queda un pane de mas), mientras que darlo por vivo dejaria al usuario
+    // mirando un pane que quiza no esta y creyendo que su despliegue esta listo.
+    if let Some(id) = existing {
+        if tmux::pane_exists(id) == Some(true) {
+            return Ok(Prepared {
+                pane_id: id.to_string(),
+                prompt_path,
+                reused_pane: true,
+            });
+        }
+    }
+    let cwd = story.repo.to_string_lossy().into_owned();
+    let msg = deploy_context_msg(&prompt_path);
+    let Some(pane_id) = tmux::split_pane(&cwd, CLAUDE_CMD, &[&msg]) else {
+        return Err(DeployError::NoPane {
+            path: prompt_path.display().to_string(),
+        });
+    };
+
+    // 4. ¿La sesion sigue ahi? Se pregunta por EXISTENCIA del pane y no por lo que
+    // el titulo diga: la marca del titulo responde a "que esta haciendo" y tarda
+    // segundos en aparecer (MEDIDO: mas de 20 parado en el dialogo de confianza),
+    // asi que usarla aqui daria por muerta una sesion perfectamente viva.
+    //
+    // Un `None` —tmux no contesto— NO se trata como muerto: afirmar que la sesion
+    // se cayo cuando lo que fallo fue el comando seria un aviso que miente, y el
+    // pane que acabamos de crear se quedaria sin registrar. Se da por bueno lo que
+    // tmux nos dijo al crearlo, que es el mismo dato.
+    if tmux::pane_exists(&pane_id) == Some(false) {
+        return Err(DeployError::ClaudeGone {
+            path: prompt_path.display().to_string(),
+        });
+    }
+    Ok(Prepared {
+        pane_id,
+        prompt_path,
+        reused_pane: false,
+    })
+}
+
+/// EL TEXTO QUE SE LE PASA AL PANE: la RUTA del prompt, y nada mas.
+///
+/// Es corto y sin metacaracteres A PROPOSITO. El contenido del prompt —claves,
+/// rutas, una URL— se queda en el fichero, que es la decision 1 de T15: lo que
+/// viaja por el `argv` es una ruta que ckan compuso, no un texto que pueda cerrar
+/// el bloque que lo contiene.
+///
+/// Va como argumento de Claude y no por `send-keys` por lo mismo que
+/// `context_msg`: al arrancar, la sesion puede estar en el dialogo de confianza,
+/// que se traga el texto y usa el Enter para responderse a si mismo.
+fn deploy_context_msg(prompt_path: &Path) -> String {
+    format!("Read {} and follow it.", prompt_path.display())
+}
+
 // `pub(crate)` y no privado: `all_not_mergeable` la comparte `ui.rs`, que es quien
 // mide estos mismos mensajes EN LA PANTALLA. Dos listas de las cuatro causas
 // escritas aparte dejarian que una variante nueva entrara en una y no en la otra,

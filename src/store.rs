@@ -25,6 +25,25 @@ const ASSIGNMENTS_NAME: &str = "assignments.json";
 /// el motivo de que lo sean esta en el comentario de arriba.
 const BOARD_NAME: &str = "board.json";
 
+/// Prefijo del fichero con el prompt de despliegue de una story.
+///
+/// # POR QUE VIVE AQUI Y NO EN EL WORKTREE
+///
+/// Porque `w` (la limpieza) BORRA EL WORKTREE ENTERO, asi que un prompt guardado
+/// ahi se destruiria al limpiar y el usuario perderia su preparacion — y el orden
+/// natural del ciclo es justo ese: se mergea, se limpia, y despues se despliega.
+/// Tampoco en `/tmp`, que se lo lleva el sistema entre reinicios. Bajo
+/// `XDG_STATE_HOME` es donde ckan ya guarda lo que tiene que durar.
+///
+/// Es un fichero POR STORY y no uno solo: dos stories preparadas a la vez son dos
+/// despliegues distintos, y un fichero compartido haria que el segundo `p`
+/// reescribiera el prompt que el primer pane todavia no ha leido.
+const DEPLOY_PROMPT_PREFIX: &str = "deploy-";
+
+/// Extension del fichero del prompt. Es markdown porque lo que lleva dentro son
+/// instrucciones para una sesion de Claude, que es quien lo lee.
+const DEPLOY_PROMPT_EXT: &str = ".md";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prompt {
     pub text: String,
@@ -56,6 +75,34 @@ pub struct PublishedPr {
     pub worktree_path: String,
     /// La rama cuyo Pull Request se consulta.
     pub branch: String,
+    /// LA URL DEL PULL REQUEST, si consta.
+    ///
+    /// # POR QUE ES `Option` Y NO UN `String` OBLIGATORIO
+    ///
+    /// Porque un formato tiene DOS DIRECCIONES, y la que le pasa a todos los
+    /// usuarios en cada release es "el board escrito ayer, leido por la version de
+    /// hoy". Con el campo OBLIGATORIO, todas las entradas escritas por las
+    /// versiones anteriores dejarian de encajar en este struct y `published_compat`
+    /// las descartaria una a una: cada story perderia su `⇧ PR open`, dejaria de
+    /// poleearse, y `dropped_published` gritaria un aviso por cada una. Los dos
+    /// comentarios que anticipaban este cambio desde T13 (ver `published_compat` y
+    /// `dropped_published_in`) daban por hecho ese precio; con `Option` no hay
+    /// precio que pagar — `serde` rellena `None` y las entradas viejas SIGUEN
+    /// ENCAJANDO.
+    ///
+    /// Y ademas el tipo dice la verdad: `None` es "NO CONSTA la url", que es
+    /// literalmente el estado de todos los boards escritos hasta hoy. No es una
+    /// url vacia, y no se puede componer a partir de la rama — adivinar un dato que
+    /// no consta es peor que perderlo, y aqui un valor inventado mandaria al
+    /// usuario a un enlace equivocado ANTES DE UN DESPLIEGUE. Quien lo consuma
+    /// (`orchestrator::deploy_prompt_for`) DICE que no consta en vez de callarlo.
+    ///
+    /// Se escribe donde ya se sabe con certeza —al publicar, con la url que `gh`
+    /// acaba de imprimir— y no se vuelve a preguntar despues: sobre una story ya
+    /// mergeada el pane lleva rato cerrado y `gh` costaria un proceso en el camino
+    /// de una tecla.
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +287,28 @@ pub struct Store {
     /// resolvio).
     #[serde(default)]
     pub merge_unconfirmed: Vec<String>,
+    /// `story_key` -> pane en el que se PREPARO el despliegue de esa story.
+    ///
+    /// # ES UN REGISTRO, NO UN FLAG DE "YA ESTA PREPARADO"
+    ///
+    /// La distincion importa y es la decision 11 de T15: *un flag que sustituye a
+    /// una comprobacion se queda pegado*. Un `bool` aqui seguiria diciendo
+    /// "preparado" en cuanto el usuario cerrara el pane a mano, que es lo primero
+    /// que va a hacer — el ciclo entero de T15 termina con el usuario tomando el
+    /// control de ese pane. Lo que se guarda es el UNICO dato que no se puede
+    /// deducir despues: CUAL es el pane. Si sigue vivo se lo pregunta a tmux, y si
+    /// el prompt sigue escrito se mira el disco.
+    ///
+    /// Va por `story_key` y no por `pane_id` por lo mismo que `published`: el hecho
+    /// es de la STORY, y el pane es justamente lo que puede desaparecer.
+    ///
+    /// NO se poda con los panes en `Store::save`, igual que las demas entradas por
+    /// `story_key`: podarla borraria el unico rastro de que el pane existio, y con
+    /// el la idempotencia — `p` volveria a abrir un pane sobre una story ya
+    /// preparada. Se retira con `clear_published`, que es cuando la preparacion
+    /// deja de describir el trabajo que hay.
+    #[serde(default)]
+    pub deploy_panes: HashMap<String, String>,
     /// POR DONDE EMPIEZA el ciclo de review, para que el corte del presupuesto se
     /// reparta entre ARRANQUES y no solo dentro de uno.
     ///
@@ -339,12 +408,18 @@ where
         // Y el disparador mas probable no es un usuario editando JSON A MANO: es
         // la ckan de la version SIGUIENTE. Un formato tiene DOS direcciones, y la
         // que ocurre a todos los usuarios en cada release es la segunda —el board
-        // escrito hoy, leido por la version de manana—. En cuanto `PublishedPr`
-        // gane un campo obligatorio (T14 necesita la url del Pull Request), TODAS
-        // las entradas escritas por esta version dejan de encajar. Con la
-        // conversion en bloque eso se llevaba el board entero por delante y sin
-        // avisar; entrada a entrada se pierden las marcas —que es el precio
-        // acotado y ya aceptado— y el resto del estado sobrevive.
+        // escrito hoy, leido por la version de manana—. Si `PublishedPr` ganara un
+        // campo OBLIGATORIO, TODAS las entradas escritas por esta version dejarian
+        // de encajar. Con la conversion en bloque eso se llevaba el board entero
+        // por delante y sin avisar; entrada a entrada se pierden las marcas —que es
+        // el precio acotado y ya aceptado— y el resto del estado sobrevive.
+        //
+        // EL CAMPO QUE ESTE COMENTARIO ANTICIPABA YA LLEGO —`PublishedPr::url`— Y
+        // NO COSTO NADA, precisamente porque entro como `Option` con
+        // `#[serde(default)]`: las entradas viejas siguen encajando, `serde` rellena
+        // `None` y por aqui no se descarta ni una. La tolerancia de este lector
+        // sigue haciendo falta para el campo obligatorio que venga algun dia, pero
+        // el precio solo se paga si alguien elige pagarlo.
         serde_json::Value::Object(o) => Ok(o
             .into_iter()
             .filter_map(|(k, v)| {
@@ -405,10 +480,15 @@ fn dropped_published_in(raw: &str) -> Dropped {
             // dos no vuelvan a divergir — se pregunta lo mismo, con el mismo tipo
             // de destino, en vez de razonar aparte sobre que deberia encajar.
             //
-            // Y por eso el recuento SOBREVIVE a que `PublishedPr` gane campos:
-            // cuando T14 le anada la url del Pull Request, las entradas escritas
-            // por esta version dejaran de encajar y esto las contara solas, sin
-            // que nadie tenga que acordarse de tocar aqui.
+            // Y por eso el recuento SOBREVIVE a que `PublishedPr` gane campos: si
+            // algun dia le entra uno OBLIGATORIO, las entradas escritas por esta
+            // version dejaran de encajar y esto las contara solas, sin que nadie
+            // tenga que acordarse de tocar aqui.
+            //
+            // El campo que este comentario anticipaba —la url del Pull Request— ya
+            // esta, y entro como `Option`: por eso aqui no cuenta ninguna. Es la
+            // prueba de que las dos funciones siguen decidiendo lo mismo sin que
+            // nadie las sincronice a mano.
             Some(serde_json::Value::Object(m)) => {
                 let bad = m
                     .values()
@@ -468,6 +548,7 @@ impl Default for Store {
             merged: Vec::new(),
             polling_stopped: Vec::new(),
             merge_unconfirmed: Vec::new(),
+            deploy_panes: HashMap::new(),
             // Por el principio: es lo que hacia antes de persistirse, y sigue
             // siendo lo correcto para un board que nunca ha corrido un ciclo.
             review_cursor: 0,
@@ -535,6 +616,57 @@ impl StateDir {
     /// Ruta de un fichero de estado. Composicion PURA: no crea nada.
     pub fn file(&self, name: &str) -> PathBuf {
         self.dir().join(name)
+    }
+
+    /// Ruta del fichero con el prompt de despliegue de una story:
+    /// `<state>/ckan/deploy-<KEY>.md`. Composicion PURA, como `file()`.
+    ///
+    /// La clave se SANEA igual que el `pane_id` de una senal (`signal_name`) y por
+    /// el mismo motivo: aqui se convierte en nombre de fichero, y una clave con
+    /// `../` escribiria fuera del directorio de estado. Las claves de Jira son
+    /// `RM-9`, o sea alfanumericas y un guion, asi que el saneado no cambia
+    /// ninguna real; lo que hace es que no PUEDA cambiar ninguna.
+    ///
+    /// El guion SI se conserva, al reves que en `signal_name`: es la mitad de la
+    /// clave (`RM-9` contra `RM9`) y quitarlo dejaria un nombre que el usuario no
+    /// reconoce como suyo — y esta ruta se le ENSENA antes de aceptar, asi que
+    /// tiene que poder leerla y verificarla.
+    pub fn deploy_prompt(&self, story_key: &str) -> PathBuf {
+        let safe: String = story_key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        self.dir().join(format!(
+            "{}{}{}",
+            DEPLOY_PROMPT_PREFIX, safe, DEPLOY_PROMPT_EXT
+        ))
+    }
+
+    /// Escribe el prompt de despliegue de una story y devuelve DONDE quedo.
+    ///
+    /// Es el unico camino que crea ese fichero, y por eso vive aqui con los otros
+    /// dos que escriben: la carpeta se crea justo antes (ver `ensure_dir`) y la
+    /// escritura es ATOMICA —`.tmp` y `rename`— como la del board. Un prompt a
+    /// medio escribir es peor que ninguno: la sesion leeria unas instrucciones
+    /// cortadas y desplegaria con datos incompletos.
+    ///
+    /// Devuelve `None` si no se pudo escribir, y NO la ruta que habria tenido: si
+    /// el fichero no esta, quien llama tiene que decirlo en vez de mandar al pane a
+    /// leer algo que no existe.
+    pub fn write_deploy_prompt(&self, story_key: &str, text: &str) -> Option<PathBuf> {
+        self.ensure_dir();
+        let p = self.deploy_prompt(story_key);
+        let tmp = p.with_extension("md.tmp");
+        std::fs::write(&tmp, text).ok()?;
+        match std::fs::rename(&tmp, &p) {
+            Ok(()) => Some(p),
+            Err(_) => {
+                // El `.tmp` huerfano no puede quedarse: no lo lee nadie, pero deja
+                // basura con nombre de estado en el directorio del usuario.
+                let _ = std::fs::remove_file(&tmp);
+                None
+            }
+        }
     }
 
     /// Crea el directorio de estado si no existia. Lo llaman SOLO los caminos de
@@ -714,14 +846,25 @@ impl Store {
     /// funcion y no tres.
     ///
     /// Idempotente, igual que `set_blocked`: una senal repetida no puede duplicar
-    /// la entrada. Republicar SI actualiza el worktree y la rama, que es lo
-    /// correcto — el PR nuevo puede salir de otra rama.
-    pub fn set_published(&mut self, story_key: &str, worktree_path: &str, branch: &str) {
+    /// la entrada. Republicar SI actualiza el worktree, la rama y la url, que es lo
+    /// correcto — el PR nuevo puede salir de otra rama y tiene otra url.
+    ///
+    /// `url` es `Option` y llega desde fuera, no se compone aqui: `None` significa
+    /// "no consta", y el unico sitio donde consta de verdad es la salida de `gh` en
+    /// el momento de publicar. Ver `PublishedPr::url`.
+    pub fn set_published(
+        &mut self,
+        story_key: &str,
+        worktree_path: &str,
+        branch: &str,
+        url: Option<&str>,
+    ) {
         self.published.insert(
             story_key.to_string(),
             PublishedPr {
                 worktree_path: worktree_path.to_string(),
                 branch: branch.to_string(),
+                url: url.map(|u| u.to_string()),
             },
         );
         self.clear_reviews(story_key);
@@ -741,6 +884,34 @@ impl Store {
     /// republica, que es lo que ningun llamante podia garantizar.
     pub fn clear_published(&mut self, story_key: &str) {
         self.published.remove(story_key);
+        // Y EL PANE DE DESPLIEGUE CON ELLA, en la misma llamada: lo que ese pane
+        // tiene delante son las instrucciones para desplegar el Pull Request que
+        // esta entrada describia, y quien llama aqui acaba de decir que ese Pull
+        // Request ya no es el que hay. Dejar el registro puesto haria que `p` diera
+        // por preparada una story cuyo prompt habla de otro despliegue.
+        //
+        // Va DENTRO y no en una linea al lado por lo mismo que `clear_reviews`
+        // agrupa las suyas: con dos llamadas, olvidarse de esta compilaria.
+        self.deploy_panes.remove(story_key);
+    }
+
+    /// El pane en el que se preparo el despliegue de una story, si consta alguno.
+    ///
+    /// `None` es "ckan no ha preparado ninguno", que NO es "el pane ya no esta":
+    /// lo segundo se decide preguntandole a tmux por este id. Ver `deploy_panes`.
+    pub fn deploy_pane(&self, story_key: &str) -> Option<&str> {
+        self.deploy_panes.get(story_key).map(|s| s.as_str())
+    }
+
+    /// Anota en que pane se preparo el despliegue de una story.
+    ///
+    /// Idempotente por construccion —es un mapa por clave— igual que
+    /// `set_published`: preparar dos veces la misma story no puede dejar dos
+    /// entradas. Preparar OTRA vez SI actualiza el pane, que es lo correcto: si el
+    /// anterior murio, el que vale es el nuevo.
+    pub fn set_deploy_pane(&mut self, story_key: &str, pane_id: &str) {
+        self.deploy_panes
+            .insert(story_key.to_string(), pane_id.to_string());
     }
 
     /// El id del ultimo review de esa story que ya se proceso, si hay alguno.
@@ -1438,7 +1609,7 @@ mod tests {
         // de esa story (ver `set_published`), asi que anotarla despues borraria lo
         // que este test viene a medir. Es el orden real de produccion: se publica
         // y DESPUES llegan los reviews.
-        s.set_published("RM-9", "/wt/rm-9", "feat/rm-9");
+        s.set_published("RM-9", "/wt/rm-9", "feat/rm-9", None);
         s.set_last_review("RM-9", "r1");
         s.set_approved("RM-9");
         // Se guarda con una lista de panes VIVOS que ya NO incluye a %17: el
@@ -1476,6 +1647,11 @@ mod tests {
                 PublishedPr {
                     worktree_path: "/wt/rm-9".into(),
                     branch: "feat/rm-9".into(),
+                    // La sembro `set_published` sin url (ver arriba), asi que aqui
+                    // tiene que salir `None`: "no consta" tambien tiene que
+                    // sobrevivir a la poda, o el prompt de despliegue afirmaria
+                    // una url que nadie guardo.
+                    url: None,
                 }
             )],
             "el polling necesita el worktree y la rama, no solo la clave"
@@ -1522,6 +1698,13 @@ mod tests {
 
         // SONDA DE CONTROL: el formato NUEVO si se lee entero. Sin ella, un lector
         // que devolviera siempre el mapa vacio pasaria el assert de arriba.
+        //
+        // Y ESTE JSON ES ADEMAS EL DE LA VERSION SIN `url`, palabra por palabra: es
+        // la OTRA direccion del formato —el board escrito ayer, leido por la ckan
+        // de hoy—, que es la que le pasa a TODOS los usuarios en cada release. La
+        // entrada tiene que seguir encajando y la url tiene que salir `None`, no
+        // una cadena vacia: "no consta" y "vacia" son cosas distintas, y con el
+        // campo obligatorio esta entrada se habria descartado entera.
         let now = r#"{"lane_names":["","","","","","","","",""],
             "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],"pane_lane":{},"notes":{},
             "published":{"RM-9":{"worktree_path":"/wt","branch":"feat/rm-9"}}}"#;
@@ -1533,8 +1716,20 @@ mod tests {
                 PublishedPr {
                     worktree_path: "/wt".into(),
                     branch: "feat/rm-9".into(),
+                    url: None,
                 }
             )]
+        );
+        // Y CON LA URL PUESTA se lee tal cual, que es la sonda de que el `None` de
+        // arriba viene de que el campo NO ESTABA y no de un lector que lo ignore.
+        let with_url = r#"{"lane_names":["","","","","","","","",""],
+            "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],"pane_lane":{},"notes":{},
+            "published":{"RM-9":{"worktree_path":"/wt","branch":"feat/rm-9",
+            "url":"https://github.com/me/repo/pull/42"}}}"#;
+        let st: Store = serde_json::from_str(with_url).expect("con url tambien se lee");
+        assert_eq!(
+            st.published.get("RM-9").and_then(|p| p.url.as_deref()),
+            Some("https://github.com/me/repo/pull/42")
         );
     }
 
@@ -1735,16 +1930,16 @@ mod tests {
         // Se ejercita por `set_published`, que es el camino de produccion que llama
         // a `clear_reviews`: atar solo la funcion auxiliar no ata su uso.
         let mut s = Store::default();
-        s.set_published("RM-9", "/wt/rm-9", "feat/rm-9");
+        s.set_published("RM-9", "/wt/rm-9", "feat/rm-9", None);
         s.set_last_review("RM-9", "r1");
         s.set_approved("RM-9");
         assert!(s.set_merged("RM-9"), "la primera marca es nueva");
         // Otra story, para comprobar que solo se toca la suya.
-        s.set_published("VT-3", "/wt/vt-3", "feat/vt-3");
+        s.set_published("VT-3", "/wt/vt-3", "feat/vt-3", None);
         assert!(s.set_merged("VT-3"));
 
         // REPUBLICAR: el hecho que hace que la marca deje de ser cierta.
-        s.set_published("RM-9", "/wt/rm-9", "feat/rm-9");
+        s.set_published("RM-9", "/wt/rm-9", "feat/rm-9", None);
         assert!(
             !s.is_merged("RM-9"),
             "la marca del merge habla del PR anterior: {:?}",

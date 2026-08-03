@@ -1,6 +1,6 @@
 //! Dibujado del tablero.
 
-use crate::app::{App, Cleanup, Col, Merge, Mode, Source, Start, StoryPane};
+use crate::app::{App, Cleanup, Col, Merge, Mode, Prepare, Source, Start, StoryPane};
 use crate::store::{fmt_dur, now, N_LANES};
 use crate::tmux::State;
 use ratatui::prelude::*;
@@ -214,6 +214,42 @@ const POLLING_STOPPED_MARK: &str = "⚑ polling stopped";
 /// prueba en verde buscando una marca que ya no se pinta.
 pub(crate) const MERGE_UNCONFIRMED_MARK: &str = "⚑ merge unconfirmed";
 
+/// Marca de una story cuyo despliegue esta PREPARADO y esperando al usuario.
+///
+/// FAMILIA `⚑` y no `⇧`, como `⚑ needs you` y `⚑ review changes`: el `⚑` significa
+/// "algo espera por ti", y aqui lo que espera es que el usuario entre en el pane y
+/// dispare el despliegue. Es lo contrario de `⇧ merged`, que informa de un
+/// desenlace y no pide nada.
+///
+/// # DICE "READY", NO "DEPLOYED"
+///
+/// Y no es una preferencia de redaccion: **ckan no despliega**. Lo que consta es
+/// que hay un prompt escrito y una sesion abierta con el delante. El usuario fue
+/// explicito al respecto: *"si veo una marca que parece «desplegado» y no lo esta,
+/// me fio de algo que no paso"*. Tampoco dice "deploying", que afirmaria un
+/// despliegue en curso que nadie ha lanzado.
+///
+/// # LO QUE HAY DETRAS NO ES UN FLAG
+///
+/// La pinta `App::deploy_prepared`, que MIRA el disco (el prompt sigue escrito) y
+/// el pane (sigue vivo). Un `bool` guardado se quedaria pegado en cuanto el usuario
+/// cerrara el pane, que es como termina este flujo. Ver la decision 11 de T15.
+///
+/// Vive junto a las otras porque su longitud es el mismo supuesto fragil: tiene que
+/// caber en la seccion mas estrecha (23 columnas de texto a 80x24). MEDIDO: 14
+/// columnas, 16 con el `⟳ ` de continuous delante. No cambia el peor caso, que
+/// sigue siendo `⚑ merge unconfirmed` con 19. Se mide con las demas en
+/// `every_review_mark_fits_the_narrowest_section`.
+///
+/// NO lleva la tecla dentro, igual que `⚑ polling stopped`: no cabe, y ademas aqui
+/// lo que hay que hacer no es pulsar una tecla de ckan sino entrar en el pane.
+///
+/// Es `pub(crate)` por lo mismo que `MERGED_MARK`: la prueba que la mide EN LA
+/// PANTALLA vive en `app.rs`, que es el unico sitio con el montaje capaz de llevar
+/// una story hasta la preparacion. Un literal copiado alli seguiria en verde si el
+/// texto cambiara aqui.
+pub(crate) const DEPLOY_READY_MARK: &str = "⚑ deploy ready";
+
 /// Ancho de la seccion mas estrecha que llega a dibujarse, en columnas.
 ///
 /// A 80x24, que es el minimo que soportamos y el tamano tipico de un pane de
@@ -323,6 +359,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::StartConfirm(s) => draw_start_confirm(f, area, s),
         Mode::MergeConfirm(m) => draw_merge_confirm(f, area, m),
         Mode::CleanupConfirm(c) => draw_cleanup_confirm(f, area, c),
+        Mode::PrepareConfirm(p) => draw_prepare_confirm(f, area, p),
         Mode::Help => draw_help(f, area, app),
         Mode::Board => {}
     }
@@ -1129,6 +1166,36 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
         ));
         return out;
     }
+    // EL DESPLIEGUE PREPARADO GANA AL MERGE, y es la unica marca que lo hace.
+    //
+    // El motivo es el mismo por el que el merge gana a las cuatro de review: es un
+    // paso MAS ADELANTE en el mismo recorrido. `⇧ merged` dice que el Pull Request
+    // esta dentro; esto dice que ademas hay una sesion abierta esperando a que el
+    // usuario dispare el despliegue. Dejar ganar a `⇧ merged` esconderia lo unico
+    // que pide trabajo, que es exactamente el defecto que `⚑ merge unconfirmed` ya
+    // pago contra `⇧ approved`.
+    //
+    // Y por eso es `⚑` y no `⇧`: el `⚑` significa "algo espera por ti", y aqui lo
+    // que espera es el usuario. La palabra es "deploy ready" y NO "deployed" ni
+    // "deploying": nada se ha desplegado y ckan no va a desplegar nada. El usuario
+    // fue explicito — *"si veo una marca que parece «desplegado» y no lo esta, me
+    // fio de algo que no paso"*.
+    //
+    // Sigue perdiendo contra el bloqueo de la sesion, igual que todas: eso es lo
+    // que esta parado AHORA.
+    //
+    // SE DECIDE MIRANDO EL DISCO Y EL PANE (`App::deploy_prepared`), no un flag
+    // guardado: un flag se quedaria pegado en cuanto el usuario cerrara el pane a
+    // mano, que es literalmente como termina este flujo.
+    if app.deploy_prepared(key) {
+        out.push(Span::styled(
+            DEPLOY_READY_MARK,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        return out;
+    }
     // EL MERGE GANA A TODAS LAS DEMAS MARCAS DEL PULL REQUEST, incluido el aviso
     // de polling parado, y es el unico que lo hace. El motivo es que es el FINAL
     // del recorrido: `⇧ PR open`, `⚑ review changes`, `⇧ approved` y
@@ -1418,9 +1485,15 @@ const TMUX_BOARD_KEYS: &str = concat!(
 /// va la ultima de las acciones: es la unica destructiva y la menos frecuente
 /// —solo despues de mergear—, asi que es la que puede cederle el sitio a las
 /// demas cuando el estado se come el presupuesto.
+///
+/// `p` va JUSTO ANTES que `w` y no entre las frecuentes: como `w`, solo tiene
+/// sentido despues de mergear, asi que es de las primeras que pueden cederle el
+/// sitio. Y como todas las que la barra descarta, esta documentada en la ayuda —lo
+/// ata `every_key_the_bars_drop_is_in_the_help`—: la barra RECUERDA y la ayuda
+/// REFERENCIA.
 const JIRA_BOARD_KEYS: &str = concat!(
     "[?] help  [q]uit  ",
-    "[←→↑↓] nav  [s]tart  [m]erge  [c]ont  [r]eload  [w]orktree"
+    "[←→↑↓] nav  [s]tart  [m]erge  [c]ont  [r]eload  [p]repare  [w]orktree"
 );
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
@@ -1460,6 +1533,11 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
                 "any key closes"
             }
         }
+        // LA CONFIRMACION DE LA PREPARACION TIENE SU PROPIA LINEA, por lo mismo que
+        // las otras dos, y con LA MISMA CONSTANTE que pinta el cuadro: con dos
+        // literales iguales escritos aparte, cambiar la tecla en un sitio dejaba al
+        // otro anunciando la vieja.
+        (Mode::PrepareConfirm(_), _) => PREPARE_CONFIRM_KEYS,
         _ => "[esc] cancel",
     };
     let line = Line::from(vec![
@@ -1488,6 +1566,7 @@ const JIRA_HELP: &str = "\
    ↑  ↓        move up/down within the card column
    s           start the selected story
    m           merge its pull request (asks first)
+   p           prepare its deployment once merged (asks first)
    w           remove its worktree once merged (asks first)
    c           keep its session going (continuous mode)
    r           reload the stories from Jira
@@ -1790,6 +1869,53 @@ const JIRA_HELP: &str = "\
    MERGING LEAVES THE WORKTREE AND THE BRANCH ALONE. Nothing
    on your disk is touched by m. Removing them is a separate
    key you press yourself — see CLEANING UP below.
+
+ PREPARING A DEPLOYMENT
+   p PREPARES the deployment of a merged story. It does NOT
+   deploy: read that twice, because it is the whole point.
+   ckan never talks to Jenkins — no build, no branch scan,
+   no request of any kind. Your Jenkins is shared, and a
+   build at the wrong time is noticed.
+
+   What p actually does, after you confirm with y:
+     1. writes a prompt file under your state directory
+     2. opens a tmux pane with a Claude session in it
+     3. hands that session the PATH of the prompt
+
+   That is all. The session reads the prompt, works out how
+   the repo is deployed with the jenkins skill, and then
+   WAITS. You are the one who fires the deployment, in that
+   pane, when you want to.
+
+   The box shows the path of the prompt on its own line
+   before you accept. Read it: it is where what the session
+   will do gets written, and it is your way in if the pane
+   never opens. It carries the story key, the branch, the
+   pull request URL and the repo.
+
+   IF THE PULL REQUEST URL IS NOT ON RECORD the box and the
+   prompt both SAY SO, and neither makes one up. Stories
+   published by an older ckan have no URL stored anywhere,
+   and a guessed link would send you to the wrong pull
+   request right before a deployment. The other three go in
+   as usual.
+
+   The prompt lives NEXT TO ckan's own state and not in the
+   worktree, on purpose: w deletes the worktree, and the
+   normal order is merge, clean up, then deploy — a prompt
+   in there would be gone exactly when you need it.
+
+   The card then reads ⚑ deploy ready. It carries the ⚑ of
+   'needs you' because that is what it means: the session is
+   sitting there waiting on you. It says ready and not
+   deployed, because nothing was deployed. That mark is not
+   a stored flag — ckan looks at the disk and at the pane
+   every time it draws, so it disappears by itself when you
+   close the pane or delete the prompt.
+
+   p on a story that is not merged offers nothing and says
+   so. Pressing it twice reuses the same pane and rewrites
+   the same file: no second session, no second prompt.
 
  CLEANING UP
    w removes the worktree of the selected story and its
@@ -3037,6 +3163,166 @@ fn draw_cleanup_confirm(f: &mut Frame, area: Rect, c: &Cleanup) {
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
+/// Alto del cuadro de la preparacion, en porcentaje del area.
+///
+/// El mismo 45 que los de merge y limpieza y por el mismo motivo: la poblacion de
+/// filas es FIJA —no crece con la story— y un cuadro mas alto dejaria un hueco que
+/// hace pesar menos lo escrito.
+const PREPARE_CONFIRM_HEIGHT: u16 = 45;
+
+/// LAS TECLAS DEL CUADRO DE LA PREPARACION, en UN solo sitio.
+///
+/// Mismo patron que `MERGE_CONFIRM_KEYS` y `CLEANUP_CONFIRM_KEYS`, y por la misma
+/// razon: lo pintan el pie del cuadro y la barra de estado, y dos literales
+/// iguales escritos aparte dejan expresable que uno anuncie una tecla y el otro
+/// otra.
+///
+/// Dice `y` porque `y` es lo que acepta `main.rs`, y NO la `p` que abrio el cuadro:
+/// repetir la tecla que acabas de pulsar es lo que hace cualquiera cuando no
+/// parece haber respondido. Es la leccion que el cuadro del merge ya pago.
+///
+/// Y dice `prepare`, no `deploy`: la tecla que se nombra tiene que decir lo que
+/// hace de verdad.
+pub(crate) const PREPARE_CONFIRM_KEYS: &str = "[y] prepare · any other key cancels";
+
+/// Lo que dice el cuadro justo antes de aceptar.
+///
+/// Dice EXPLICITAMENTE que no se despliega nada, porque es lo que el usuario pidio
+/// leer: *"si veo una marca que parece «desplegado» y no lo esta, me fio de algo
+/// que no paso"*. La frase que va debajo del boton es donde ese aviso vale.
+///
+/// MEDIDO: 58 columnas, que caben en las 59 del interior a 80x24.
+const PREPARE_CLOSING: &str = "Nothing is deployed. The session waits for you.";
+
+/// Lo que la fila de la url dice cuando no consta.
+///
+/// Es una frase y no un hueco vacio: un dato que falta se DICE. Y no se inventa
+/// —componerla desde la rama daria un enlace plausible y equivocado justo antes de
+/// un despliegue—, que es la misma decision que toma el prompt (ver
+/// `orchestrator::NO_PR_URL`). Aqui el texto es mas corto porque la fila del cuadro
+/// tiene etiqueta y menos presupuesto que una linea del prompt.
+const PREPARE_NO_URL: &str = "not recorded — published by an older ckan";
+
+/// Confirmacion antes de PREPARAR el despliegue de una story.
+///
+/// # QUE SE ACEPTA AQUI, Y QUE NO
+///
+/// Se acepta escribir un fichero y abrir un pane. **NO se acepta desplegar**: ckan
+/// no habla con Jenkins por ningun camino, y el pie del cuadro lo dice con todas
+/// las letras. El disparo real lo da el usuario despues, dentro de esa sesion.
+///
+/// # LA RUTA DEL PROMPT VA EN SU PROPIA FILA
+///
+/// Mismo patron que la ruta de `draw_cleanup_confirm` y por el mismo motivo: es el
+/// dato que el usuario tiene que poder LEER Y VERIFICAR —es donde va a quedar
+/// escrito lo que la sesion hara, y su unica salida si el pane no llega a abrirse—
+/// asi que se le da el ancho ENTERO del interior en vez de las ~46 columnas que
+/// deja una etiqueta.
+///
+/// Y RECORTADA POR EL MEDIO (`clip_middle`), como aquella: lo que distingue el
+/// prompt de una story del de otra esta AL FINAL (`…deploy-RM-9.md` contra
+/// `…deploy-RM-90.md`), asi que un recorte por la cola dibujaria dos rutas
+/// identicas — y es justo el dato que decide si el usuario acepta.
+///
+/// LA BARRA NO ES SITIO PARA ESTA RUTA, y esta MEDIDO: el presupuesto de la LINEA
+/// ENTERA son 77 columnas (status + teclas) y una ruta de estado ronda las 60, o
+/// sea que meterla ahi se come las teclas. Ver `DRAWN_STATUS_COLS`.
+fn draw_prepare_confirm(f: &mut Frame, area: Rect, p: &Prepare) {
+    let a = centered(area, 78, PREPARE_CONFIRM_HEIGHT);
+    f.render_widget(Clear, a);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        // AMARILLO y no rojo, al reves que el merge y la limpieza: aquellos avisan
+        // de algo que no se deshace y este no destruye nada. Es la misma familia de
+        // color que la marca `⚑` que esto acaba poniendo en la tarjeta — lo que
+        // significa es "algo va a esperar por ti", no "cuidado".
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(Span::styled(
+            // "Prepare", no "Deploy": el titulo del cuadro es lo primero que se
+            // lee, y un verbo que miente ahi contamina todo lo que viene debajo.
+            format!(" Prepare the deployment of {}? ", p.story_key),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            format!(" {} ", PREPARE_CONFIRM_KEYS),
+            Style::default().fg(DIM),
+        ));
+    let inner = block.inner(a);
+    f.render_widget(block, a);
+
+    let label =
+        |t: &str| Span::styled(format!("{:<w$}", t, w = CONFIRM_LABEL), Style::default().fg(FAINT));
+    // El presupuesto sale del ancho QUE HAY y no de una constante para 80
+    // columnas: el ancho del cuadro es un PORCENTAJE. Mismo criterio que en los
+    // otros dos cuadros.
+    let budget = confirm_value_for(inner.width);
+    let value = |t: String| Span::styled(clip_value(&t, budget), Style::default().fg(TEXT));
+    let full = inner.width as usize;
+
+    // LA URL, con su ausencia dicha en vez de omitida. Una fila que desapareciera
+    // dejaria un cuadro que parece completo, y el usuario no sabria que el prompt
+    // sale sin ese dato.
+    let (url, url_color) = match &p.pr_url {
+        Some(u) => (u.clone(), TEXT),
+        None => (PREPARE_NO_URL.to_string(), FAINT),
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            label("story"),
+            value(format!("{}  {}", p.story_key, p.summary)),
+        ]),
+        Line::from(vec![label("branch"), value(p.branch.clone())]),
+        Line::from(vec![
+            label("pull request"),
+            Span::styled(clip_value(&url, budget), Style::default().fg(url_color)),
+        ]),
+        Line::from(vec![
+            label("repo"),
+            value(p.repo.display().to_string()),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled("writes the prompt to", Style::default().fg(FAINT))),
+        Line::from(Span::styled(
+            clip_middle(&p.path_display(), full),
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            clip_value(PREPARE_CLOSING, full),
+            Style::default().fg(Color::Yellow),
+        )),
+    ];
+
+    // EL SOBRANTE SE DICE, igual que en los otros dos cuadros: por debajo del
+    // minimo declarado seguiria cayendose algo por abajo, y lo que se caeria seria
+    // justo la frase que dice que aqui no se despliega nada.
+    let visible = inner.height as usize;
+    if lines.len() > visible && visible > 0 {
+        let hidden = lines.len() - visible + 1;
+        lines.truncate(visible.saturating_sub(1));
+        lines.push(Line::from(Span::styled(
+            clip_value(
+                &format!(
+                    "… {} more {} cut off · nothing is deployed",
+                    hidden,
+                    plural_rows(hidden)
+                ),
+                full,
+            ),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    // SIN `wrap`, por lo mismo que los otros cuadros: cada fila se recorta ya al
+    // presupuesto del ancho que hay, y el wrap partiria una en dos empujando la
+    // frase de cierre fuera del cuadro.
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
 fn draw_help(f: &mut Frame, area: Rect, app: &App) {
     let a = centered(area, HELP_BOX.0, HELP_BOX.1);
     f.render_widget(Clear, a);
@@ -3622,6 +3908,7 @@ mod tests {
             "PROJECT-1234",
             &repo.to_string_lossy(),
             "feat/otra-rama-distinta",
+            None,
         );
         a.col = Col::InProgress;
         a.row = 0;
@@ -4399,7 +4686,7 @@ mod tests {
         // Es la leccion de T11 sin aplicar: la barra de estado se sobrescribe en
         // el siguiente refresco, asi que el badge es el unico rastro que dura.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_published("RM-9", "/x", "feat/rm-9", None);
         let screen = render_board(&a, 80, 24);
         assert!(
             screen.contains("PR open"),
@@ -4412,7 +4699,7 @@ mod tests {
         // aqui, desapareceria justo en el desenlace mas frecuente.
         let mut dead = board_with_assigned_pane("%260", false);
         dead.panes.clear();
-        dead.store.set_published("RM-9", "/x", "feat/rm-9");
+        dead.store.set_published("RM-9", "/x", "feat/rm-9", None);
         let screen = render_board(&dead, 80, 24);
         assert!(
             screen.contains("PR open"),
@@ -4436,7 +4723,7 @@ mod tests {
         // tarjeta sigue sin badge. Es la sonda que comprueba que se resuelve por
         // `story_key` de verdad y no que el badge se pinte a todo el mundo.
         let mut other = board_with_assigned_pane("%260", true);
-        other.store.set_published("VT-3", "/x", "feat/vt-3");
+        other.store.set_published("VT-3", "/x", "feat/vt-3", None);
         let screen = render_board(&other, 80, 24);
         assert!(
             !screen.contains("PR open"),
@@ -4453,7 +4740,7 @@ mod tests {
         // badge es el UNICO rastro que dura: es la misma leccion que costo el
         // badge de publicada.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_published("RM-9", "/x", "feat/rm-9", None);
         a.store.set_changes_requested("RM-9");
         let screen = render_board(&a, 80, 24);
         assert!(
@@ -4516,7 +4803,7 @@ mod tests {
     #[test]
     fn an_approved_story_says_so_without_claiming_it_can_be_merged() {
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_published("RM-9", "/x", "feat/rm-9", None);
         a.store.set_approved("RM-9");
         // SIN LA BARRA: lo que se mide es lo que LA TARJETA afirma, y la barra
         // pinta la lista de teclas —donde `[m] merge PR` dice lo que el usuario
@@ -4546,7 +4833,7 @@ mod tests {
         // como aprobada o con cambios pedidos. Decir eso sin que sea cierto es la
         // peor version de un aviso que miente.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_published("RM-9", "/x", "feat/rm-9", None);
         let screen = render_board(&a, 80, 24);
         assert!(!screen.contains("review changes"), "{}", screen);
         assert!(!screen.contains("approved"), "{}", screen);
@@ -4588,7 +4875,7 @@ mod tests {
         // que hay un Pull Request VIGILADO cuando el polling llevaba muerto desde
         // que se borro el worktree.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_published("RM-9", "/x", "feat/rm-9", None);
         a.store.polling_stopped.push("RM-9".into());
         let screen = render_board(&a, 80, 24);
         assert!(screen.contains("polling stopped"), "{}", screen);
@@ -4633,7 +4920,7 @@ mod tests {
         // la story lleva puesta justo cuando esto ocurre y la que se quedaba
         // afirmando que todo iba bien mientras el merge se perdia en la barra.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_published("RM-9", "/x", "feat/rm-9", None);
         a.store.set_approved("RM-9");
         // SONDA DE CONTROL: sin la duda, `⇧ approved` SI se ve. Sin esto, una
         // tarjeta que no pintara nada pasaria la asercion negativa de abajo.
@@ -4681,7 +4968,7 @@ mod tests {
         ];
         for (set, hidden) in cases {
             let mut a = board_with_assigned_pane("%260", true);
-            a.store.set_published("RM-9", "/x", "feat/rm-9");
+            a.store.set_published("RM-9", "/x", "feat/rm-9", None);
             set(&mut a.store);
             // SONDA DE CONTROL: sin la marca de polling parado, el veredicto SI se
             // ve. Sin esto, una tarjeta que no pintara nada pasaria el assert de
@@ -4714,7 +5001,7 @@ mod tests {
         // esperando al usuario. La precedencia es una cadena y hay que medir el
         // eslabon nuevo por los dos lados, no solo por el que se acaba de anadir.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_published("RM-9", "/x", "feat/rm-9", None);
         a.store.polling_stopped.push("RM-9".into());
         a.store.set_blocked("%260");
         let screen = render_board(&a, 80, 24);
@@ -5489,7 +5776,7 @@ mod tests {
         // gana a las cuatro que hablan de lo que aun puede pasarle. Se mide
         // PONIENDOLAS TODAS a la vez: con una sola, un orden equivocado pasaria.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_published("RM-9", "/x", "feat/rm-9", None);
         a.store.set_approved("RM-9");
         a.store.stop_polling("RM-9");
         a.store.set_merged("RM-9");
@@ -5527,7 +5814,7 @@ mod tests {
         // mergeada. Decir eso sin que sea cierto es lo peor que esta tarjeta puede
         // hacer: el merge es la unica operacion que no se deshace.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_published("RM-9", "/x", "feat/rm-9", None);
         a.store.set_approved("RM-9");
         let screen = render_cards(&a, 80, 24);
         assert!(!screen.contains("merged"), "{}", screen);
@@ -5550,7 +5837,7 @@ mod tests {
         // que rige a las otras cuatro marcas del Pull Request, y sin este test el
         // orden nuevo podria haberla roto por el camino.
         let mut a = board_with_assigned_pane("%260", true);
-        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_published("RM-9", "/x", "feat/rm-9", None);
         a.store.set_merged("RM-9");
         a.store.set_blocked("%260");
         let screen = render_cards(&a, 80, 24);
