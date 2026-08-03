@@ -2761,6 +2761,70 @@ mod tests {
         }
     }
 
+    /// El primero de una lista que el proyecto de verdad OFRECE, elegido con el
+    /// MISMO mecanismo que produccion (`jira::find_transition` sobre la lista de
+    /// transiciones disponibles).
+    ///
+    /// Se le pasan los candidatos en orden INVERSO al ofrecer para que el
+    /// resultado dependa del orden de la CONSTANTE y no del de la respuesta: si
+    /// la eleccion se hiciera por lo que Jira lista primero, saldria el otro.
+    fn first_offered(candidates: &[&str]) -> String {
+        use crate::jira::Transition;
+        let offered: Vec<Transition> = candidates
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(i, name)| Transition {
+                id: format!("{}", 100 + i),
+                name: format!("Move to {}", name),
+                to: (*name).to_string(),
+            })
+            .collect();
+        for c in candidates {
+            if let Some(t) = crate::jira::find_transition_for_tests(&offered, c) {
+                return t.to;
+            }
+        }
+        String::new()
+    }
+
+    #[test]
+    fn the_three_state_lists_are_read_in_the_order_they_are_written() {
+        // LAS TRES DOCS DICEN "en orden de preferencia" Y NADIE LO COMPROBABA:
+        // invertir `DEV_STATES`, `BLOCKED_STATES` y `REVIEW_STATES` a la vez
+        // dejaba las 511 pruebas en verde. El test que existia vivia en
+        // `jira.rs` y ataba el MECANISMO con un literal copiado a mano, asi que
+        // no tocaba la CONSTANTE: un literal copiado no ata la constante.
+        //
+        // Esto la ata contra el valor real. No se repite el mecanismo —de eso ya
+        // hay test en `jira.rs`— sino la TABLA: cual de los nombres manda cuando
+        // el proyecto ofrece TODOS. Que mande otro no es un detalle de estilo,
+        // porque la tarjeta acaba en una columna distinta del tablero.
+        assert_eq!(
+            first_offered(DEV_STATES),
+            "In Dev",
+            "el preferido para desarrollo es el PRIMERO de DEV_STATES"
+        );
+        assert_eq!(
+            first_offered(BLOCKED_STATES),
+            "Blocked",
+            "el preferido para bloqueo es el PRIMERO de BLOCKED_STATES"
+        );
+        assert_eq!(
+            first_offered(REVIEW_STATES),
+            "In Review",
+            "el preferido para revision es el PRIMERO de REVIEW_STATES"
+        );
+
+        // Y el orden ENTERO, no solo la cabeza: con solo la primera atada,
+        // intercambiar las dos ultimas de cada lista seguiria pasando. Los
+        // nombres van escritos porque lo que se ata es la TABLA; compararlos
+        // contra la propia constante no afirmaria nada.
+        assert_eq!(DEV_STATES, &["In Dev", "In Development", "In Progress"]);
+        assert_eq!(BLOCKED_STATES, &["Blocked", "Impediment", "On Hold"]);
+        assert_eq!(REVIEW_STATES, &["In Review", "Review", "Code Review"]);
+    }
+
     #[test]
     fn a_review_state_is_never_also_a_dev_or_blocked_state() {
         // Si un nombre estuviera en dos listas, publicar una story podria

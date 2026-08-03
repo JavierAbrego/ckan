@@ -9411,6 +9411,99 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn a_publish_whose_comment_failed_never_claims_the_url_reached_the_card() {
+        // EL MISMO DEFECTO QUE `a_failed_comment_is_never_reported_as_written`,
+        // en la mitad MAS CARA y sin atar: cambiar el brazo del fallo por un
+        // `· commented` —afirmar que se comento cuando el POST fallo— dejaba las
+        // 511 pruebas en verde.
+        //
+        // Aqui es peor que en el bloqueo. Si el comentario no entro, la url del
+        // Pull Request NO ESTA en la tarjeta, y esta barra es el UNICO sitio
+        // donde el usuario puede enterarse de que existe. Un `commented` falso
+        // le deja creyendo que el enlace esta en Jira: no lo busca, y el PR se
+        // queda sin que nadie lo mire.
+        let msg = done_summary(
+            "RM-9",
+            &Ok(orchestrator::Published {
+                url: "https://github.com/owner/repo/pull/7".into(),
+                reused_pr: false,
+                moved_to: Some("In Review".into()),
+                no_review_state: false,
+                move_failed: None,
+                comment_failed: Some("cannot reach jira: connection refused".into()),
+                comment_rejected: false,
+            }),
+        );
+        assert!(msg.contains("NOT commented"), "{}", msg);
+        // Y NO puede decir lo contrario. `· commented` es lo que produce la
+        // mutacion, y `NOT commented` no lo contiene: la barra que lo afirmara
+        // seria justo el mensaje que miente.
+        assert!(
+            !msg.contains(" · commented"),
+            "el POST fallo: no se puede afirmar que se comento: {}",
+            msg
+        );
+        // El motivo va entero, que es lo unico que le queda al usuario para
+        // saber por que en la tarjeta no hay nada.
+        assert!(msg.contains("connection refused"), "{}", msg);
+
+        // SONDA DE CONTROL: cuando SI se escribio, la barra lo dice. Sin esto,
+        // un mensaje que nunca dijera `commented` pasaria el test de arriba.
+        let ok = done_summary(
+            "RM-9",
+            &Ok(orchestrator::Published {
+                url: "https://github.com/owner/repo/pull/7".into(),
+                reused_pr: false,
+                moved_to: Some("In Review".into()),
+                no_review_state: false,
+                move_failed: None,
+                comment_failed: None,
+                comment_rejected: false,
+            }),
+        );
+        assert!(ok.contains(" · commented"), "{}", ok);
+        assert!(!ok.contains("NOT commented"), "{}", ok);
+    }
+
+    #[test]
+    fn a_changes_requested_whose_comment_failed_never_claims_it_was_written() {
+        // La tercera copia del mismo brazo, y tampoco estaba atada: la clase, no
+        // la instancia. Si el comentario no entro, en la tarjeta no queda ni una
+        // linea de que el revisor pidio cambios, y esta barra es el unico rastro.
+        let msg = changes_summary(
+            "RM-9",
+            &orchestrator::ChangesRequested {
+                moved_to: Some("In Progress".into()),
+                move_failed: None,
+                no_dev_state: false,
+                comment_failed: Some("cannot reach jira: connection refused".into()),
+                comment_rejected: false,
+            },
+        );
+        assert!(msg.contains("NOT commented"), "{}", msg);
+        assert!(
+            !msg.contains(" · commented"),
+            "el POST fallo: no se puede afirmar que se comento: {}",
+            msg
+        );
+        assert!(msg.contains("connection refused"), "{}", msg);
+
+        // SONDA DE CONTROL, por lo mismo que arriba.
+        let ok = changes_summary(
+            "RM-9",
+            &orchestrator::ChangesRequested {
+                moved_to: Some("In Progress".into()),
+                move_failed: None,
+                no_dev_state: false,
+                comment_failed: None,
+                comment_rejected: false,
+            },
+        );
+        assert!(ok.contains(" · commented"), "{}", ok);
+        assert!(!ok.contains("NOT commented"), "{}", ok);
+    }
+
+    #[test]
     fn a_url_without_a_number_never_invents_one() {
         // `pr_number` devuelve `None` antes que fabricar un `#0`: mandar al
         // usuario a un Pull Request que no existe seria un aviso que miente.
