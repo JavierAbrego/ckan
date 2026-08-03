@@ -14941,6 +14941,92 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
     }
 
+    /// Un `changes_summary` con los cuatro desenlaces que el llamante elige.
+    ///
+    /// Aparte porque lo usan DOS tests que miden cosas distintas del mismo
+    /// mensaje: uno lo que MIDE (columnas) y otro lo que DICE. Tenerlo una sola
+    /// vez es lo que impide que uno de los dos acabe midiendo un mensaje que el
+    /// otro ya no construye igual.
+    fn changes_msg(
+        moved: Option<&str>,
+        no_dev: bool,
+        rejected: bool,
+        failed: Option<&str>,
+    ) -> String {
+        changes_summary(
+            "PROJECT-1234",
+            &orchestrator::ChangesRequested {
+                moved_to: moved.map(|s| s.to_string()),
+                move_failed: (moved.is_none()).then(|| "x".to_string()),
+                no_dev_state: no_dev,
+                comment_failed: failed.map(|s| s.to_string()),
+                comment_rejected: rejected,
+            },
+        )
+    }
+
+    #[test]
+    fn the_changes_requested_message_never_says_it_moved_a_card_it_did_not_move() {
+        // QUE DICE el mensaje, que es lo que el test de las columnas NO mide.
+        //
+        // Aquel comprueba que CABE en la barra y nada mas, asi que cambiar
+        // `not moved: no dev state` por `card moved` lo pasa entero —lo
+        // comprobe— y produce una linea que AFIRMA algo que no ocurrio:
+        //
+        //   PROJECT-1234 · changes requested · card moved · commented
+        //
+        // El usuario leeria que su tarjeta se movio, iria a Jira a buscarla en la
+        // columna nueva y no estaria. Es el mismo defecto que el hermano viejo
+        // —`block_summary`— ya tiene atado con
+        // `a_project_without_a_blocked_state_still_gets_its_comment_and_says_so`;
+        // esta rama nacio en T13 sin su mitad equivalente.
+        //
+        // Se recorren TODAS las ramas sin `moved_to`, no solo la del `no dev
+        // state`: la regla es "si no se movio, el mensaje lo dice", y atar una
+        // sola instancia dejaria las otras dos abiertas a la misma mutacion.
+        for (m, caso) in [
+            (changes_msg(None, true, false, None), "no dev state"),
+            (changes_msg(None, false, false, None), "move failed"),
+            (changes_msg(None, true, true, Some("x")), "no dev state + comentario perdido"),
+            (changes_msg(None, false, true, Some("x")), "move failed + comentario perdido"),
+        ] {
+            assert!(
+                m.contains("not moved") || m.contains("NOT moved"),
+                "{}: la tarjeta NO se movio y el mensaje tiene que decirlo: {}",
+                caso,
+                m
+            );
+            // Y NO puede afirmar lo contrario a la vez. `card moved` es la frase
+            // del caso feliz, y aqui no hay caso feliz que anunciar.
+            assert!(
+                !m.contains("card moved"),
+                "{}: el mensaje afirma un movimiento que no ocurrio: {}",
+                caso,
+                m
+            );
+        }
+        // Y la CAUSA cuando se conoce y hay sitio para ella, que es lo que
+        // distingue "esto es normal en tu proyecto" de "algo se averio".
+        assert!(
+            changes_msg(None, true, false, None).contains("no dev state"),
+            "sin la causa, un proyecto sin estado de desarrollo parece una averia"
+        );
+        // SONDA DE CONTROL: cuando SI se movio, el mensaje lo dice. Sin esta
+        // mitad, un `changes_summary` que dijera "not moved" SIEMPRE pasaria
+        // todo lo de arriba y el test no mediria nada.
+        let moved = changes_msg(Some("In Progress"), false, false, None);
+        assert!(
+            moved.contains("card moved"),
+            "y cuando SI se movio tiene que decirlo: {}",
+            moved
+        );
+        assert!(
+            !moved.contains("not moved"),
+            "sin contradecirse: {}",
+            moved
+        );
+    }
+
     #[test]
     fn the_changes_requested_message_fits_the_status_bar_with_a_long_key() {
         // MEDIDO con `PROJECT-1234` y no con `RM-9`: la clave la elige el
@@ -14954,18 +15040,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // error de Jira ocupa el hueco del final por la misma razon que en
         // `block_summary`: si el POST no entro, esta barra es el unico sitio donde
         // queda algo.
-        let msg = |moved: Option<&str>, no_dev: bool, rejected: bool, failed: Option<&str>| {
-            changes_summary(
-                "PROJECT-1234",
-                &orchestrator::ChangesRequested {
-                    moved_to: moved.map(|s| s.to_string()),
-                    move_failed: (moved.is_none()).then(|| "x".to_string()),
-                    no_dev_state: no_dev,
-                    comment_failed: failed.map(|s| s.to_string()),
-                    comment_rejected: rejected,
-                },
-            )
-        };
+        let msg = changes_msg;
         for m in [
             msg(Some("In Progress"), false, false, None),
             msg(None, true, false, None),

@@ -4115,4 +4115,50 @@ mod tests {
             v
         );
     }
+
+    #[test]
+    fn the_order_of_preference_is_mine_and_not_the_one_jira_answers_in() {
+        // QUIEN MANDA EN LA ELECCION, que es lo que los tres de arriba NO atan.
+        //
+        // La funcion recorre MIS candidatos por fuera y busca cada uno en la
+        // respuesta; recorrer la RESPUESTA por fuera y buscarla en mis candidatos
+        // compila, deja el numero de peticiones igual (UN GET, UN POST) y pasa los
+        // tres tests de arriba —lo comprobe—, porque ninguno monta el unico caso
+        // que distingue las dos lecturas: DOS destinos disponibles con el que yo
+        // prefiero en SEGUNDO lugar. Los de arriba usan un servidor con un solo
+        // destino que casa, con ninguno, o con los tres y el preferido ya el
+        // primero: en esos, las dos formas eligen lo mismo.
+        //
+        // Aqui Jira ofrece `In Progress` PRIMERO y `In Development` DESPUES,
+        // mientras que en `DEV_STATES` el orden es al reves. La eleccion correcta
+        // es `In Development` —el primero de MIS candidatos que esta disponible—;
+        // la mutada seria `In Progress`, o sea el primero de la RESPUESTA. La
+        // tarjeta acaba en una columna DISTINTA del tablero segun cual mande, asi
+        // que no es un detalle de estilo.
+        let jira_offers_them_backwards: &'static str = r#"{"transitions":[
+            {"id":"21","name":"Start Progress","to":{"name":"In Progress"}},
+            {"id":"22","name":"Start Dev","to":{"name":"In Development"}}]}"#;
+        let (base, seen) = counting_server(
+            jira_offers_them_backwards,
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        );
+        let done = client_against(&base)
+            // Los mismos tres de `DEV_STATES` y en su orden real: el preferido
+            // que esta disponible es el SEGUNDO.
+            .transition_to_first_of("RM-9", &["In Dev", "In Development", "In Progress"])
+            .expect("the second candidate is available");
+        assert_eq!(
+            done.to, "In Development",
+            "the winner has to be the first of MY candidates that is available, \
+             not the first one Jira happens to list"
+        );
+        // Y por el `id`, que es lo que de verdad se escribio: si la eleccion se
+        // hiciera por el orden de la respuesta, el POST llevaria el `21`.
+        assert_eq!(done.id, "22", "and it moves with the id of THAT transition");
+        // UNA lectura y UNA escritura, como en el resto del modulo: la eleccion
+        // ocurre en memoria y no cuesta peticiones de mas.
+        let v = seen.lock().expect("the recorder");
+        assert_eq!(v.iter().filter(|h| h.starts_with("GET")).count(), 1, "{:?}", v);
+        assert_eq!(v.iter().filter(|h| h.starts_with("POST")).count(), 1, "{:?}", v);
+    }
 }
