@@ -340,6 +340,25 @@ pub fn poll_read_timeout() -> Duration {
     POLL_READ_TIMEOUT
 }
 
+/// El sufijo por el que se RECONOCE en el cable una peticion de comentario.
+///
+/// Solo tests, y se expone en vez de copiarlo porque un test que quiera saber que
+/// llego primero tiene que clasificar la peticion por la MISMA cadena con la que
+/// se construye la url: con un literal copiado, renombrar el endpoint dejaria el
+/// test verde clasificando todo como "lo otro". Ver
+/// `orchestrator::the_comment_is_sent_before_the_transition`.
+#[cfg(test)]
+pub fn comment_path() -> &'static str {
+    COMMENT_PATH
+}
+
+/// Lo mismo para las transiciones, y por lo mismo. GET y POST comparten ruta:
+/// quien clasifique tendra que mirar tambien el METODO si le importa cual es.
+#[cfg(test)]
+pub fn transitions_path() -> &'static str {
+    TRANSITIONS_PATH
+}
+
 /// Una story tal y como la usamos. Deliberadamente plana y minima.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Story {

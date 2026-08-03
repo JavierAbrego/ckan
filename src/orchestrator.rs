@@ -2177,11 +2177,22 @@ pub struct Landed {
 /// hay workflows que no ofrecen el salto. Cuando algo tiene que perderse, se
 /// pierde lo prescindible.
 ///
-/// # LA MARCA LOCAL NO SE ESCRIBE AQUI
+/// # LA MARCA LOCAL: AQUI SE DECIDE CUANDO, PERO LA ESCRIBE OTRO
 ///
-/// El orden LOCAL-PRIMERO lo cumple quien llama: la marca del merge se anota en
-/// disco ANTES de entrar aqui a hablar con Jira. Este modulo secuencia y no tiene
-/// estado propio; ver `app::merge_selected`.
+/// El orden LOCAL-PRIMERO exige que la marca del merge este EN DISCO antes de que
+/// esta funcion hable con Jira, y ese punto es de la secuencia: por eso llega como
+/// callback (`mark`) y se invoca entre el merge y el comentario. Lo que hace el
+/// callback es ESCRIBIR el fichero, no anotar un `bool` para despues; quien lo
+/// monta es `app::run_merge`, que es el unico que conoce el store. Este modulo
+/// secuencia y no tiene estado propio.
+///
+/// # QUIEN MANTIENE ESTE ORDEN
+///
+/// Los dos invariantes de arriba los ata un test cada uno, observados EN EL CABLE
+/// y no leidos: `the_local_mark_happens_before_the_first_request_to_jira` y
+/// `the_comment_is_sent_before_the_transition`. Sin ellos, mover el `mark()` detras
+/// de las peticiones o intercambiar comentario y transicion dejaba la suite verde,
+/// porque el estado FINAL es el mismo en los dos casos.
 ///
 /// # EL MERGE NO SE REINTENTA
 ///
@@ -2216,14 +2227,16 @@ pub fn merge_story(
         gh.merge_pr(story.worktree_path, story.branch)
             .map_err(|e| MergeError::Failed { source: e })?;
     }
-    // 3. LA MARCA LOCAL, antes de hablar con Jira. Es el orden LOCAL-PRIMERO: si
-    // Jira no contesta, el usuario ve igual en su tablero que el PR se mergeo, y
-    // ademas es lo que impide que un segundo `m` vuelva a mergear.
+    // 3. LA MARCA LOCAL —ESCRITA EN DISCO— antes de hablar con Jira. Es el orden
+    // LOCAL-PRIMERO: si Jira no contesta, el usuario ve igual en su tablero que el
+    // PR se mergeo, y ademas es lo que impide que un segundo `m` vuelva a mergear.
     //
     // Se recibe como callback y no se escribe aqui porque este modulo NO TIENE
     // ESTADO PROPIO ni conoce el store; lo que si le corresponde es decidir EN QUE
     // PUNTO de la secuencia ocurre, que es justo lo que un `store.set_merged()`
-    // suelto en `app.rs` no podria garantizar.
+    // suelto en `app.rs` no podria garantizar. Lo que `mark` hace es LLEGAR AL
+    // DISCO —ver `app::run_merge`—, no apuntar una intencion que se escriba luego:
+    // lo que sobrevive a un corte aqui es el fichero, no la memoria.
     mark();
     let mut out = Landed::default();
     // 4. EL COMENTARIO, con la url... NO: con lo que consta. Es UN solo comentario
@@ -2241,6 +2254,10 @@ pub fn merge_story(
     }
     // 5. LA TARJETA, al estado terminal. NO se inventa estado si el workflow no
     // ofrece ninguno: se avisa con el error TIPADO, igual que `move_to_dev`.
+    //
+    // El orden comentario -> transicion lo MANTIENE
+    // `the_comment_is_sent_before_the_transition`, que lo observa en el cable:
+    // intercambiar los dos bloques deja la suite roja.
     match move_to_done(client, story.key) {
         Ok(to) => out.moved_to = Some(to),
         Err(e) => {
@@ -4400,7 +4417,7 @@ mod tests {
         let scratch = crate::testtmp::Scratch::new("orch-merge-order");
         let cwd = scratch.join("wt");
         std::fs::create_dir_all(&cwd).expect("el test necesita su directorio");
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let base = counting_jira(seen.clone());
         let client = crate::jira::JiraClient::new(&crate::config::JiraConfig {
             url: base,
@@ -4421,7 +4438,7 @@ mod tests {
                 branch: "feat/rm-9",
             },
             &mut || {
-                let n = *seen_for_cb.lock().expect("el contador del servidor");
+                let n = seen_for_cb.lock().expect("el contador del servidor").len();
                 *probe.lock().expect("la sonda") = Some(n);
             },
         );
@@ -4440,7 +4457,7 @@ mod tests {
         // SONDA DE CONTROL: el servidor SI recibio peticiones despues, o sea que el
         // cero de arriba es un orden y no un servidor mudo. Sin esto, un montaje en
         // el que Jira nunca se llamara pasaria la asercion anterior.
-        let total = *seen.lock().expect("el contador del servidor");
+        let total = seen.lock().expect("el contador del servidor").len();
         assert!(
             total > 0,
             "el montaje tiene que llegar a hablar con Jira: si no, el 0 de arriba \
@@ -4448,13 +4465,93 @@ mod tests {
         );
     }
 
-    /// Un Jira que CUENTA las peticiones que recibe y contesta a todas.
+    #[test]
+    fn the_comment_is_sent_before_the_transition() {
+        // EL COMENTARIO ANTES DEL MOVIMIENTO, OBSERVADO EN EL CABLE.
+        //
+        // El doc de `merge_story` afirma que el comentario va primero "porque es lo
+        // IRREEMPLAZABLE": es la unica linea que queda en el historial de la
+        // tarjeta, mientras que mover es lo opcional —hay workflows que no ofrecen
+        // el salto—. Cuando algo tiene que perderse, se pierde lo prescindible.
+        //
+        // Un invariante escrito en un comentario tiene que estar MANTENIDO por
+        // alguien, y hasta este test no lo estaba: MEDIDO, intercambiando los dos
+        // bloques de `merge_story` la suite entera seguia verde, porque el estado
+        // final es el mismo. En el hermano `apply_changes_requested` el orden si es
+        // observable via `POLL_WRITE_BUDGET`, pero este camino usa el cliente SIN
+        // ACOTAR (ver `app::run_merge`), asi que el presupuesto no sirve de sonda.
+        //
+        // Lo que si lo ata es MIRAR EL ORDEN EN QUE LLEGARON: el servidor apunta
+        // cada peticion al recibirla, y se comprueba que la del comentario esta
+        // ANTES que la primera de transiciones.
+        let scratch = crate::testtmp::Scratch::new("orch-merge-comment-first");
+        let cwd = scratch.join("wt");
+        std::fs::create_dir_all(&cwd).expect("el test necesita su directorio");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let base = counting_jira(seen.clone());
+        let client = crate::jira::JiraClient::new(&crate::config::JiraConfig {
+            url: base,
+            email: "x@example.com".into(),
+            token: crate::config::Secret::new("t"),
+        });
+        let gh = Gh::at(crate::github::fake_gh_for_tests("gh-merge-ok"));
+        let out = merge_story(
+            &client,
+            &gh,
+            &MergeRef {
+                key: "RM-9",
+                worktree_path: &cwd,
+                branch: "feat/rm-9",
+            },
+            &mut || {},
+        );
+        // La condicion sin la que esto no mide nada: el camino llego hasta el
+        // final. Con un merge que falla no hay ni comentario ni transicion, y las
+        // dos busquedas de abajo saldrian `None` por el motivo equivocado.
+        assert!(
+            matches!(out, Ok(Merged::Done(_))),
+            "el merge tiene que salir bien para que haya las dos peticiones: {:?}",
+            out
+        );
+        let log = seen.lock().expect("el registro del servidor").clone();
+        // Se clasifica por la MISMA cadena con la que `jira.rs` construye la url, no
+        // por un literal copiado: si el endpoint se renombra, esto tiene que
+        // enterarse en vez de seguir verde clasificandolo todo como "lo otro".
+        let comment = log
+            .iter()
+            .position(|l| l.contains(crate::jira::comment_path()));
+        let transition = log
+            .iter()
+            .position(|l| l.contains(crate::jira::transitions_path()));
+        let (comment, transition) = match (comment, transition) {
+            (Some(c), Some(t)) => (c, t),
+            _ => panic!(
+                "el montaje tiene que producir LAS DOS peticiones; si falta una, el \
+                 orden no se puede medir. Recibidas: {:?}",
+                log
+            ),
+        };
+        assert!(
+            comment < transition,
+            "el comentario tiene que llegar ANTES que la transicion: es lo \
+             irreemplazable, y si algo se pierde se pierde el movimiento. Llegaron \
+             en este orden: {:?}",
+            log
+        );
+    }
+
+    /// Un Jira que APUNTA, EN ORDEN, la primera linea de cada peticion que recibe,
+    /// y contesta a todas.
     ///
-    /// Existe para poder observar el ORDEN de los efectos y no solo su resultado:
-    /// el contador se lee DESDE DENTRO de la secuencia. Es la costura minima que
-    /// hace falta, y vive aqui —en el modulo que secuencia— porque es aqui donde
-    /// el orden se decide.
-    fn counting_jira(seen: std::sync::Arc<std::sync::Mutex<usize>>) -> String {
+    /// Existe para poder observar el ORDEN de los efectos y no solo su resultado, y
+    /// se lee de dos maneras: cuantas van —`len()`, desde DENTRO de la secuencia—
+    /// y cual fue antes que cual —la lista, al final—. Es la costura minima que
+    /// hace falta, y vive aqui —en el modulo que secuencia— porque es aqui donde el
+    /// orden se decide.
+    ///
+    /// La linea entera y no solo la ruta: GET y POST de transiciones comparten url
+    /// (ver `jira::transitions_path`), asi que sin el metodo no se distinguen.
+    fn counting_jira(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
         let listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("el test necesita un puerto local");
         let base = format!(
@@ -4488,12 +4585,12 @@ mod tests {
                         _ => continue,
                     }
                 }
-                // SE CUENTA AL RECIBIR, antes de contestar: lo que se quiere saber
-                // es cuando LLEGO la peticion, no cuando se resolvio.
-                if let Ok(mut n) = seen.lock() {
-                    *n += 1;
-                }
                 let head = req.lines().next().unwrap_or("").to_string();
+                // SE APUNTA AL RECIBIR, antes de contestar: lo que se quiere saber
+                // es cuando LLEGO la peticion, no cuando se resolvio.
+                if let Ok(mut log) = seen.lock() {
+                    log.push(head.clone());
+                }
                 let body = if head.contains("/transitions") && head.starts_with("GET") {
                     r#"{"transitions":[{"id":"31","name":"Finish","to":{"name":"Done"}}]}"#
                 } else {

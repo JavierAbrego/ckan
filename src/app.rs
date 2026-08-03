@@ -3307,24 +3307,31 @@ impl App {
     /// pasa lo que necesita, se le da POR DONDE escribir la marca local, y se
     /// traduce el resultado a estado de la aplicacion.
     ///
-    /// # LA MARCA SE ESCRIBE DENTRO DE LA SECUENCIA, no despues
+    /// # LA MARCA SE ESCRIBE EN DISCO DENTRO DE LA SECUENCIA, no despues
     ///
-    /// El orden LOCAL-PRIMERO exige que la marca del disco este puesta ANTES de
-    /// hablar con Jira, y eso es un punto DE LA SECUENCIA: entre el merge y el
-    /// comentario. Escribirla aqui, al volver, la dejaria detras de las tres
-    /// peticiones a Jira — y un corte en medio dejaria el PR mergeado sin ningun
-    /// rastro local, o sea a un `m` de distancia de intentarlo otra vez.
+    /// El orden LOCAL-PRIMERO exige que la marca este EN EL DISCO antes de hablar
+    /// con Jira, y eso es un punto DE LA SECUENCIA: entre el merge y el comentario.
+    /// Escribirla al volver la dejaria detras de las tres peticiones —cliente sin
+    /// acotar: hasta ~2 minutos— y un corte en medio dejaria el Pull Request
+    /// mergeado sin ningun rastro local, o sea a un `m` de distancia de intentarlo
+    /// otra vez.
     ///
-    /// Por eso viaja como callback: el orchestrator decide CUANDO y este modulo QUE
-    /// se escribe. El orchestrator no conoce el store y no puede tener estado
-    /// propio.
+    /// Por eso el callback ESCRIBE, y no pone un `bool` que se mire despues: con un
+    /// `bool`, el orchestrator decidiria cuando se toma la decision pero no cuando
+    /// llega al disco, que es lo unico que sobrevive al corte. El orchestrator
+    /// decide CUANDO y este modulo QUE se escribe, porque no conoce el store ni
+    /// tiene estado propio.
+    ///
+    /// El prestamo se resuelve tomando los campos POR SEPARADO —`self.source` en
+    /// lectura para hablar por red, `self.store` en escritura para la marca—, que
+    /// son disjuntos y el compilador los distingue mientras no se pase `self`
+    /// entero.
     pub fn run_merge(&mut self, m: Merge) {
         let state = self.state.clone();
-        // El store se presta al callback, asi que no puede estar prestado tambien
-        // por `self.source`. Se sacan las dos mitades antes: `merged` es lo que la
-        // marca escribe, y el `Source` lo que habla por red.
-        let mut marked = false;
         let key = m.story_key.clone();
+        // Los dos campos por separado, y no `self`: el callback escribe en el store
+        // MIENTRAS el orchestrator tiene prestada la fuente.
+        let store = &mut self.store;
         let Source::Jira(j) = &self.source else {
             return;
         };
@@ -3342,18 +3349,14 @@ impl App {
         // Y por eso el presupuesto del ciclo NO SE TOCA: este camino no corre
         // dentro de el, asi que la cota `REVIEW_BUDGET + peor caso = REVIEW_POLL`
         // sigue valiendo tal cual.
-        let out = orchestrator::merge_story(&j.client, &j.gh, &story, &mut || marked = true);
-        // La marca, ya con `self.source` libre. El `bool` viaja desde dentro de la
-        // secuencia porque es AHI donde el orden importa; lo que se retrasa hasta
-        // aqui es solo el prestamo, no la decision.
-        if marked {
-            self.store.set_merged(&key);
-            // Y AL DISCO en el acto: un estado que decide si una operacion
-            // IRREVERSIBLE se vuelve a disparar no puede vivir solo en memoria. Si
-            // ckan muriera entre esta linea y el `persist` del final, el `m`
-            // siguiente volveria a pedir el merge.
-            self.store.save_without_pruning(&state);
-        }
+        let out = orchestrator::merge_story(&j.client, &j.gh, &story, &mut || {
+            // ANOTAR Y ESCRIBIR, en la misma llamada: un estado que decide si una
+            // operacion IRREVERSIBLE se vuelve a disparar no puede quedarse en
+            // memoria hasta el `persist` del final, porque lo que hay en medio es
+            // justo la parte que puede cortarse.
+            store.set_merged(&key);
+            store.save_without_pruning(&state);
+        });
         match out {
             Ok(orchestrator::Merged::Done(landed)) => {
                 self.status = merged_summary(&key, &landed, false);
@@ -8821,8 +8824,17 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// `Done` va con el nombre real y no con uno inventado: es el que MEDIDO tienen
     /// RM y VT, o sea el caso que el usuario va a vivir.
     fn a_jira_that_also_merges() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        a_jira_that_also_merges_watching(|_| {})
+    }
+
+    /// El mismo Jira, con MIRILLA. Ver `recording_server_watching`: la primera
+    /// peticion que reciba cae DENTRO de la secuencia del merge, asi que es desde
+    /// donde se puede mirar el disco a media operacion.
+    fn a_jira_that_also_merges_watching(
+        watch: impl Fn(&str) + Send + 'static,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let base = recording_server(
+        let base = recording_server_watching(
             vec![
                 (
                     "GET /transitions",
@@ -8843,6 +8855,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 ),
             ],
             seen.clone(),
+            watch,
         );
         (base, seen)
     }
@@ -8958,6 +8971,29 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         routes: Vec<(&'static str, String)>,
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) -> String {
+        // Sin mirilla: la inmensa mayoria de los tests solo quiere lo que se
+        // escribio, no lo que pasaba fuera cuando llego.
+        recording_server_watching(routes, seen, |_| {})
+    }
+
+    /// Como `recording_server`, pero ademas deja MIRAR EL MUNDO en el instante en
+    /// que cada peticion llega, antes de contestarla.
+    ///
+    /// Existe para medir un ORDEN entre un efecto LOCAL y la parte remota. El
+    /// estado final no lo distingue —el `persist` del final escribe lo mismo que la
+    /// marca, asi que un test que lea el disco al terminar mide un efecto que otra
+    /// cosa produce igual—, y lo unico que separa las dos escrituras es OBSERVAR EL
+    /// DISCO MIENTRAS la secuencia esta a medias. La primera peticion a Jira es
+    /// justo ese momento: cae DESPUES del callback y ANTES de que `run_merge`
+    /// vuelva.
+    ///
+    /// La mirilla corre en el hilo del servidor, asi que solo puede tocar lo que
+    /// sea `Send`: aqui, leer un fichero.
+    fn recording_server_watching(
+        routes: Vec<(&'static str, String)>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        watch: impl Fn(&str) + Send + 'static,
+    ) -> String {
         let listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("el test necesita un puerto local");
         let base = format!(
@@ -9000,6 +9036,9 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 if let Ok(mut v) = seen.lock() {
                     v.push(req.clone());
                 }
+                // LA MIRILLA, antes de contestar: lo que se quiere saber es como
+                // estaba el mundo cuando la peticion LLEGO.
+                watch(&head);
                 let r = routes
                     .iter()
                     .find(|(pat, _)| pat.split_whitespace().all(|tok| head.contains(tok)))
@@ -16748,18 +16787,20 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
-    fn the_merge_mark_is_written_before_jira_is_touched() {
-        // EL ORDEN LOCAL-PRIMERO, medido por su EFECTO y no leyendo el codigo.
-        //
-        // La marca del merge tiene que estar en DISCO antes de que ckan hable con
-        // Jira. Si estuviera detras, un Jira que no contesta dejaria el Pull
-        // Request MERGEADO y sin ningun rastro local — o sea la story a un `m` de
-        // que alguien pidiera un SEGUNDO merge, que es lo unico que este proyecto
-        // no puede permitirse.
+    fn the_merge_mark_survives_a_jira_that_never_answers() {
+        // LA MARCA NO DEPENDE DE QUE JIRA CONTESTE, y el segundo `m` tampoco.
         //
         // Se provoca con un Jira que NO RESPONDE A NADA (un puerto muerto): ni el
-        // comentario ni la transicion llegan, y la marca tiene que estar puesta
-        // igual. Con la marca detras de las dos, este test se pone rojo.
+        // comentario ni la transicion llegan, y la marca tiene que quedar en disco
+        // igual — porque si no, el Pull Request queda MERGEADO sin rastro local, o
+        // sea la story a un `m` de que alguien pidiera un SEGUNDO merge.
+        //
+        // LO QUE ESTE TEST *NO* ATA, y por eso existe el de al lado: el MOMENTO en
+        // que la marca llega al disco. Aqui se lee cuando `run_merge` ya termino, y
+        // ahi el `persist()` final ha escrito lo mismo — un test que mide un efecto
+        // que otra cosa produce igual no ata ese efecto. El momento lo ata
+        // `the_merge_mark_reaches_the_disk_before_the_first_request_to_jira`, que
+        // mira el fichero DESDE DENTRO de la operacion.
         let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-local-first") else {
             return;
         };
@@ -16816,6 +16857,86 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             1,
             "UN SOLO merge aunque Jira se cayera: {:?}",
             gh_log(&repo)
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_merge_mark_reaches_the_disk_before_the_first_request_to_jira() {
+        // LA MARCA EN EL DISCO, LEIDA A MEDIA OPERACION.
+        //
+        // El test de arriba lee el disco cuando `run_merge` YA TERMINO, y ahi el
+        // `persist()` final ha escrito lo mismo: no puede distinguir las dos
+        // escrituras. MEDIDO: quitando la escritura de la marca, la suite entera
+        // seguia verde (566) y el compilador delataba el hueco con un `unused
+        // variable: state`. Un test que mide un efecto que otra cosa produce igual
+        // no ata ese efecto.
+        //
+        // Lo que si lo ata es leer el disco MIENTRAS: la primera peticion a Jira
+        // cae DESPUES de la marca y ANTES del `persist()`, asi que el servidor
+        // —desde su hilo, con `Store::load`, que es produccion— ve exactamente la
+        // ventana que importa. Si la marca fuera solo un `bool` en memoria hasta el
+        // final, en ese instante el fichero no la tendria.
+        //
+        // Importa porque el cliente de este camino NO ESTA ACOTADO (ver
+        // `run_merge`): hasta tres peticiones a Jira con 10 s de connect y 30 s de
+        // read son hasta ~2 minutos con el Pull Request mergeado y el disco sin
+        // rastro, o sea la story a un `m` de un SEGUNDO merge.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-mark-on-disk") else {
+            return;
+        };
+        // Lo que la mirilla necesita: donde mirar, y desde cuando. El `StateDir` no
+        // se sabe hasta que el `App` existe, y el `App` necesita la url del
+        // servidor: por eso viaja por aqui y no como parametro.
+        let watched = std::sync::Arc::new(std::sync::Mutex::new(None::<StateDir>));
+        // Lo que la mirilla VIO en la primera peticion del merge. `None` mientras no
+        // haya mirado: el montaje habla con Jira antes (publicar, un ciclo de
+        // review), y esas peticiones no son la ventana que se mide.
+        let seen_on_disk = std::sync::Arc::new(std::sync::Mutex::new(None::<bool>));
+        let where_to_look = watched.clone();
+        let probe = seen_on_disk.clone();
+        let (base, _seen) = a_jira_that_also_merges_watching(move |_head| {
+            let Ok(dir) = where_to_look.lock() else {
+                return;
+            };
+            let Some(dir) = dir.as_ref() else {
+                // Todavia no armada: esto es el montaje, no el merge.
+                return;
+            };
+            let mut slot = match probe.lock() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            if slot.is_none() {
+                // SOLO LA PRIMERA: las de despues ya no dicen nada del orden.
+                *slot = Some(Store::load(dir).is_merged("RM-9"));
+            }
+        });
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e");
+        // ARMAR la mirilla justo antes de la tecla: a partir de aqui, la siguiente
+        // peticion que reciba el servidor es la del merge.
+        *watched.lock().expect("la mirilla") = Some(a.state().clone());
+
+        assert!(press_m(&mut a), "{}", a.status);
+
+        // 1. EL MERGE OCURRIO: sin esto, un camino que no mergeara pasaria el resto.
+        assert_eq!(merges(&repo), 1, "{:?}", gh_log(&repo));
+        // 2. Y LA MIRILLA MIRO: si no, el `None` de abajo no distinguiria "la marca
+        //    no estaba" de "nadie llego a mirar". Es la sonda de control.
+        let on_disk = seen_on_disk
+            .lock()
+            .expect("la mirilla")
+            .expect("la primera peticion del merge tiene que haber llegado al servidor");
+        // 3. LA MARCA YA ESTABA EN EL FICHERO cuando Jira recibio la primera
+        //    peticion. Es la propiedad entera: el `persist()` del final llega
+        //    despues y por tanto no puede ser quien la puso.
+        assert!(
+            on_disk,
+            "cuando Jira recibio la primera peticion, el disco todavia no tenia la \
+             marca del merge: un corte ahi deja el Pull Request mergeado sin rastro \
+             local, a un `m` de un segundo merge. Barra: {}",
+            a.status
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
