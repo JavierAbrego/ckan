@@ -8089,6 +8089,143 @@ mod tests {
         }
     }
 
+    /// LAS TECLAS QUE LA BARRA DESCARTA, DERIVADAS DE LA PANTALLA DIBUJADA.
+    ///
+    /// Un item se da por descartado si NO aparece ENTERO en la barra —el mismo
+    /// criterio que `keys_drawn_whole`, y por el mismo motivo: `[p]repare` cortado
+    /// a `[p]r` no le dice al usuario nada de lo que hace `p`, asi que cuenta como
+    /// descartado. De cada item descartado salen TODAS sus teclas, porque un solo
+    /// item puede nombrar varias (`[n]ew [e]dit [d]el`) y perderlo las pierde las
+    /// tres a la vez.
+    ///
+    /// NO se supone la lista: se deriva de la LINEA COMPUESTA, igual que hace
+    /// `the_status_bar_never_draws_fewer_keys_than_it_does_today`. Escribirla a
+    /// mano seria un literal que envejece con el primer cambio de presupuesto, y
+    /// entonces el test mediria una poblacion que ya no es la que se descarta.
+    fn keys_dropped_by(keys: &str, bar: &str) -> Vec<char> {
+        keys.split("  ")
+            .filter(|item| !item.is_empty())
+            .filter(|item| !bar.contains(*item))
+            .flat_map(keys_named_by)
+            .collect()
+    }
+
+    #[test]
+    fn every_key_the_bar_drops_at_80_columns_is_in_the_help() {
+        // LA CONDICION QUE T14b PUSO A «DESCARTAR POR EL FINAL».
+        //
+        // La barra RECUERDA y la ayuda REFERENCIA: descartar por el final solo es
+        // aceptable si lo descartado se puede ENCONTRAR. *Un texto que no se
+        // renderiza no existe*, asi que una tecla que la barra no pinta y la ayuda
+        // no documenta no existe para el usuario EN NINGUN SITIO.
+        //
+        // POR QUE NO BASTA `every_key_the_bars_drop_is_in_the_help`, que esta
+        // justo encima: aquel recorre TODAS las teclas de la constante y solo coge
+        // las de UNA letra (`announced_keys`). Con eso, las que se descartan de
+        // verdad —MEDIDAS aqui: `[1-9] lane` y `[J/K] swimlane` en tmux— quedan
+        // FUERA de su poblacion, que es justo al reves de lo que hace falta. Este
+        // test invierte la pregunta: primero se mide QUE se cae, y despues se
+        // exige que eso este documentado.
+        //
+        // MEDIDO en este ciclo, a 80x24 y con el estado mas corto que existe
+        // (`ready`, que deja 69 columnas a las teclas):
+        //
+        // ```text
+        // jira: [p]repare (cortada a `[p]r`), [v]erify, [w]orktree
+        // tmux: [n]ew [e]dit [d]el, [y] copy, [1-9] lane, [J/K] swimlane,
+        //       [R] rename, [r]efresh
+        // ```
+        //
+        // Que `[v]erify` y `[w]orktree` se caigan es CORRECTO y esta decidido: `w`
+        // es la unica destructiva y la menos frecuente, `v` se usa una vez por
+        // story. Lo que este test ata no es que quepan —no caben— sino que quien
+        // las busque las encuentre en la ayuda, que tiene scroll desde T14b.
+        //
+        // LAS DOS BARRAS, porque *la clase, no la instancia*: este defecto llego
+        // hasta aqui por arreglar una barra y no mirar la hermana.
+        for (name, keys, help, mut app) in [
+            (
+                "jira",
+                JIRA_BOARD_KEYS,
+                JIRA_HELP,
+                board_with_assigned_pane("%260", false),
+            ),
+            ("tmux", TMUX_BOARD_KEYS, TMUX_HELP, tmux_board()),
+        ] {
+            // El estado MAS CORTO es el que deja MAS sitio a las teclas: lo que se
+            // cae con el se cae con cualquiera. Medir con uno largo inflaria la
+            // poblacion y taparia el caso que importa.
+            app.status = SHORTEST_STATUS.to_string();
+            let bar = drawn_status_bar(&app);
+            let dropped = keys_dropped_by(keys, &bar);
+
+            for key in &dropped {
+                assert!(
+                    help_documents(help, *key),
+                    "la barra de `{}` DESCARTA `{}` a 80 columnas y la ayuda no la \
+                     documenta: el usuario no la ve en la barra ni la encuentra \
+                     donde tiene que ir a buscarla.\nbarra: [{}]",
+                    name,
+                    key,
+                    bar
+                );
+            }
+
+            // Y QUE LA POBLACION NO ESTE VACIA. Sin esta cota, un `keys_dropped_by`
+            // roto —o una barra que un dia lo dibujara todo— dejaria el bucle sin
+            // una sola vuelta y el test pasaria sin medir nada, que es la forma mas
+            // silenciosa de perder una red.
+            assert!(
+                !dropped.is_empty(),
+                "la barra de `{}` no descarta ninguna tecla a 80 columnas: si eso es \
+                 cierto, este test ya no mide nada y hay que replantearlo.\nbarra: [{}]",
+                name,
+                bar
+            );
+        }
+    }
+
+    #[test]
+    fn the_help_lookup_of_the_dropped_keys_can_fail() {
+        // SONDA DE CONTROL del test de arriba: *demuestra que tu sonda PUEDE
+        // fallar*. Sin esto, «ninguna descartada falta en la ayuda» podria
+        // significar solo que `help_documents` dice que si a todo.
+        //
+        // Se comprueba sobre las DOS ayudas y con una tecla que ninguna documenta.
+        for (name, help) in [("TMUX_HELP", TMUX_HELP), ("JIRA_HELP", JIRA_HELP)] {
+            assert!(
+                !help_documents(help, 'z'),
+                "`{}` no puede documentar `z`, o la comprobacion de las descartadas \
+                 no podria fallar nunca",
+                name
+            );
+            // Y el SI, sobre una tecla que las dos ayudas SI documentan: una sonda
+            // que solo mide el no podria estar diciendo que no a todo.
+            assert!(
+                help_documents(help, 's'),
+                "`{}` documenta `s` y la sonda dice que no: entonces diria que no a \
+                 todo y el test de arriba pasaria por el motivo equivocado",
+                name
+            );
+        }
+    }
+
+    /// Si la ayuda DOCUMENTA una tecla, en cualquiera de las formas en que la
+    /// escribe: la fila `   <tecla>   <que hace>` de la mayoria, `   1 … 9   ` del
+    /// rango de lanes y `   shift+J   ` de las de swimlane.
+    ///
+    /// Se ancla al comienzo de linea y no se hace un `contains` suelto: la letra
+    /// `s` aparece en cualquier palabra inglesa, y con un `contains` toda tecla
+    /// pareceria documentada — la sonda de control no podria fallar jamas.
+    fn help_documents(help: &str, key: char) -> bool {
+        help.contains(&format!("\n   {} ", key))
+            || help.contains(&format!("\n   shift+{} ", key))
+            // `[1-9] lane` se documenta como un RANGO, que es como el usuario lo
+            // lee; exigir una fila por digito seria pedirle a la ayuda una forma
+            // que nunca ha tenido.
+            || (key.is_ascii_digit() && help.contains("\n   1 … 9 "))
+    }
+
     /// Las teclas que `main.rs` ata en un brazo, LEIDAS DEL FUENTE. Es la fuente
     /// INDEPENDIENTE de la poblacion: lo que el binario hace de verdad, y no lo
     /// que la barra dice que hace.
