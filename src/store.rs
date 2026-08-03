@@ -210,6 +210,36 @@ pub struct Store {
     /// cuando el hecho que lo motivo ha dejado de ser cierto.
     #[serde(default)]
     pub polling_stopped: Vec<String>,
+    /// Stories cuyo `pr merge` acabo SIN QUE CONSTE SI OCURRIO.
+    ///
+    /// # POR QUE ESTO EXISTE, Y POR QUE NO PODIA VIVIR EN LA BARRA
+    ///
+    /// Es el unico aviso del proyecto que dice "puede que la operacion irreversible
+    /// se haya hecho, ve a mirar GitHub antes de reintentar", y hasta esta ronda su
+    /// unico rastro era la barra de estado. La barra es EFIMERA POR DISENO —lo que
+    /// costo T13— y ademas la pisaba el ciclo de reviews EN LA MISMA VUELTA del
+    /// bucle: `GH_TIMEOUT` y `REVIEW_POLL` valen los dos 60 s, asi que todo merge
+    /// que se colgara hasta el tope tenia su desenlace destruido garantizado, y el
+    /// ambiguo es justo el lento. MEDIDO leyendo la pantalla: `merging …` en el
+    /// primer frame, `checking reviews · 1 story…` en el siguiente, y
+    /// `MERGE UNCONFIRMED` en NINGUNO.
+    ///
+    /// Los dos topes NO se tocan: el defecto no es que coincidan, es que un aviso
+    /// irrenunciable viviera solo en un sitio efimero. Esta lista es el rastro
+    /// durable, y de ella sale la marca `⚑` de la tarjeta.
+    ///
+    /// NO es la marca del merge: `merged` afirma que el Pull Request esta mergeado
+    /// y esta afirma que NO SE SABE. Meterlas en la misma lista convertiria un "no
+    /// consta" en un "hecho" —y de paso cortaria el `m` siguiente por idempotencia,
+    /// que es una decision que aqui no se puede tomar: quien tiene que decidir es el
+    /// usuario, mirando GitHub.
+    ///
+    /// Va por `story_key` como las demas marcas, y por el mismo motivo. La retirada
+    /// la deciden `set_published` (via `clear_reviews`: hay un PR nuevo, lo que esto
+    /// afirma es del anterior) y el merge que SI consta (`set_merged`: la duda se
+    /// resolvio).
+    #[serde(default)]
+    pub merge_unconfirmed: Vec<String>,
     /// POR DONDE EMPIEZA el ciclo de review, para que el corte del presupuesto se
     /// reparta entre ARRANQUES y no solo dentro de uno.
     ///
@@ -437,6 +467,7 @@ impl Default for Store {
             approved: Vec::new(),
             merged: Vec::new(),
             polling_stopped: Vec::new(),
+            merge_unconfirmed: Vec::new(),
             // Por el principio: es lo que hacia antes de persistirse, y sigue
             // siendo lo correcto para un board que nunca ha corrido un ciclo.
             review_cursor: 0,
@@ -801,6 +832,11 @@ impl Store {
         // review, y un review descartado no des-mergea nada. Esa es exactamente la
         // frontera entre las dos funciones.
         self.merged.retain(|k| k != story_key);
+        // Y LA DUDA DEL MERGE, por el mismo criterio que la marca de arriba: lo que
+        // afirma es del Pull Request ANTERIOR, y quien llama a esto acaba de
+        // registrar uno nuevo. Dejarla puesta mandaria al usuario a mirar en GitHub
+        // el desenlace de un merge que ya no es el suyo.
+        self.merge_unconfirmed.retain(|k| k != story_key);
     }
 
     /// Retira las dos marcas VISIBLES del review —cambios pedidos y aprobada— sin
@@ -845,6 +881,37 @@ impl Store {
             return false;
         }
         self.merged.push(story_key.to_string());
+        // Y LA DUDA SE RETIRA AQUI, en la misma llamada: si un merge posterior SI
+        // consta, lo que `merge_unconfirmed` pedia —ir a mirar GitHub— ya esta
+        // contestado, y dejar el `⚑` puesto mandaria al usuario a comprobar algo
+        // que la tarjeta acaba de afirmar. Es la regla de siempre: un aviso local
+        // se retira cuando el hecho que lo motivo deja de ser cierto.
+        //
+        // Va DENTRO de `set_merged` y no en una linea suelta al lado por lo mismo
+        // que `clear_reviews` agrupa las suyas: con dos llamadas, olvidarse de esta
+        // compilaria y dejaria una tarjeta que dice `⇧ merged` y `⚑` a la vez.
+        self.merge_unconfirmed.retain(|k| k != story_key);
+        true
+    }
+
+    /// Si el ultimo `pr merge` de esa story acabo SIN QUE CONSTE si ocurrio.
+    pub fn merge_unconfirmed(&self, story_key: &str) -> bool {
+        self.merge_unconfirmed.iter().any(|k| k == story_key)
+    }
+
+    /// Anota que el `pr merge` de esa story quedo EN EL AIRE, y dice SI ES NUEVO.
+    ///
+    /// Devuelve `false` cuando ya estaba anotado, igual que `stop_polling` y
+    /// `set_merged`: quien llama tiene que saber si hay que guardar.
+    ///
+    /// NO corta el `m` siguiente, al reves que `set_merged`, y es deliberado: lo
+    /// que esto afirma es que NO SE SABE, y convertir una duda en un freno decidiria
+    /// por el usuario justo lo que el aviso le pide decidir a el mirando GitHub.
+    pub fn set_merge_unconfirmed(&mut self, story_key: &str) -> bool {
+        if self.merge_unconfirmed(story_key) {
+            return false;
+        }
+        self.merge_unconfirmed.push(story_key.to_string());
         true
     }
 

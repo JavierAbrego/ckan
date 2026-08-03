@@ -3370,8 +3370,39 @@ impl App {
                 self.land_card(&key, landed.moved_to.as_deref(), true);
             }
             Err(e) => {
+                // EL DESENLACE AMBIGUO DEJA RASTRO DURABLE EN LA TARJETA, y no solo
+                // en la barra.
+                //
+                // Es el unico aviso del proyecto que dice "puede que la operacion
+                // irreversible se haya hecho": nadie mas lo sabe, no hay nada en
+                // disco que lo delate —`merged` sigue vacio, la tarjeta sigue
+                // `⇧ approved`— y lo siguiente que el usuario hace es volver a
+                // pulsar la tecla, que es justo lo que `pr_is_unconfirmed` existe
+                // para evitar.
+                //
+                // Y la barra NO servia: es efimera por diseno, y ademas la pisaba
+                // el ciclo de reviews EN LA MISMA VUELTA del bucle —`GH_TIMEOUT` y
+                // `REVIEW_POLL` valen los dos 60 s, o sea que un merge colgado hasta
+                // el tope tenia su desenlace destruido garantizado—. Los topes no se
+                // tocan: lo que estaba mal era el SITIO donde vivia el aviso.
+                //
+                // Se pregunta con el error TIPADO (`is_unconfirmed`), que es la
+                // misma funcion con la que `Display` redacta el mensaje.
+                //
+                // MOVER LA TARJETA sigue prohibido —lo garantiza el contrato de
+                // `MergeError`— y esto no la mueve: pone una marca que pide trabajo
+                // al usuario, que es otra cosa.
+                if e.is_unconfirmed() && self.store.set_merge_unconfirmed(&key) {
+                    // AL DISCO YA, por lo mismo que la marca del merge: lo que
+                    // sobrevive a un corte es lo escrito, y este es justo el estado
+                    // que decide si una operacion irreversible se vuelve a disparar
+                    // a ciegas. El `persist` de abajo llegaria despues de nada mas
+                    // aqui, pero atar el aviso a que ese camino no cambie seria
+                    // dejarlo colgando de otra cosa.
+                    self.store.save_without_pruning(&self.state);
+                }
                 // El mensaje de cada variante ya dice que quedo hecho, que no, y si
-                // se puede reintentar. La tarjeta NO se toca: esta en el contrato
+                // se puede reintentar. La tarjeta NO se mueve: esta en el contrato
                 // de `MergeError`.
                 self.status = format!("{} · {}", key, e);
             }
@@ -8917,28 +8948,57 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             .count()
     }
 
-    /// Simula la tecla `m` sobre la story seleccionada, ENTERA: abre la
-    /// confirmacion, la acepta y ejecuta.
+    /// Manda UNA tecla POR EL DESPACHADOR DE VERDAD, el de `main.rs`.
     ///
-    /// Reproduce lo que hace `main.rs` —`merge_selected` pone el modo,
-    /// `confirm_merge` deja el pendiente, el bucle lo sirve— en vez de llamar a
-    /// `run_merge` directamente: un test que se saltara la confirmacion mediria un
-    /// camino que el usuario NO puede recorrer, y este es justo el camino cuyo
-    /// unico freno es la confirmacion.
+    /// Es lo que separa un test que mide el producto de uno que mide una funcion:
+    /// `crate::on_key` es exactamente lo que corre cuando el usuario pulsa, con su
+    /// `match` sobre el modo y su mapeo. Llamar a `app.confirm_merge()` a mano
+    /// saltandose esto es lo que dejaba la tecla de confirmacion SIN ATAR — con `m`
+    /// confirmando, `mm` mergeaba de una tecleada y la suite seguia verde.
+    fn send_key(a: &mut App, c: char) {
+        crate::on_key(
+            a,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(c),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+    }
+
+    /// Sirve el merge que el despachador haya dejado PEDIDO, como hace el bucle de
+    /// `main.rs`.
     ///
-    /// Devuelve si la confirmacion llego a abrirse: los caminos que ni la ofrecen
-    /// —sin aprobacion, ya mergeada— salen por aqui con `false`.
-    fn press_m(a: &mut App) -> bool {
-        a.merge_selected();
-        let Mode::MergeConfirm(m) = std::mem::replace(&mut a.mode, Mode::Board) else {
-            return false;
-        };
-        a.confirm_merge(m);
+    /// Va aparte de `send_key` porque `main.rs` tambien lo tiene aparte: la tecla
+    /// solo deja el pendiente y el bucle lo ejecuta despues de pintar el aviso. Un
+    /// helper que hiciera las dos cosas esconderia justo esa frontera, que es la que
+    /// hace que el `merging …` llegue a verse.
+    ///
+    /// Devuelve si habia algo que servir.
+    fn serve_pending_merge(a: &mut App) -> bool {
         let Some(pending) = a.merge_pending.take() else {
             return false;
         };
         a.run_merge(pending);
         true
+    }
+
+    /// La secuencia COMPLETA del merge tal y como la teclea el usuario: `m` abre la
+    /// confirmacion, `y` la acepta, y el bucle la sirve.
+    ///
+    /// LAS DOS TECLAS ENTRAN POR `crate::on_key`, que es el despachador de verdad.
+    /// Antes esta funcion llamaba a `merge_selected` y `confirm_merge` a mano, y por
+    /// eso el mapeo no estaba atado: la suite daba 568 verdes tanto con `m`
+    /// confirmando —donde `mm` mergeaba sin pausa— como con `y`.
+    ///
+    /// Devuelve si la confirmacion llego a abrirse: los caminos que ni la ofrecen
+    /// —sin aprobacion, ya mergeada— salen por aqui con `false`.
+    fn press_m(a: &mut App) -> bool {
+        send_key(a, 'm');
+        if !matches!(a.mode, Mode::MergeConfirm(_)) {
+            return false;
+        }
+        send_key(a, 'y');
+        serve_pending_merge(a)
     }
 
     /// Los comentarios que llegaron al servidor, con su cuerpo.
@@ -15964,6 +16024,162 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     // ---- EL MERGE (T14) --------------------------------------------------
 
     #[test]
+    fn two_m_in_a_row_never_merge_and_the_second_key_cancels() {
+        // UNA CONFIRMACION QUE SE ACEPTA CON LA MISMA TECLA QUE LA ABRE NO CONFIRMA
+        // NADA, y esto lo mide POR EL DESPACHADOR DE `main.rs` con teclas de verdad.
+        //
+        // # El defecto, REPRODUCIDO antes del arreglo
+        //
+        // Con `m` confirmando, `mm` —autorepeat del teclado, tecla pegada, tecleo
+        // rapido— disparaba la unica operacion irreversible del proyecto SIN PINTAR
+        // UN SOLO FRAME: `pr merge` x1, cero pausa. Y `jmm` de una tecleada bajaba el
+        // cursor y mergeaba la story de abajo.
+        //
+        // La inercia peligrosa no es venir de otro cuadro: es REPETIR LA TECLA QUE
+        // ACABAS DE PULSAR, que es lo que cualquiera hace cuando una tecla no parece
+        // haber respondido.
+        //
+        // # Por que POR EL DESPACHADOR y no llamando a `confirm_merge`
+        //
+        // Porque un test que llama al metodo no ata el mapeo: la suite daba 568
+        // verdes tanto con `m` confirmando como con `y`. Aqui las teclas entran por
+        // `crate::on_key`, que es lo que corre cuando el usuario pulsa.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-double-m") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_also_merges();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e");
+        let transitions_before = transitions_posted(&seen);
+        let comments_before = comments(&seen).len();
+
+        // SONDA DE CONTROL: la story esta lista para mergearse de verdad. Sin esto,
+        // un montaje que no ofreciera la confirmacion pasaria este test entero sin
+        // medir nada, porque "no se mergeo" seria cierto por el motivo equivocado.
+        assert!(a.store.is_approved("RM-9"), "el montaje aprueba: {}", a.status);
+        assert_eq!(merges(&repo), 0, "nada mergeado aun: {:?}", gh_log(&repo));
+
+        // LA PRIMERA `m`: abre el cuadro y NO mergea.
+        send_key(&mut a, 'm');
+        assert!(
+            matches!(a.mode, Mode::MergeConfirm(_)),
+            "la primera `m` tiene que abrir la confirmacion: {}",
+            a.status
+        );
+        assert!(
+            a.merge_pending.is_none(),
+            "la primera `m` no puede dejar el merge PEDIDO: {}",
+            a.status
+        );
+
+        // LA SEGUNDA `m`: cae en el `_ =>` y CANCELA.
+        send_key(&mut a, 'm');
+        assert!(
+            a.merge_pending.is_none(),
+            "`mm` seguidas NO pueden pedir el merge: {}",
+            a.status
+        );
+        // Y el bucle no tiene nada que servir, que es lo que de verdad decide si se
+        // invoca `gh`.
+        assert!(
+            !serve_pending_merge(&mut a),
+            "`mm` dejo un merge que el bucle iba a ejecutar: {}",
+            a.status
+        );
+        assert_eq!(
+            merges(&repo),
+            0,
+            "`mm` de una tecleada MERGEO: {:?}",
+            gh_log(&repo)
+        );
+        // Y NADA en Jira: ni tarjeta movida ni comentario.
+        assert_eq!(transitions_posted(&seen), transitions_before, "no se mueve");
+        assert_eq!(comments(&seen).len(), comments_before, "no se comenta");
+        // Se vuelve al tablero Y SE DICE, porque un descarte silencioso dejaria al
+        // usuario creyendo que la primera `m` no llego.
+        assert!(
+            matches!(a.mode, Mode::Board),
+            "la segunda tecla cancela y vuelve al tablero"
+        );
+        assert!(
+            a.status.contains("merge cancelled"),
+            "la cancelacion tiene que decirse: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("nothing was merged"),
+            "y afirmar que no se mergeo, que es lo que el usuario necesita saber: {}",
+            a.status
+        );
+
+        // LA SONDA INVERTIDA, y sin ella este test no mide nada: LA MISMA story, por
+        // EL MISMO despachador, con `m` y luego `y`, SI mergea. Sin esta mitad, un
+        // `merge_selected` roto —o un montaje sin `gh`— daria 0 merges por el motivo
+        // equivocado y este test lo diria en verde.
+        send_key(&mut a, 'm');
+        assert!(
+            matches!(a.mode, Mode::MergeConfirm(_)),
+            "la confirmacion se ofrece otra vez: {}",
+            a.status
+        );
+        send_key(&mut a, 'y');
+        assert!(
+            serve_pending_merge(&mut a),
+            "`y` tiene que dejar el merge pedido: {}",
+            a.status
+        );
+        assert_eq!(
+            merges(&repo),
+            1,
+            "`y` SI confirma, y esta sonda demuestra que la mitad negativa puede \
+             fallar: {:?}",
+            gh_log(&repo)
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn j_then_two_m_never_merges_the_story_the_cursor_landed_on() {
+        // EL CASO PEOR DEL AUTOREPEAT, MEDIDO POR EL DESPACHADOR: `jmm` de una
+        // tecleada. Antes del arreglo bajaba el cursor Y MERGEABA LA STORY DE ABAJO
+        // —una que el usuario ni habia mirado—, que es el fallo mas caro que este
+        // producto puede cometer.
+        //
+        // Va aparte del test de `mm` porque lo que anade es la NAVEGACION: aqui la
+        // primera tecla mueve la seleccion, asi que un `mm` que mergeara lo haria
+        // sobre una story distinta de la que estaba bajo el cursor al empezar.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-jmm") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_also_merges();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e");
+        let transitions_before = transitions_posted(&seen);
+
+        // `j` baja el cursor. Que la seleccion CAMBIE o no depende del tablero de
+        // prueba, y lo que se mide no es eso: es que las dos `m` que vienen detras no
+        // mergean NADA, este donde este el cursor.
+        send_key(&mut a, 'j');
+        send_key(&mut a, 'm');
+        send_key(&mut a, 'm');
+
+        assert!(
+            !serve_pending_merge(&mut a),
+            "`jmm` dejo un merge pedido sobre {}: {}",
+            story_key_selected(&a),
+            a.status
+        );
+        assert_eq!(
+            merges(&repo),
+            0,
+            "`jmm` de una tecleada mergeo la story de abajo: {:?}",
+            gh_log(&repo)
+        );
+        assert_eq!(transitions_posted(&seen), transitions_before, "no se mueve");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
     fn pressing_m_on_an_approved_story_merges_it_and_lands_the_card() {
         // EL CLICK-PATH ENTERO: story publicada -> el revisor aprueba -> EL USUARIO
         // PULSA `m` -> confirma -> el `gh` de mentira REGISTRA `pr merge` -> la
@@ -16674,6 +16890,214 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "lo accionable cae fuera de las {} columnas: {}",
             STATUS_COLS,
             a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_unconfirmed_merge_stays_on_the_card_through_several_polling_cycles() {
+        // EL AVISO IRRENUNCIABLE SOBREVIVE AL CICLO DE REVIEWS, MEDIDO EN LA
+        // PANTALLA DIBUJADA.
+        //
+        // # El defecto, y por que era una CERTEZA y no una carrera
+        //
+        // `MERGE UNCONFIRMED · check GitHub before retrying` es el unico mensaje que
+        // dice "puede que la operacion irreversible se haya hecho". Vivia SOLO en la
+        // barra, y `GH_TIMEOUT` (60 s) y `REVIEW_POLL` (60 s) valen lo mismo: todo
+        // merge que se colgara hasta el tope tenia su desenlace pisado EN LA MISMA
+        // VUELTA del bucle. MEDIDO muestreando la pantalla cada 0,35 s:
+        //
+        //   [1]   │ merging PROJECT-1234…
+        //   [167] │ checking reviews · 1 story…     <- SALTO DIRECTO
+        //
+        // Y no quedaba NINGUN otro rastro: `merged=[]` en disco, la tarjeta seguia
+        // `⇧ approved`, y lo siguiente que el usuario hace es pulsar la tecla otra
+        // vez — que es justo lo que `pr_is_unconfirmed` existe para evitar.
+        //
+        // # Que se mide aqui, y por que EN LA PANTALLA
+        //
+        // Que la tarjeta lo dice TODAVIA despues de varios ciclos de polling. En el
+        // ESTADO el aviso siempre estuvo (la lista del store), asi que un test que
+        // leyera `store.merge_unconfirmed(...)` mediria un efecto que no es el que
+        // fallaba: lo que fallaba es que NO SE VEIA. Los topes NO se tocan —el
+        // problema no es que coincidan, es el SITIO donde vivia el aviso—.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-unconfirmed-durable") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_also_merges();
+        // EL MISMO `gh` que se cuelga que el test del desenlace ambiguo, y no uno
+        // nuevo: lo que cambia es lo que se MIRA (la pantalla, varios ciclos
+        // despues), no el camino.
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e-hangs");
+        let Source::Jira(j) = &mut a.source else {
+            unreachable!("el montaje es de Jira")
+        };
+        j.gh = crate::github::Gh::at(fake_gh_script("gh-merge-e2e-hangs"))
+            .with_timeout(Duration::from_millis(300));
+
+        // SONDA DE CONTROL: antes del merge la tarjeta se ve y NO lleva la marca.
+        // Sin ella, una pantalla que no pintara nada pasaria las aserciones de
+        // abajo por el motivo equivocado — y ademas se comprueba que lo que la
+        // tarjeta dice AHORA es `⇧ approved`, que es la marca que el defecto dejaba
+        // puesta mientras el merge se perdia.
+        let before = crate::ui::drawn_cards(&a, 80, 24);
+        assert!(before.contains("RM-9"), "sonda: la tarjeta se ve:\n{}", before);
+        assert!(
+            !before.contains(crate::ui::MERGE_UNCONFIRMED_MARK),
+            "sonda: antes del merge nada pinta la marca:\n{}",
+            before
+        );
+
+        let t0 = Instant::now();
+        assert!(press_m(&mut a), "la confirmacion se ofrece");
+        // El tope corta DE VERDAD y no se esperan los 30 s del `sleep`: un test que
+        // cuelga es peor que uno que falla, porque no da veredicto.
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "el tope no corto: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(merges(&repo), 1, "se INTENTO: {:?}", gh_log(&repo));
+        // La barra lo dice AHORA MISMO: es el frame que el defecto destruia.
+        assert!(
+            a.status.contains("MERGE UNCONFIRMED"),
+            "la barra tiene que decirlo en el instante: {}",
+            a.status
+        );
+
+        // 1. LA TARJETA LO DICE, y con la marca de la familia `⚑` porque PIDE
+        //    TRABAJO al usuario: ir a mirar GitHub. Es el mismo criterio que separa
+        //    `⚑ review changes` de `⇧ approved`.
+        //
+        //    LA CONSTANTE, no un literal: cambiar el texto en `ui.rs` tiene que
+        //    matar esto y no dejarlo buscando algo que ya no se pinta.
+        let marked = crate::ui::drawn_cards(&a, 80, 24);
+        assert!(
+            marked.contains(crate::ui::MERGE_UNCONFIRMED_MARK),
+            "el desenlace ambiguo tiene que dejar rastro EN LA TARJETA ({}):\n{}",
+            crate::ui::MERGE_UNCONFIRMED_MARK,
+            marked
+        );
+        // Y NO dice `⇧ approved`, que es lo que la tarjeta afirmaba mientras el
+        // merge se perdia: dos marcas a la vez dejarian al usuario eligiendo cual
+        // creer, y la que gana tiene que ser la que pide trabajo.
+        assert!(
+            !marked.contains(crate::ui::APPROVED_MARK),
+            "la duda del merge gana a `approved`: aquella no menciona que hay un \
+             merge en el aire:\n{}",
+            marked
+        );
+
+        // 2. Y SIGUE AHI TRAS VARIOS CICLOS DE POLLING, que es lo que el defecto
+        //    destruia. Se corren de verdad —no se simula el reloj— con el periodo a
+        //    cero, que es la costura que existe para esto.
+        a.poll_reviews_every(Duration::from_millis(0));
+        for cycle in 1..=3 {
+            // EL MISMO ORDEN QUE EL BUCLE DE `main.rs`: `poll_pending` pone el aviso
+            // del ciclo en la barra —pisando lo que hubiera— y despues corre
+            // `poll_reviews`. Saltarse el primero mediria un bucle que no existe, y
+            // es JUSTO el que destruia el mensaje del merge.
+            if let Some(msg) = a.poll_pending() {
+                a.status = msg;
+            }
+            assert!(a.poll_reviews(), "el ciclo {} tiene que correr", cycle);
+            // La barra YA se ha perdido el aviso —es efimera por diseno y ese es el
+            // hecho de partida, no un fallo—, y la tarjeta NO.
+            let after = crate::ui::drawn_cards(&a, 80, 24);
+            assert!(
+                after.contains(crate::ui::MERGE_UNCONFIRMED_MARK),
+                "tras {} ciclos de polling el aviso se perdio: un dato irreversible \
+                 no puede vivir solo en la barra:\n{}",
+                cycle,
+                after
+            );
+        }
+        // 3. Y LO QUE LA BARRA DICE AHORA es lo del ciclo, o sea que el aviso SI se
+        //    perdio de ella. Esta asercion es la que demuestra que el punto 2 mide
+        //    algo: sin ella, una barra que conservara el mensaje haria que la marca
+        //    de la tarjeta fuera indistinguible de no haber hecho nada.
+        assert!(
+            !a.status.contains("MERGE UNCONFIRMED"),
+            "si la barra lo conservara, este test no probaria que la TARJETA es el \
+             rastro durable: {}",
+            a.status
+        );
+
+        // 4. Y LLEGO AL DISCO. No basta con la memoria: lo que sobrevive a un corte
+        //    —y a cerrar ckan— es lo escrito, y este es el estado que evita que el
+        //    usuario vuelva a pulsar a ciegas sobre un merge que quiza ya paso.
+        let on_disk = crate::store::Store::load(a.state());
+        assert!(
+            on_disk.merge_unconfirmed("RM-9"),
+            "el aviso tiene que sobrevivir al proceso: {:?}",
+            on_disk.merge_unconfirmed
+        );
+        // Y NO se anota como mergeada: lo que consta es que NO CONSTA. Marcarla
+        // convertiria una duda en un hecho, y de paso cortaria el `m` siguiente por
+        // idempotencia — que es una decision que le toca al usuario mirando GitHub.
+        assert!(
+            !on_disk.is_merged("RM-9"),
+            "un desenlace ambiguo no puede afirmar que se mergeo: {:?}",
+            on_disk.merged
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_confirmed_merge_clears_the_doubt_it_may_have_left_before() {
+        // LA SONDA INVERTIDA DEL AVISO: se retira cuando el hecho que lo motivo deja
+        // de ser cierto.
+        //
+        // Sin esta mitad, una marca que no se fuera NUNCA pasaria el test de arriba
+        // y dejaria al usuario mirando un `⚑` para siempre sobre una story ya
+        // mergeada — que es la version larga de "una marca que solo aparece cuando
+        // algo falla no esta entregada", pero al reves.
+        //
+        // Y va por `set_merged`, que es la MISMA llamada que anota el merge: con dos
+        // lineas sueltas, olvidarse de esta compilaria y pintaria `⇧ merged` y `⚑`
+        // sobre la misma tarjeta.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-doubt-cleared") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_merges_and_answers_a_refresh();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e");
+        // La duda YA PUESTA, como la dejaria un merge colgado anterior.
+        assert!(
+            a.store.set_merge_unconfirmed("RM-9"),
+            "el montaje pone la duda"
+        );
+        let doubted = crate::ui::drawn_cards(&a, 80, 24);
+        assert!(
+            doubted.contains(crate::ui::MERGE_UNCONFIRMED_MARK),
+            "sonda: la duda se ve antes:\n{}",
+            doubted
+        );
+
+        // Y AHORA UN MERGE QUE SI CONSTA, por el camino del usuario.
+        assert!(press_m(&mut a), "{}", a.status);
+
+        let settled = crate::ui::drawn_cards(&a, 80, 24);
+        assert!(
+            !settled.contains(crate::ui::MERGE_UNCONFIRMED_MARK),
+            "la duda se retira cuando se contesta: mandar a mirar GitHub lo que la \
+             tarjeta acaba de afirmar es una instruccion que sobra:\n{}",
+            settled
+        );
+        assert!(
+            settled.contains(crate::ui::MERGED_MARK),
+            "y lo que queda es el desenlace ({}):\n{}",
+            crate::ui::MERGED_MARK,
+            settled
+        );
+        // Tambien en el disco: las dos listas no pueden llevar la misma clave.
+        let on_disk = crate::store::Store::load(a.state());
+        assert!(on_disk.is_merged("RM-9"), "{:?}", on_disk.merged);
+        assert!(
+            !on_disk.merge_unconfirmed("RM-9"),
+            "una story no puede estar mergeada Y en duda: {:?}",
+            on_disk.merge_unconfirmed
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));

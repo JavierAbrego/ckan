@@ -2034,6 +2034,32 @@ pub enum MergeError {
     Failed { source: GhError },
 }
 
+impl MergeError {
+    /// Si tras este desenlace NO CONSTA si el Pull Request llego a mergearse.
+    ///
+    /// Es la MISMA pregunta que `Display` ya se hacia para redactar el aviso, y
+    /// vive aqui para que la conteste UNA sola vez: quien tiene que dejar el rastro
+    /// durable en la tarjeta (`app::App::run_merge`) necesita exactamente este
+    /// veredicto, y sacarlo mirando la cadena del mensaje seria decidir con el texto
+    /// en vez de con el error tipado.
+    ///
+    /// Delega en `GhError::pr_is_unconfirmed`, que es donde vive la clasificacion:
+    /// una segunda lista de variantes aqui seria la misma regla escrita dos veces —y
+    /// arreglada luego en una sola—.
+    ///
+    /// Las otras tres variantes son `false` y no por descarte: `Closed` y `NotReady`
+    /// ni siquiera invocan `pr merge`, y `Unreadable` se para antes de leer el
+    /// estado. En las tres consta que no ocurrio.
+    pub fn is_unconfirmed(&self) -> bool {
+        match self {
+            MergeError::Failed { source } => source.pr_is_unconfirmed(),
+            MergeError::Closed | MergeError::NotReady { .. } | MergeError::Unreadable { .. } => {
+                false
+            }
+        }
+    }
+}
+
 /// LO QUE PASO VA DELANTE Y LO DE LONGITUD LIBRE DETRAS, en las cuatro variantes,
 /// igual que en `PublishError` y por la misma razon: la barra son 78 columnas de
 /// UNA linea sin wrap.
@@ -2099,7 +2125,11 @@ impl std::fmt::Display for MergeError {
             MergeError::Failed { source } => write!(
                 f,
                 "{} · {}",
-                if source.pr_is_unconfirmed() {
+                // La MISMA pregunta que decide la marca durable de la tarjeta, por
+                // la MISMA funcion (`MergeError::is_unconfirmed`): con dos
+                // condiciones escritas aparte, la barra podia decir
+                // `MERGE UNCONFIRMED` mientras la tarjeta se quedaba limpia.
+                if self.is_unconfirmed() {
                     // NO CONSTA si el merge ocurrio, asi que no se afirma
                     // ninguna de las dos cosas y NO se ofrece reintentar: un
                     // segundo `m` a ciegas sobre un merge que quiza ya paso es
@@ -2311,8 +2341,12 @@ pub fn is_dev_state(status: &str) -> bool {
         .any(|d| crate::jira::normalize_status(d) == s)
 }
 
+// `pub(crate)` y no privado: `all_not_mergeable` la comparte `ui.rs`, que es quien
+// mide estos mismos mensajes EN LA PANTALLA. Dos listas de las cuatro causas
+// escritas aparte dejarian que una variante nueva entrara en una y no en la otra,
+// que es exactamente como `StillComputing` se quedo fuera del test de anchos.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn story<'a>() -> StoryRef<'a> {
@@ -4236,32 +4270,47 @@ mod tests {
                 // ninguna.
                 Some("press m"),
             ),
+            // LAS CUATRO CAUSAS DE `NotMergeable`, y cada una con SU INSTRUCCION
+            // COMPLETA como needle —no solo la causa—.
+            //
+            // El agujero que esto cierra: hasta esta ronda el needle era la causa a
+            // secas (`"conflicts with the base branch"`), asi que cambiar la cola a
+            // `"resolve them and PULSA Z"` dejaba la suite ENTERA en verde. Y como
+            // estos mensajes son de TAMANO FIJO, lo que se cortaba por pasarse de
+            // ancho era exactamente eso: la instruccion. Tres de los cuatro se
+            // pasaban —82, 78 y 79 columnas dibujadas para 77— y perdian `push`, la
+            // `b` de `GitHub` y la `nt` de `moment`.
+            //
+            // El needle es el mensaje ENTERO y se saca del `Display` del propio
+            // enum, o sea de la constante y no de un literal copiado: asi mutar
+            // CUALQUIERA de los cuatro mata este test, que es la clase y no la
+            // instancia.
             (
                 MergeError::NotReady {
                     why: crate::github::NotMergeable::Conflicting,
                 },
-                "conflicts with the base branch",
+                "conflicts with the base branch · resolve and push",
                 None,
             ),
             (
                 MergeError::NotReady {
                     why: crate::github::NotMergeable::ChecksPending,
                 },
-                "checks still running",
+                "checks still running · try again when they finish",
                 None,
             ),
             (
                 MergeError::NotReady {
                     why: crate::github::NotMergeable::BranchProtected,
                 },
-                "the base branch blocks it",
+                "base branch blocks it · check the PR on GitHub",
                 None,
             ),
             (
                 MergeError::NotReady {
                     why: crate::github::NotMergeable::StillComputing,
                 },
-                "GitHub is still checking it",
+                "GitHub is still checking it · try again shortly",
                 None,
             ),
             (
@@ -4341,6 +4390,77 @@ mod tests {
                 msg
             );
         }
+    }
+
+    /// LAS CUATRO CAUSAS de `NotMergeable`, en un solo sitio y EXHAUSTIVAS.
+    ///
+    /// Es `pub(crate)` porque la misma poblacion la mide `ui.rs` LEYENDO LA
+    /// PANTALLA: dos listas escritas aparte dejarian que una nueva variante entrara
+    /// en una y no en la otra, que es la instancia en vez de la clase — y
+    /// `StillComputing` ya se habia quedado fuera de la lista del test de anchos una
+    /// vez.
+    ///
+    /// El `match` de `exhaustive_probe` es lo que hace que anadir una variante al
+    /// enum ROMPA LA COMPILACION en vez de dejar un hueco silencioso: un `Vec`
+    /// suelto se olvida, un `match` sin `_` no.
+    pub(crate) fn all_not_mergeable() -> Vec<crate::github::NotMergeable> {
+        use crate::github::NotMergeable::*;
+        let all = vec![Conflicting, ChecksPending, BranchProtected, StillComputing];
+        // LA SONDA DE EXHAUSTIVIDAD: si alguien anade una variante, este `match` no
+        // compila y hay que meterla arriba. Sin esto la lista es un literal que se
+        // queda corto en silencio, que es como `StillComputing` se quedo fuera.
+        fn exhaustive_probe(w: crate::github::NotMergeable) -> usize {
+            use crate::github::NotMergeable::*;
+            match w {
+                Conflicting => 0,
+                ChecksPending => 1,
+                BranchProtected => 2,
+                StillComputing => 3,
+            }
+        }
+        for (i, w) in all.iter().enumerate() {
+            assert_eq!(exhaustive_probe(*w), i, "la lista no cubre {:?}", w);
+        }
+        all
+    }
+
+    #[test]
+    fn every_not_mergeable_reason_carries_its_instruction_and_they_are_all_different() {
+        // LA CLASE, NO LA INSTANCIA: las cuatro causas se recorren desde
+        // `all_not_mergeable`, que no puede quedarse corta sin romper la
+        // compilacion.
+        //
+        // Lo que se ata aqui es que CADA UNA lleva instruccion —una causa sin
+        // instruccion no dice QUE HACER, que es la mitad del contrato de un texto de
+        // cara al usuario— y que las cuatro son DISTINTAS, que es por lo que el enum
+        // existe: cuatro causas con el mismo texto serian un `bool` con cuatro
+        // nombres.
+        let mut seen: Vec<String> = Vec::new();
+        for why in all_not_mergeable() {
+            let msg = why.to_string();
+            let (cause, instruction) = msg
+                .split_once(" · ")
+                .unwrap_or_else(|| panic!("{:?} no separa causa e instruccion: {}", why, msg));
+            assert!(
+                !cause.trim().is_empty(),
+                "{:?} no dice su causa: {}",
+                why,
+                msg
+            );
+            assert!(
+                !instruction.trim().is_empty(),
+                "{:?} dice la causa y no QUE HACER: {}",
+                why,
+                msg
+            );
+            assert!(
+                !seen.contains(&msg),
+                "dos causas con el MISMO texto no distinguen nada: {}",
+                msg
+            );
+            seen.push(msg);
+        }
+        assert_eq!(seen.len(), 4, "las cuatro causas: {:?}", seen);
     }
 
     #[test]

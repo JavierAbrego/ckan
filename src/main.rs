@@ -409,7 +409,18 @@ fn run<B: Backend>(
     }
 }
 
-fn on_key(app: &mut App, k: KeyEvent) {
+/// EL DESPACHADOR DE TECLAS. Todo lo que el usuario pulsa entra por aqui.
+///
+/// Es `pub(crate)` y no privada SOLO por las pruebas, y la razon es la que costo
+/// esta ronda: `app::tests::press_m` llamaba a `app.confirm_merge()` a mano, o sea
+/// que media un camino que el usuario NO recorre y dejaba el mapeo de teclas SIN
+/// ATAR. Con `m` como tecla de confirmacion, `mm` de una tecleada mergeaba sin
+/// pintar un frame y la suite entera seguia en verde — y cambiar la tecla a `y`
+/// tambien la dejaba en verde, que es la otra mitad del mismo agujero.
+///
+/// Un test que llama al metodo no ata el despachador. Por eso las pruebas del
+/// merge entran POR AQUI, con `KeyEvent`s de verdad.
+pub(crate) fn on_key(app: &mut App, k: KeyEvent) {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
 
     // Tomamos el modo por valor para poder mutar `app` dentro de cada rama.
@@ -569,13 +580,20 @@ fn on_key(app: &mut App, k: KeyEvent) {
         // Por defecto NO, igual que el arranque, y con MAS motivo: esto mergea un
         // Pull Request, que es la unica cosa que ckan hace y no se puede deshacer.
         //
-        // Confirma LA MISMA TECLA que lo abrio (`m`) y no una `y`, y es
-        // deliberado: una `y` es la que se pulsa por inercia viniendo del cuadro
-        // de arranque, mientras que repetir `m` es un gesto de esta operacion y de
-        // ninguna otra. Es la tecla que el propio cuadro nombra, y existe en
-        // `on_jira_board_key`.
+        // CONFIRMA `y`, Y NO LA `m` QUE ABRIO EL CUADRO. Antes confirmaba `m` y el
+        // argumento era que repetirla es "un gesto de esta operacion"; era el
+        // razonamiento al reves. La inercia peligrosa no es venir de otro cuadro:
+        // es REPETIR LA TECLA QUE ACABAS DE PULSAR, que es lo que cualquiera hace
+        // cuando una tecla no parece haber respondido —y lo que hace el autorepeat
+        // del teclado solo—. MEDIDO por este mismo despachador antes del cambio:
+        // `mm` daba 1 merge sin pintar un frame, y `jmm` bajaba el cursor y
+        // mergeaba la story de abajo. Una confirmacion que se acepta con la misma
+        // tecla que la abre no confirma nada.
+        //
+        // `y` es ademas la tecla que YA significa "si" en este producto
+        // (`StartConfirm`), y rompe la cadena de repeticion. El cuadro la nombra.
         Mode::MergeConfirm(m) => match k.code {
-            KeyCode::Char('m') | KeyCode::Char('M') => app.confirm_merge(m),
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_merge(m),
             _ => {
                 app.mode = Mode::Board;
                 app.status = "merge cancelled — nothing was merged".into();

@@ -119,7 +119,11 @@ const CHANGES_MARK: &str = "⚑ review changes";
 ///
 /// MEDIDO: 10 columnas, 12 con `⟳ ` delante. Cabe en las 23 de la seccion mas
 /// estrecha.
-const APPROVED_MARK: &str = "⇧ approved";
+/// Es `pub(crate)` por lo mismo que `MERGED_MARK` y `MERGE_UNCONFIRMED_MARK`: la
+/// prueba que comprueba que la duda del merge GANA a esta marca vive en `app.rs`,
+/// que es el unico sitio con el montaje capaz de colgar un merge de verdad. Un
+/// literal copiado alli seguiria en verde si el texto cambiara aqui.
+pub(crate) const APPROVED_MARK: &str = "⇧ approved";
 
 /// Marca de una story cuyo Pull Request YA ESTA MERGEADO.
 ///
@@ -171,6 +175,44 @@ pub(crate) const MERGED_MARK: &str = "⇧ merged";
 /// 23 justas, que es el borde exacto de la seccion mas estrecha). La instruccion
 /// con la tecla literal va en la barra (`polling_stopped_summary`) y en la ayuda.
 const POLLING_STOPPED_MARK: &str = "⚑ polling stopped";
+
+/// Marca de una story cuyo `pr merge` acabo SIN QUE CONSTE si ocurrio.
+///
+/// FAMILIA `⚑` y no `⇧`, y es la misma distincion que separa `⚑ review changes` de
+/// `⇧ approved`: el `⚑` significa "algo espera por ti", y aqui lo que espera es que
+/// el usuario VAYA A MIRAR GITHUB. Es la unica de las cinco marcas del Pull Request
+/// que pide trabajo y no informa de un desenlace, porque es la unica en la que no
+/// hay desenlace que informar.
+///
+/// # POR QUE ES UNA MARCA Y NO UNA LINEA DE LA BARRA
+///
+/// Porque este aviso es IRRENUNCIABLE —dice que la operacion irreversible puede
+/// haberse hecho— y la barra es efimera por diseno. Y no era una carrera que se
+/// pudiera perder de vez en cuando: el ciclo de reviews pisaba el mensaje EN LA
+/// MISMA VUELTA del bucle, asi que no se veia NUNCA. MEDIDO muestreando la pantalla
+/// cada 0,35 s: `merging PROJECT-1234…` y despues `checking reviews · 1 story…`, sin
+/// un solo frame en medio. Ver `store::Store::merge_unconfirmed`.
+///
+/// Dice "unconfirmed" y no "merge failed" ni "merged": las dos afirmarian un
+/// desenlace, y lo que consta es que no consta. Mismo vocabulario que el mensaje de
+/// la barra (`MERGE UNCONFIRMED`), que es el mismo hecho contado en el otro sitio.
+///
+/// NO lleva la tecla dentro, igual que `⚑ polling stopped` y por lo mismo: no cabe,
+/// y ademas aqui la instruccion no es una tecla sino ir a GitHub. La lleva la barra.
+///
+/// MEDIDO: 19 columnas, 21 con el `⟳ ` de continuous delante. Cabe en las 23 de la
+/// seccion mas estrecha y PASA A SER EL PEOR CASO conocido —`⚑ polling stopped`
+/// media 17—: quedan 2 columnas de margen, y quien anada una palabra aqui es quien
+/// primero se sale. Se mide con las demas en
+/// `every_review_mark_fits_the_narrowest_section`, que saca el ancho del `Layout`
+/// real.
+///
+/// Es `pub(crate)` por lo mismo que `MERGED_MARK`: la prueba que la mide EN LA
+/// PANTALLA vive en `app.rs`, que es el unico sitio con el montaje e2e capaz de
+/// llevar una story hasta un merge que se cuelga. Un literal `"⚑ merge unconfirmed"`
+/// copiado alli seria un literal copiado: cambiar el texto aqui dejaria aquella
+/// prueba en verde buscando una marca que ya no se pinta.
+pub(crate) const MERGE_UNCONFIRMED_MARK: &str = "⚑ merge unconfirmed";
 
 /// Ancho de la seccion mas estrecha que llega a dibujarse, en columnas.
 ///
@@ -1106,6 +1148,31 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
         ));
         return out;
     }
+    // LA DUDA DEL MERGE gana a todo lo que viene detras, y solo pierde contra el
+    // bloqueo de la sesion y contra el merge que SI consta.
+    //
+    // Gana porque es lo UNICO irrenunciable que la tarjeta puede decir: que la
+    // operacion irreversible pudo haberse hecho y hay que ir a mirar GitHub. Las de
+    // detras hablan de lo que se sabe del Pull Request —`⇧ approved` es la que
+    // estaba puesta cuando esto pasa— y ninguna de ellas menciona que hay un merge
+    // en el aire; dejarlas ganar era exactamente el defecto: la tarjeta seguia
+    // diciendo `⇧ approved` mientras el unico aviso se perdia en la barra.
+    //
+    // Y pierde contra `⇧ merged` sin que haya que ordenarlo aqui: `set_merged`
+    // retira la duda en la misma llamada, asi que las dos no pueden estar puestas a
+    // la vez. Este orden solo lo hace inofensivo si alguna vez lo estuvieran.
+    //
+    // Se resuelve por CLAVE DE STORY como las demas: el pane de una story publicada
+    // suele estar cerrado mucho antes de que llegue el merge.
+    if app.store.merge_unconfirmed(key) {
+        out.push(Span::styled(
+            MERGE_UNCONFIRMED_MARK,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        return out;
+    }
     // El polling PARADO gana a las tres marcas de review que vienen detras, y el
     // motivo es que las CONTRADICE: `⇧ PR open`, `⚑ review changes` y `⇧ approved`
     // dicen lo que se sabe del Pull Request, y esto dice que ckan YA NO ESTA
@@ -1317,15 +1384,15 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [s] start story  [m] merge PR  [c]ontinuous  [r] reload  [?] help  [q] quit",
         // LA CONFIRMACION DEL MERGE TIENE SU PROPIA LINEA, y no el `[esc] cancel`
         // generico. Con aquel, la barra y el cuadro decian cosas distintas del
-        // mismo momento: el cuadro ofrece `[m] merge · any other key cancels` y la
-        // barra anunciaba SOLO `esc`, o sea que escondia la tecla que acepta —la
-        // unica que importa aqui— y presentaba como unica salida una de las
-        // muchas que cancelan. Dos textos del mismo binario no pueden contradecirse
-        // sobre el mismo flujo.
+        // mismo momento: el cuadro nombra la tecla que acepta y la barra anunciaba
+        // SOLO `esc`, o sea que escondia la unica que importa aqui y presentaba
+        // como unica salida una de las muchas que cancelan. Dos textos del mismo
+        // binario no pueden contradecirse sobre el mismo flujo.
         //
-        // Se nombra `m` y no `y`, que es lo que confirma: es la tecla de ESTA
-        // operacion, y existe en `main.rs`.
-        (Mode::MergeConfirm(_), _) => "[m] merge · any other key cancels",
+        // Y por eso es LA MISMA CONSTANTE que pinta el cuadro (`MERGE_CONFIRM_KEYS`)
+        // y no un literal igual escrito aparte: con dos literales, cambiar la tecla
+        // en un sitio dejaba al otro anunciando la vieja.
+        (Mode::MergeConfirm(_), _) => MERGE_CONFIRM_KEYS,
         _ => "[esc] cancel",
     };
     let line = Line::from(vec![
@@ -1599,7 +1666,12 @@ const JIRA_HELP: &str = "\
    the one thing the polling never does on its own: you
    press the key, and the box asks first showing the branch
    it merges, the worktree it runs from and where the card
-   goes. Only m merges; any other key cancels.
+   goes. Only y confirms; any other key cancels.
+
+   The box is NOT accepted with m, the key that opened it,
+   and that is on purpose: two m in a row — a stuck key,
+   fast typing — would merge with nothing drawn in between.
+   y is the same key that confirms starting a story.
 
    m is offered on a card that reads ⇧ approved. On any
    other one it says what is missing instead of doing
@@ -1628,7 +1700,11 @@ const JIRA_HELP: &str = "\
    The merge is never retried on its own. If gh is cut off
    mid-merge the message says the merge MAY have gone
    through and sends you to GitHub, because pressing m again
-   blind could merge twice.
+   blind could merge twice. That one does not live in the
+   status bar only: the card is flagged ⚑ merge unconfirmed
+   and stays flagged until a merge that DOES land, because
+   the bar is overwritten by the next review cycle and this
+   is the one thing you cannot afford to miss.
 
    The card then reads ⇧ merged, which replaces every other
    pull request mark, AND IT STAYS ON THE BOARD until you
@@ -1970,6 +2046,65 @@ fn clip_value(text: &str, budget: usize) -> String {
     }
     out.push('…');
     out
+}
+
+/// Recorta POR EL MEDIO, conservando principio Y FINAL.
+///
+/// # Por que existe si ya hay `clip_value`
+///
+/// Porque hay un dato en el que el final es tan identificativo como el principio: la
+/// RAMA del cuadro del merge, que es el unico campo que ese cuadro pinta en rojo
+/// porque es lo que decide sobre que cae la operacion irreversible. Cortada por el
+/// final, `feat/project-1234-add-the-continuous-playback-button-v1` y su `-v2` se
+/// dibujaban IDENTICAS: el usuario aceptaba sin poder distinguir cual de las dos iba
+/// a mergear. El principio de una rama lo comparten todas las de la misma story; lo
+/// que las separa esta al final.
+///
+/// No sustituye a `clip_value`: en una ruta o en un summary el principio es lo que
+/// identifica de que se trata, y ahi cortar por el medio solo repartiria el dano.
+/// Este recorte es para lo que se lee ENTERO o no se lee.
+///
+/// Se mide en COLUMNAS (`Span::width`), como `clip_value` y por lo mismo.
+///
+/// El reparto deja la mitad mas larga DELANTE cuando el presupuesto es impar: los
+/// prefijos de rama (`feat/`, la clave de la story) son lo que da contexto, y el
+/// sufijo distintivo suele ser corto.
+fn clip_middle(text: &str, budget: usize) -> String {
+    if Span::raw(text).width() <= budget {
+        return text.to_string();
+    }
+    // Sin sitio ni para la marca: se cae al recorte de siempre, que al menos deja
+    // el `…`. Con `budget` 0 o 1 no hay nada que repartir.
+    if budget <= 2 {
+        return clip_value(text, budget);
+    }
+    let keep = budget - 1; // la marca `…` gasta una columna
+    let tail_budget = keep / 2;
+    let head_budget = keep - tail_budget;
+    let mut head = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let w = Span::raw(c.to_string()).width();
+        if used + w > head_budget {
+            break;
+        }
+        head.push(c);
+        used += w;
+    }
+    // La cola se toma DESDE EL FINAL y se le da la vuelta: lo que identifica a la
+    // rama son sus ultimas columnas.
+    let mut tail_rev = String::new();
+    let mut used = 0usize;
+    for c in text.chars().rev() {
+        let w = Span::raw(c.to_string()).width();
+        if used + w > tail_budget {
+            break;
+        }
+        tail_rev.push(c);
+        used += w;
+    }
+    let tail: String = tail_rev.chars().rev().collect();
+    format!("{}…{}", head, tail)
 }
 
 /// El mismo recorte, para que `app.rs` pueda comprobar que su copia
@@ -2335,6 +2470,19 @@ const CONFIRM_CLOSING: &str = "A Claude session opens in that worktree. Focus st
 /// directorios del usuario. La limpieza es otra cosa y va aparte (T14b).
 const MERGE_CLOSING: &str = "This cannot be undone. Your worktree is left alone.";
 
+/// LAS TECLAS DEL CUADRO DEL MERGE, en UN solo sitio.
+///
+/// La pintan DOS superficies —el pie del cuadro y la barra de estado— y antes eran
+/// dos literales iguales escritos aparte. Eso dejaba expresable que una anunciara
+/// `m` y la otra `y` sobre el mismo momento, que es justo la contradiccion que la
+/// barra propia del `MergeConfirm` vino a cerrar. Con una constante, cambiar la
+/// tecla cambia las dos a la vez.
+///
+/// Dice `y` porque `y` es lo que acepta en `main.rs`, y NO la `m` que abrio el
+/// cuadro: ver el brazo `MergeConfirm` de `on_key`. La tecla que se nombra tiene
+/// que existir, y ademas tiene que ser LA QUE CONFIRMA.
+pub(crate) const MERGE_CONFIRM_KEYS: &str = "[y] merge · any other key cancels";
+
 /// Confirmacion del MERGE de un Pull Request.
 ///
 /// # POR QUE ESTE CUADRO EXISTE
@@ -2376,13 +2524,17 @@ fn draw_merge_confirm(f: &mut Frame, area: Rect, m: &Merge) {
             format!(" Merge {}? ", m.story_key),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ))
-        // LA TECLA QUE SE NOMBRA AQUI TIENE QUE EXISTIR EN `main.rs`, y `m`
-        // existe: es la misma que abrio este cuadro. Se pide LA MISMA TECLA para
-        // confirmar y no una `y` como en el arranque, y es deliberado: `m` es la
-        // tecla de esta operacion, repetirla es un gesto consciente, y una `y`
-        // suelta es la que se pulsa por inercia viniendo de otro cuadro.
+        // LA TECLA QUE SE NOMBRA AQUI TIENE QUE EXISTIR EN `main.rs`, y esta es
+        // `y`: la MISMA que confirma el arranque, y NO la `m` que abrio el cuadro.
+        // Una confirmacion que se acepta con la tecla que la abre no confirma nada
+        // —`mm` de una tecleada mergeaba sin pintar un frame— y la cadena se rompe
+        // pidiendo otra. Ver el brazo `MergeConfirm` de `main.rs`.
+        //
+        // La cadena sale de `MERGE_CONFIRM_KEYS`, que es lo que este cuadro y la
+        // barra comparten: dos literales iguales escritos aparte dejarian que uno
+        // anunciara una tecla y el otro otra.
         .title_bottom(Span::styled(
-            " [m] merge · any other key cancels ",
+            format!(" {} ", MERGE_CONFIRM_KEYS),
             Style::default().fg(DIM),
         ));
     let inner = block.inner(a);
@@ -2406,9 +2558,17 @@ fn draw_merge_confirm(f: &mut Frame, area: Rect, m: &Merge) {
         // LA RAMA PRIMERO de los tres datos: es lo que `gh pr merge` recibe y lo
         // que decide sobre que cae la operacion. En rojo, porque es EL dato que
         // hay que mirar antes de aceptar.
+        //
+        // Y RECORTADA POR EL MEDIO (`clip_middle`) y no por el final como los
+        // demas valores: la parte que distingue una rama de otra de la misma story
+        // esta AL FINAL. Con el recorte de siempre,
+        // `…-continuous-playback-button-v1` y su `-v2` se dibujaban identicas —o
+        // sea que el unico dato que el cuadro marca en rojo dejaba de decidir nada—.
+        // MEDIDO a 80x24: presupuesto de 47 columnas, y las dos ramas del ejemplo
+        // miden 57.
         Line::from(vec![
             label("merges"),
-            Span::styled(clip_value(&m.branch, budget), Style::default().fg(Color::Red)),
+            Span::styled(clip_middle(&m.branch, budget), Style::default().fg(Color::Red)),
         ]),
         Line::from(vec![
             label("worktree"),
@@ -4021,6 +4181,66 @@ mod tests {
     }
 
     #[test]
+    fn the_unconfirmed_merge_mark_asks_for_work_and_beats_what_it_would_hide() {
+        // LA FAMILIA Y LA PRECEDENCIA de la marca nueva, en la pantalla.
+        //
+        // FAMILIA `⚑` porque PIDE TRABAJO: ir a mirar GitHub. Es el mismo criterio
+        // que separa `⚑ review changes` de `⇧ approved`, y el que hace que
+        // `⇧ merged` NO lo lleve: aquella informa de un desenlace y esta pide una
+        // comprobacion.
+        assert!(
+            MERGE_UNCONFIRMED_MARK.starts_with('⚑'),
+            "esta marca pide trabajo al usuario, asi que lleva el mismo simbolo que \
+             las otras dos que lo piden: {}",
+            MERGE_UNCONFIRMED_MARK
+        );
+        // SONDA DE CONTROL de esa afirmacion: la marca del merge que SI consta no lo
+        // lleva. Sin ella, un `⚑` en todas las marcas pasaria la asercion de arriba
+        // sin que el simbolo distinguiera nada.
+        assert!(
+            !MERGED_MARK.contains('⚑'),
+            "si todas lo llevaran, el simbolo no separaria nada: {}",
+            MERGED_MARK
+        );
+        // Y no afirma NINGUNO de los dos desenlaces: "merged" seria afirmar lo que
+        // no consta, y "not merged" tambien.
+        assert!(
+            !MERGE_UNCONFIRMED_MARK.contains("not merged"),
+            "lo que consta es que NO CONSTA: {}",
+            MERGE_UNCONFIRMED_MARK
+        );
+
+        // LA PRECEDENCIA, EN LA PANTALLA: gana a `⇧ approved`, que es la marca que
+        // la story lleva puesta justo cuando esto ocurre y la que se quedaba
+        // afirmando que todo iba bien mientras el merge se perdia en la barra.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_approved("RM-9");
+        // SONDA DE CONTROL: sin la duda, `⇧ approved` SI se ve. Sin esto, una
+        // tarjeta que no pintara nada pasaria la asercion negativa de abajo.
+        let before = render_cards(&a, 80, 24);
+        assert!(
+            before.contains(APPROVED_MARK),
+            "sonda: `approved` se ve mientras no hay duda:\n{}",
+            before
+        );
+
+        a.store.set_merge_unconfirmed("RM-9");
+        let after = render_cards(&a, 80, 24);
+        assert!(
+            after.contains(MERGE_UNCONFIRMED_MARK),
+            "la duda del merge tiene que verse en la tarjeta:\n{}",
+            after
+        );
+        assert!(
+            !after.contains(APPROVED_MARK),
+            "`approved` no menciona que hay un merge en el aire: dejarla ganar es el \
+             defecto entero:\n{}",
+            after
+        );
+    }
+
+    #[test]
     fn the_polling_stopped_mark_beats_the_review_verdicts_it_contradicts() {
         // LA PRECEDENCIA, con las dos poblaciones que puede tapar. Las tres marcas
         // hablan del mismo Pull Request y esta dice que ckan YA NO ESTA MIRANDO, o
@@ -4105,6 +4325,10 @@ mod tests {
             // polling parado: su longitud es el mismo supuesto fragil, y dejarla
             // fuera seria medir la instancia en vez de la clase.
             MERGED_MARK,
+            // Y la de la duda del merge, que es LA MAS ANCHA de las cinco (19
+            // columnas, 21 con el `⟳ `) o sea el peor caso vigente: quien anada una
+            // palabra ahi es quien primero se sale.
+            MERGE_UNCONFIRMED_MARK,
         ] {
             let worst = format!("⟳ {}", mark);
             assert!(
@@ -4941,11 +5165,73 @@ mod tests {
         });
         let screen = render_board(&a, 80, 24);
 
-        // 1. LA TECLA QUE SE NOMBRA EXISTE en `main.rs`, y es la que confirma.
+        // 1. LA TECLA QUE EL CUADRO ANUNCIA ES LA QUE `main.rs` ACEPTA.
+        //
+        //    # Los DOS agujeros que esto cierra, y por que no basta un `contains`
+        //
+        //    (a) Se lee LA FILA DEL CUADRO y no la pantalla entera: la barra de
+        //        estado pinta esta misma cadena, asi que un `screen.contains(...)`
+        //        se satisfacia SOLO CON LA BARRA y mutar el pie del cuadro dejaba la
+        //        suite en verde.
+        //
+        //    (b) Y la tecla anunciada se EXTRAE del dibujado y se compara con la que
+        //        `main.rs` acepta, en vez de compararla contra la constante que el
+        //        propio cuadro pinta. Comparar contra la constante no ata NADA:
+        //        mutarla mueve el cuadro Y el needle a la vez, asi que `[z] merge`
+        //        —una tecla que no existe— seguia en verde. MEDIDO: esa mutacion
+        //        daba 577 verdes.
+        //
+        //    Lo que se ata es la relacion entre DOS FUENTES INDEPENDIENTES: lo que
+        //    el usuario LEE y lo que el binario HACE.
+        let box_row = screen
+            .lines()
+            .find(|l| l.contains("╚"))
+            .expect("el pie del cuadro del merge tiene que estar dibujado");
+        // La tecla que el cuadro ANUNCIA, sacada de lo dibujado: `[y] merge` -> 'y'.
+        let announced = box_row
+            .split_once('[')
+            .and_then(|(_, r)| r.split_once(']'))
+            .map(|(k, _)| k.to_string())
+            .unwrap_or_else(|| panic!("el cuadro no anuncia ninguna tecla:\n[{}]", box_row));
+        assert_eq!(
+            announced.chars().count(),
+            1,
+            "el cuadro anuncia {:?}, que no es UNA tecla:\n[{}]",
+            announced,
+            box_row
+        );
+        // Y LA QUE `main.rs` ACEPTA, leida de la fuente: ahi vive la decision.
+        let merge_arm = include_str!("main.rs")
+            .split("Mode::MergeConfirm(m) => match k.code {")
+            .nth(1)
+            .and_then(|s| s.split("_ =>").next())
+            .expect("el brazo `MergeConfirm` tiene que existir en main.rs");
         assert!(
-            screen.contains("[m] merge"),
-            "la confirmacion tiene que nombrar la tecla que la acepta:\n{}",
-            screen
+            merge_arm.contains(&format!("KeyCode::Char('{}')", announced)),
+            "el CUADRO anuncia `{}` y `main.rs` NO la acepta: una instruccion que no \
+             funciona es peor que ninguna.\ncuadro: [{}]\nmain.rs:{}",
+            announced,
+            box_row,
+            merge_arm
+        );
+        // SONDA DE CONTROL de la comprobacion de arriba: una tecla que el brazo NO
+        // ata tiene que fallarla. Sin esto, un `merge_arm` vacio —o un `split` que
+        // se quedara con el fichero entero— la pasaria con cualquier tecla.
+        assert!(
+            !merge_arm.contains("KeyCode::Char('z')"),
+            "esta sonda existe para demostrar que la comprobacion de arriba puede \
+             fallar:\n{}",
+            merge_arm
+        );
+        // LA CONFIRMACION NO SE ACEPTA CON LA TECLA QUE LA ABRE. Es el invariante
+        // entero de esta ronda escrito donde se puede comprobar: con `m` aqui,
+        // `mm` de una tecleada disparaba la unica operacion irreversible del
+        // proyecto sin pintar un solo frame.
+        assert!(
+            !merge_arm.contains("KeyCode::Char('m')"),
+            "la confirmacion del merge no puede aceptarse con la MISMA tecla que la \
+             abre: `mm` seguidas mergearian:\n{}",
+            merge_arm
         );
         // 2. Los tres datos que deciden.
         assert!(
@@ -5021,7 +5307,7 @@ mod tests {
             .nth(22)
             .expect("la barra es la penultima fila a 24 de alto");
         assert!(
-            bar.contains("[m] merge"),
+            bar.contains(MERGE_CONFIRM_KEYS),
             "la barra tiene que ofrecer la MISMA tecla que el cuadro:\n[{}]",
             bar
         );
@@ -5029,6 +5315,111 @@ mod tests {
             !bar.contains("[esc] cancel"),
             "la barra generica esconde la tecla que acepta:\n[{}]",
             bar
+        );
+    }
+
+    #[test]
+    fn two_long_branches_of_the_same_story_never_draw_the_same_in_the_merge_box() {
+        // LA RAMA ES EL DATO QUE EL CUADRO MARCA EN ROJO porque es lo que decide
+        // sobre que cae la operacion irreversible, y con el recorte por el final
+        // dejaba de decidir nada: `…-playback-button-v1` y su `-v2` se dibujaban
+        // IDENTICAS, o sea que el usuario aceptaba sin poder distinguir cual iba a
+        // mergear.
+        //
+        // Se mide DIBUJANDO las dos y comparando las filas: un test sobre
+        // `clip_middle` a secas ataria la funcion auxiliar y no SU USO, que es donde
+        // vivia el defecto.
+        let row_for = |branch: &str| {
+            let mut a = board_with_assigned_pane("%260", true);
+            a.mode = crate::app::Mode::MergeConfirm(Merge {
+                story_key: "PROJECT-1234".into(),
+                summary: "Arreglar el reproductor".into(),
+                worktree_path: std::path::PathBuf::from("/home/me/x"),
+                branch: branch.into(),
+                target: crate::orchestrator::done_state_label(),
+            });
+            render_board(&a, 80, 24)
+                .lines()
+                .find(|l| l.contains("merges"))
+                .map(|l| l.to_string())
+                .expect("la fila de la rama tiene que dibujarse")
+        };
+
+        const V1: &str = "feat/project-1234-add-the-continuous-playback-button-v1";
+        const V2: &str = "feat/project-1234-add-the-continuous-playback-button-v2";
+        // SONDA DE CONTROL: las dos ramas son LARGAS de verdad, o sea que el recorte
+        // ENTRA. Sin esto, dos ramas que cupieran enteras pasarian el test sin medir
+        // el recorte, que es lo unico que se quiere medir.
+        assert!(
+            columns(V1) > 47,
+            "la sonda necesita ramas que NO quepan: {} columnas",
+            columns(V1)
+        );
+        let (a, b) = (row_for(V1), row_for(V2));
+        assert_ne!(
+            a, b,
+            "dos ramas distintas de la misma story se dibujan IGUAL: el unico dato \
+             que el cuadro marca en rojo deja de decidir nada.\n[{}]\n[{}]",
+            a, b
+        );
+        // Y LO QUE LAS DISTINGUE SE VE: no basta con que difieran en cualquier
+        // columna, tiene que verse el sufijo, que es lo que el usuario lee.
+        assert!(a.contains("-v1"), "el final de la rama tiene que verse:\n[{}]", a);
+        assert!(b.contains("-v2"), "el final de la rama tiene que verse:\n[{}]", b);
+        // Y el principio TAMBIEN, que es lo que da contexto: un recorte por el medio
+        // que se comiera la cabeza seria el mismo defecto girado.
+        assert!(a.contains("feat/project-1234"), "y el principio:\n[{}]", a);
+        // El recorte SE MARCA: un valor cortado sin `…` se lee como el valor entero,
+        // y aqui eso seria leer una rama que no es la que se va a mergear.
+        assert!(a.contains('…'), "el recorte tiene que verse:\n[{}]", a);
+        // Y NO SE SALE DEL CUADRO: el recorte por el medio reparte, no ensancha.
+        assert!(
+            a.matches('║').count() >= 2,
+            "la fila de la rama perdio su borde:\n[{}]",
+            a
+        );
+    }
+
+    #[test]
+    fn clipping_in_the_middle_keeps_both_ends_and_never_exceeds_its_budget() {
+        // LA FUNCION, con el barrido que el test de arriba no puede hacer: aquel ata
+        // el USO —que es donde estaba el defecto— y este ata que el recorte no se
+        // pase de presupuesto para NINGUN ancho, incluidos los degenerados.
+        //
+        // Las dos mitades hacen falta: un test que solo midiera la funcion no habria
+        // visto que el cuadro seguia llamando a `clip_value`.
+        const LONG: &str = "feat/project-1234-add-the-continuous-playback-button-v2";
+        // Se barre desde 1: con presupuesto 0 el recorte de siempre (`clip_value`,
+        // al que este delega en los anchos degenerados) devuelve el `…` igualmente,
+        // y eso es de ANTES de esta ronda y de otro tramo. No se toca aqui, y NO se
+        // afirma de paso que este barrido lo cubra: una asercion que empezara en 0
+        // estaria midiendo —y tapando— un comportamiento que no es suyo. Ningun
+        // `Layout` real da 0 columnas de valor: el cuadro es un porcentaje del area
+        // y `CONFIRM_LABEL` ya son 13.
+        for budget in 1..=columns(LONG) + 3 {
+            let out = clip_middle(LONG, budget);
+            assert!(
+                columns(&out) <= budget,
+                "con presupuesto {} salio de {} columnas: [{}]",
+                budget,
+                columns(&out),
+                out
+            );
+        }
+        // Lo que CABE no se toca: un `…` gratis seria decir que hay mas cuando no lo
+        // hay.
+        assert_eq!(clip_middle("feat/rm-9", 20), "feat/rm-9");
+        // Y con sitio de sobra para repartir, se conservan LOS DOS extremos.
+        let out = clip_middle(LONG, 20);
+        assert!(out.starts_with("feat/"), "la cabeza: [{}]", out);
+        assert!(out.ends_with("-v2"), "y la cola, que es lo que distingue: [{}]", out);
+        assert!(out.contains('…'), "y la marca del recorte: [{}]", out);
+        // SONDA DE CONTROL: `clip_value` —el recorte de siempre— NO conserva la
+        // cola, que es exactamente por lo que `clip_middle` existe. Sin esta sonda,
+        // los dos recortes podrian ser el mismo y nadie se enteraria.
+        assert!(
+            !clip_value(LONG, 20).ends_with("-v2"),
+            "si el recorte de siempre ya conservara la cola, `clip_middle` sobraria"
         );
     }
 
@@ -5081,19 +5472,29 @@ mod tests {
                 MergeError::NotReady {
                     why: NotMergeable::Conflicting,
                 },
-                &["not merged", "conflicts with the base branch"],
+                &["not merged", "conflicts with the base branch · resolve and push"],
             ),
             (
                 MergeError::NotReady {
                     why: NotMergeable::ChecksPending,
                 },
-                &["not merged", "checks still running"],
+                &["not merged", "checks still running · try again when they finish"],
             ),
             (
                 MergeError::NotReady {
                     why: NotMergeable::BranchProtected,
                 },
-                &["not merged", "the base branch blocks it"],
+                &["not merged", "base branch blocks it · check the PR on GitHub"],
+            ),
+            // `StillComputing` ENTRA EN LA LISTA, y antes NO estaba: era la cuarta
+            // causa de `NotMergeable` y el unico test que miraba la pantalla se
+            // saltaba justo la que mas se pasaba de ancho. Medir tres de cuatro es
+            // medir la instancia.
+            (
+                MergeError::NotReady {
+                    why: NotMergeable::StillComputing,
+                },
+                &["not merged", "GitHub is still checking it · try again shortly"],
             ),
             (
                 MergeError::Unreadable {
@@ -5173,6 +5574,151 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_not_mergeable_reason_and_its_instruction_are_visible() {
+        // LOS CUATRO MENSAJES DE `NotMergeable`, ENTEROS, EN LA PANTALLA DIBUJADA.
+        //
+        // # El defecto que cierra
+        //
+        // Estos mensajes son de TAMANO FIJO —lo dice su propio doc— asi que no hay
+        // campo libre detras que ceda: lo que se pasa de ancho se come LA
+        // INSTRUCCION, que es lo unico accionable. MEDIDO antes del arreglo, con
+        // `PROJECT-1234`:
+        //
+        //   82 col · conflicts with the base branch · resolve them and│  <- sin `push`
+        //   78 col · the base branch blocks it · check the PR on GitHu│  <- sin `b`
+        //   79 col · GitHub is still checking it · try again in a mome│  <- sin `nt`
+        //   77 col · checks still running · try again when they finish│  <- cabia
+        //
+        // # Por que este test y no el que ya habia
+        //
+        // Porque aquel usaba como needle LA CAUSA A SECAS, asi que mutar la cola a
+        // `"resolve them and PULSA Z"` lo dejaba en verde: un test que mide media
+        // frase no ata la otra media. Aqui el needle es EL MENSAJE ENTERO sacado del
+        // `Display` de produccion —no un literal copiado— y la poblacion sale de
+        // `all_not_mergeable`, que no puede quedarse corta sin romper la
+        // compilacion. La clase, no la instancia.
+        use crate::orchestrator::tests::all_not_mergeable;
+        use crate::orchestrator::MergeError;
+
+        let mut app = board_with_assigned_pane("%260", false);
+        let mut checked = 0usize;
+        for why in all_not_mergeable() {
+            // El mensaje se compone como lo compone `app::run_merge`, con la clave
+            // larga delante: es el peor caso real.
+            let msg = format!("PROJECT-1234 · {}", MergeError::NotReady { why });
+            app.status = msg.clone();
+            let bar = drawn_status_bar(&app);
+            // 1. LA INSTRUCCION SE VE ENTERA. Se saca del `Display` del enum, que
+            //    es lo que produccion pinta: mutar la cola de CUALQUIERA de los
+            //    cuatro cambia este needle y mata este test.
+            let full = why.to_string();
+            let (_, instruction) = full
+                .split_once(" · ")
+                .unwrap_or_else(|| panic!("{:?} no lleva instruccion: {}", why, full));
+            assert!(
+                bar.contains(instruction),
+                "la INSTRUCCION de {:?} no se ve en la barra dibujada.\n\
+                 mensaje ({} columnas): {}\nbarra ({} columnas): [{}]",
+                why,
+                columns(&msg),
+                msg,
+                columns(bar.trim_end()),
+                bar
+            );
+            // 2. Y EL MENSAJE ENTERO CABE: no es que la instruccion se vea de
+            //    milagro empujando al veredicto fuera, es que los dos caben.
+            assert!(
+                bar.contains(&full),
+                "{:?} no cabe entero: mide {} columnas y solo se dibujan {}.\n\
+                 mensaje: {}\nbarra:   [{}]",
+                why,
+                columns(&msg),
+                DRAWN_STATUS_COLS,
+                msg,
+                bar
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 4, "las cuatro causas, no tres");
+
+        // SONDA DE CONTROL: una instruccion que NO cabe TIENE que hacer fallar la
+        // comprobacion de arriba. Sin ella, una barra que lo contuviera todo —o un
+        // `drawn_status_bar` roto que devolviera la pantalla entera— pasaria el test
+        // sin medir nada.
+        app.status = format!(
+            "PROJECT-1234 · not merged · {}",
+            "x".repeat(DRAWN_STATUS_COLS)
+        );
+        let bar = drawn_status_bar(&app);
+        assert!(
+            !bar.contains(&"x".repeat(DRAWN_STATUS_COLS)),
+            "esta sonda existe para demostrar que la barra CORTA, o sea que las \
+             comprobaciones de arriba pueden fallar:\n[{}]",
+            bar
+        );
+    }
+
+    #[test]
+    fn the_help_describes_the_merge_the_way_the_code_implements_it() {
+        // UN DOC QUE DESCRIBE UN MECANISMO QUE EL CODIGO NO IMPLEMENTA ES UN
+        // DEFECTO, y la ayuda es el doc mas caro del proyecto porque lo lee el
+        // usuario. Este test la ata a las DOS fuentes que puede contradecir: las
+        // constantes de las marcas y el mapeo de `main.rs`.
+        //
+        // El defecto que cierra: la ayuda decia «Only m merges; any other key
+        // cancels» y despues del arreglo la que acepta es `y`, o sea que la
+        // instruccion habria mandado pulsar la tecla que CANCELA. Nada lo habria
+        // detectado.
+
+        // 1. LAS MARCAS QUE LA AYUDA NOMBRA SON LAS QUE SE PINTAN. Contra la
+        //    constante, no contra un literal copiado: cambiar el texto en su
+        //    definicion tiene que romper esto o la ayuda se queda describiendo una
+        //    marca que ya no existe.
+        for mark in [
+            MERGE_UNCONFIRMED_MARK,
+            MERGED_MARK,
+            APPROVED_MARK,
+            CHANGES_MARK,
+            POLLING_STOPPED_MARK,
+        ] {
+            assert!(
+                JIRA_HELP.contains(mark),
+                "la ayuda no nombra la marca `{}`, o la nombra con otro texto: una \
+                 marca que la ayuda no explica es una marca que el usuario no sabe \
+                 leer",
+                mark
+            );
+        }
+
+        // 2. LA TECLA QUE LA AYUDA DICE QUE CONFIRMA ES LA QUE `main.rs` ACEPTA.
+        let merge_arm = include_str!("main.rs")
+            .split("Mode::MergeConfirm(m) => match k.code {")
+            .nth(1)
+            .and_then(|s| s.split("_ =>").next())
+            .expect("el brazo `MergeConfirm` tiene que existir en main.rs");
+        assert!(
+            JIRA_HELP.contains("Only y confirms"),
+            "la ayuda tiene que decir cual es la tecla que ACEPTA"
+        );
+        assert!(
+            merge_arm.contains("KeyCode::Char('y')"),
+            "la ayuda dice que confirma `y` y `main.rs` no la acepta:\n{}",
+            merge_arm
+        );
+        // 3. Y NO afirma que la acepte `m`, que es lo que decia antes y era la
+        //    instruccion mas cara posible: mandaria a repetir la tecla que abre.
+        assert!(
+            !JIRA_HELP.contains("Only m merges"),
+            "la ayuda no puede decir que `m` acepta: `m` la ABRE, y repetirla cancela"
+        );
+        assert!(
+            !merge_arm.contains("KeyCode::Char('m')"),
+            "y el codigo tampoco puede aceptarla:\n{}",
+            merge_arm
+        );
     }
 
     #[test]

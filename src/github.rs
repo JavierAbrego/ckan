@@ -230,14 +230,26 @@ pub enum NotMergeable {
 
 impl std::fmt::Display for NotMergeable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Cada causa con SU instruccion, y todas de tamano fijo: esto acaba en la
-        // barra de estado detras de la clave, que son 78 columnas sin wrap. Un
-        // texto libre aqui se comeria el veredicto que lo precede.
+        // Cada causa con SU instruccion, y todas de tamano fijo. Y como son de
+        // tamano fijo, LO QUE SE CORTA ES LA INSTRUCCION: no hay campo libre detras
+        // que ceda por ella, asi que las cuatro tienen que caber ENTERAS.
+        //
+        // EL PRESUPUESTO, MEDIDO en la pantalla dibujada a 80x24: de las 77
+        // columnas que se pintan, `PROJECT-1234 · not merged · ` gasta 28 y aqui
+        // quedan 49. Antes de esta ronda TRES de las cuatro se pasaban —82, 78 y
+        // 79 columnas en total— y lo que se perdia era exactamente la cola: `push`,
+        // la `b` de `GitHub` y la `nt` de `moment`. O sea las tres instrucciones y
+        // ni un veredicto.
+        //
+        // Las cuatro se miden JUNTAS —la clase, no la instancia— y con la
+        // instruccion como needle propio, en
+        // `orchestrator::every_merge_error_says_its_cause_and_fits_the_status_bar`
+        // y en `ui::every_not_mergeable_reason_and_its_instruction_are_visible`.
         match self {
-            NotMergeable::Conflicting => write!(f, "conflicts with the base branch · resolve them and push"),
+            NotMergeable::Conflicting => write!(f, "conflicts with the base branch · resolve and push"),
             NotMergeable::ChecksPending => write!(f, "checks still running · try again when they finish"),
-            NotMergeable::BranchProtected => write!(f, "the base branch blocks it · check the PR on GitHub"),
-            NotMergeable::StillComputing => write!(f, "GitHub is still checking it · try again in a moment"),
+            NotMergeable::BranchProtected => write!(f, "base branch blocks it · check the PR on GitHub"),
+            NotMergeable::StillComputing => write!(f, "GitHub is still checking it · try again shortly"),
         }
     }
 }
