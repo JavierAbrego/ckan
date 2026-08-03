@@ -18050,6 +18050,54 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn work_written_between_the_question_and_the_answer_still_stops_the_removal() {
+        // UN FLAG QUE SUSTITUYE A UNA COMPROBACION SE QUEDA PEGADO.
+        //
+        // La confirmacion lleva el numero de cambios MEDIDO AL ABRIRLA. Si ese
+        // numero fuera tambien el que DECIDE, una sesion que escriba en el worktree
+        // mientras el cuadro esta abierto —que es exactamente lo que hace una sesion
+        // de Claude viva— veria su trabajo borrado por un dato caducado.
+        //
+        // Aqui se abre el cuadro con el worktree LIMPIO, se escribe DESPUES, y se
+        // confirma: tiene que volver a mirar el disco y negarse.
+        let Some((mut a, path, _repo)) = merged_story_with_worktree("cleanup-race") else {
+            return;
+        };
+        send_key(&mut a, 'w');
+        let Mode::CleanupConfirm(ref c) = a.mode else {
+            panic!("{}", a.status);
+        };
+        assert_eq!(
+            c.changes,
+            Some(0),
+            "sonda: el cuadro se abre sobre un worktree LIMPIO, que es lo que hace \
+             que este test mida la relectura y no la primera medida"
+        );
+
+        // Y AHORA, con el cuadro ya abierto, aparece trabajo dentro.
+        std::fs::write(path.join("tarde.txt"), "escrito mientras preguntabas\n")
+            .expect("el test escribe su fichero");
+
+        send_key(&mut a, 'y');
+        assert!(
+            path.exists(),
+            "el numero de la confirmacion es del pasado: lo que decide es el disco \
+             de AHORA, y ahora hay trabajo dentro: {}\n{}",
+            path.display(),
+            a.status
+        );
+        assert!(
+            path.join("tarde.txt").exists(),
+            "y el trabajo que llego tarde sigue ahi"
+        );
+        assert!(
+            a.status.contains("uncommitted"),
+            "y se dice por que no se borro: {}",
+            a.status
+        );
+    }
+
+    #[test]
     fn w_offers_nothing_on_a_story_that_is_not_merged() {
         // SOBRE UNA STORY NO MERGEADA LA TECLA NO OFRECE NADA: lo que hay en ese
         // worktree no esta entregado en ningun sitio todavia.
