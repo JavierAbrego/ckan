@@ -1844,14 +1844,25 @@ mod tests {
         rest.split_whitespace().next()?.chars().next()
     }
 
-    /// Los `git` vivos que cuelgan de ESTE proceso, por pid.
+    /// Los `git` vivos que cuelgan de ESTE proceso Y TRABAJAN SOBRE `repo`, por
+    /// pid.
     ///
     /// Hace falta buscarlos en `/proc` porque el `Child` vive dentro de
-    /// `status_within` y su pid no sale de ahi. Se filtra por PADRE —el cuarto
-    /// campo de `stat`— para no mirar los `git` de los otros tests de la suite,
-    /// que corren en paralelo, ni mucho menos los del usuario.
-    fn my_git_children() -> Vec<u32> {
+    /// `status_within` y su pid no sale de ahi.
+    ///
+    /// SE FILTRA POR PADRE **Y POR LA RUTA DEL REPO EN `cmdline`**, y las dos
+    /// mitades hacen falta. El padre solo no distingue nada entre tests: los
+    /// tests de la suite corren en paralelo DENTRO DEL MISMO PROCESO, asi que el
+    /// `git` de cualquier otro test es tambien hijo de `me` y entra por el mismo
+    /// sitio. MEDIDO instrumentando a fichero con la mutacion puesta y la suite
+    /// completa: en las pasadas que sobrevivian, el pid capturado tenia `cmdline`
+    /// VACIA —ya habia terminado, porque era el `git` corto de otro test—
+    /// mientras que en las que cazaban era `git -C <repo> rev-parse --git-dir`,
+    /// el nuestro. Con el pid equivocado se mira si murio un proceso que nunca
+    /// fue el del tope, y eso da verde sin que nadie haya matado nada.
+    fn my_git_children_for(repo: &Path) -> Vec<u32> {
         let me = std::process::id();
+        let needle = repo.to_string_lossy().into_owned();
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return out;
@@ -1872,7 +1883,16 @@ mod tests {
             }
             let mut f = rest.split_whitespace();
             let _state = f.next();
-            if f.next().and_then(|p| p.parse::<u32>().ok()) == Some(me) {
+            if f.next().and_then(|p| p.parse::<u32>().ok()) != Some(me) {
+                continue;
+            }
+            // Los argumentos van separados por NUL. Que no se pueda leer no es
+            // raro —el proceso puede haber terminado entre el `stat` y esto— y
+            // significa que no es el nuestro, que sigue bloqueado en el FIFO.
+            let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{}/cmdline", pid)) else {
+                continue;
+            };
+            if cmdline.split('\0').any(|a| a == needle) {
                 out.push(pid);
             }
         }
@@ -1899,6 +1919,13 @@ mod tests {
         // El cuelgue es el mismo montaje del test del tope: un `include.path` que
         // apunta a un FIFO que nadie abre para escribir. Ver alli el porque de no
         // usar un `git` falso en el `PATH`.
+        //
+        // La diferencia con aquel es que aqui no basta con mirar lo que devolvio
+        // la funcion: se mira si el PROCESO sigue vivo. Eso obliga a dos cosas que
+        // aquel no necesita —identificar el proceso por su REPO y no solo por su
+        // padre, y desbloquear el FIFO DESPUES de mirar—, y sin las dos el test se
+        // lee como si atara el `kill` sin atarlo. Ver `my_git_children_for` y el
+        // hilo del desbloqueo, abajo.
         let repo = scratch_repo("wt-timeout-proc");
         let fifo = repo.join(".git").join("hangcfg");
         if !make_fifo(&fifo) {
@@ -1913,8 +1940,10 @@ mod tests {
             return;
         }
 
-        // Los `git` que ya hubiera de otros tests, para no atribuirnos ninguno.
-        let before = my_git_children();
+        // Los `git` que ya hubiera sobre ESTE repo, para no atribuirnos ninguno.
+        // Con el filtro por ruta deberia estar vacio, pero se resta igual: es la
+        // diferencia entre "no hay ninguno" y "no miro".
+        let before = my_git_children_for(&repo);
         // La llamada va EN OTRO HILO y se le pregunta a `/proc` mientras corre:
         // el pid solo existe mientras el proceso vive, asi que leerlo despues de
         // que `status_within` vuelva seria tarde.
@@ -1927,37 +1956,73 @@ mod tests {
         // El pid del `git` colgado, buscado MIENTRAS esta bloqueado en el FIFO.
         let mut hung_pid = None;
         for _ in 0..200 {
-            if let Some(p) = my_git_children().into_iter().find(|p| !before.contains(p)) {
+            if let Some(p) = my_git_children_for(&repo)
+                .into_iter()
+                .find(|p| !before.contains(p))
+            {
                 hung_pid = Some(p);
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        // El FIFO se desbloquea igual que en el test del tope: abriendo el otro
-        // extremo desde un hilo SUELTO. Va antes de afirmar nada para no dejar
-        // basura si la asercion se pone roja.
+        // EL FIFO SE DESBLOQUEA DESPUES DE MIRAR `/proc`, Y POR SENAL, NO POR
+        // RELOJ.
         //
-        // Y ESPERA A QUE EL TOPE HAYA VENCIDO. Sin esa espera el `open` llega
-        // antes de los 400 ms, `git` se desbloquea, contesta bien y la funcion
-        // devuelve `true`: el test saldria por el camino BUENO y no por el brazo
-        // del tope, que es el unico que tiene el `kill` que se quiere atar.
-        // MEDIDO: sin esto la asercion del fixture daba `Some(true)`.
+        // Este `git` tiene DOS maneras de morir: que lo mate el brazo del tope
+        // —lo unico que este test quiere atar— o que lo desbloqueemos nosotros
+        // abriendo el FIFO, tras lo cual termina POR SU CUENTA. Un desbloqueo que
+        // pueda adelantarse a la lectura de `/proc` deja el test sin distinguir
+        // las dos causas, y da verde sin que nadie haya matado nada.
+        //
+        // Antes el desbloqueo era un `sleep(1_500)` suelto, o sea que la carrera
+        // la decidia la CARGA DE LA MAQUINA. Asi que el hilo espera una SENAL que
+        // se manda cuando la medicion ya esta hecha: el orden deja de ser
+        // temporal y pasa a ser causal, que es lo que no se degrada con la carga.
+        // El gemelo de `github.rs` no necesita esto porque su fixture es
+        // `exec sleep 30`, que SOLO puede morir si lo matan.
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
         let fifo_for_thread = fifo.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1_500));
+        let unblocker = std::thread::spawn(move || {
+            // `recv` vuelve tanto con la senal como si el emisor se cae por un
+            // panico de la asercion: en los dos casos hay que desbloquear, o el
+            // `git` se queda colgado en el FIFO para siempre —justo la basura que
+            // este fixture evita—. Por eso se ignora el resultado.
+            let _ = unblock_rx.recv();
             let _ = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&fifo_for_thread);
         });
         let answered = rx.recv_timeout(Duration::from_secs(10)).ok();
         let _ = h.join();
-        std::thread::sleep(Duration::from_millis(50));
+
+        // LA MEDICION, AQUI: `is_usable_within` ya volvio y el FIFO sigue sin
+        // abrirse, asi que si el `git` no esta es porque LO MATO EL BRAZO DEL
+        // TOPE. Se da margen porque entre que la funcion vuelve y el nucleo
+        // retira el proceso pasa un instante, y apretar eso seria flaky. Lo que
+        // NO se admite es que siga `S`/`R` —vivo— ni `Z` —zombi— cuando el margen
+        // se agota.
+        let state = hung_pid.map(|pid| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut last = proc_state(pid);
+            while last.is_some() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                last = proc_state(pid);
+            }
+            last
+        });
+
+        // Y AHORA SI, EL DESBLOQUEO. Va antes de afirmar nada para no dejar
+        // basura si una asercion se pone roja, y se espera al hilo para que el
+        // `open` haya completado —y con el el `git`, si seguia vivo— antes de
+        // retirar el FIFO.
+        let _ = unblock_tx.send(());
+        let _ = unblocker.join();
         let _ = std::fs::remove_file(&fifo);
         let _ = std::fs::write(&cfg, sane_config);
 
         // SONDA DEL FIXTURE: si no se encontro el `git`, este test no ha medido
         // nada y decirlo verde seria pasar en falso.
-        let Some(pid) = hung_pid else {
+        let Some(state) = state else {
             panic!("el fixture no llego a colgar ningun `git`: sin proceso al que \
                     mirar, este test no mide el `kill` que dice medir");
         };
@@ -1968,27 +2033,14 @@ mod tests {
             Some(false),
             "el fixture tenia que colgarse y vencer el tope"
         );
-
-        // El `git` tiene que estar MUERTO Y RECOGIDO. Se da margen porque entre
-        // que la funcion vuelve y el nucleo lo retira pasa un instante, y apretar
-        // eso seria flaky. Lo que NO se admite es que siga `S`/`R` —vivo— ni `Z`
-        // —zombi— cuando el margen se agota.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut last = proc_state(pid);
-        while Instant::now() < deadline {
-            last = proc_state(pid);
-            if last.is_none() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
         assert_eq!(
-            last, None,
-            "el `git` del brazo del tope sigue en /proc con estado {:?}: un \
-             proceso lanzado que se abandona sin `kill`+`wait` queda VIVO o ZOMBI \
-             en la maquina del usuario, y este proyecto ya pago una ronda por \
-             dejar `git rev-parse` sueltos ahi",
-            last
+            state, None,
+            "el `git` del brazo del tope sigue en /proc con estado {:?} DESPUES de \
+             que `is_usable_within` volviera y ANTES de que nadie desbloquease el \
+             FIFO: un proceso lanzado que se abandona sin `kill`+`wait` queda VIVO \
+             o ZOMBI en la maquina del usuario, y este proyecto ya pago una ronda \
+             por dejar `git rev-parse` sueltos ahi",
+            state
         );
     }
 
