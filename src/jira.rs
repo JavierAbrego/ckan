@@ -1157,6 +1157,187 @@ pub struct JiraClient {
     deadline: Option<Instant>,
 }
 
+/// Un `Transport` de `ureq` que REANUDA la llamada al sistema cuando el nucleo la
+/// interrumpe con `EINTR`.
+///
+/// # El defecto: una interrupcion NORMAL se contaba como "perdi el contacto"
+///
+/// `EINTR` no es un fallo de red: es lo que el nucleo devuelve cuando llega una
+/// senal mientras el proceso esta dentro de un `read()` o un `write()`. El
+/// contrato de POSIX dice que la operacion NO se hizo —cero bytes movidos— y que
+/// hay que repetirla. `ureq` 3.3 no lo hace: su `TcpTransport::await_input`
+/// traduce `WouldBlock` y `TimedOut`, y cualquier otro error lo devuelve tal
+/// cual (`Error::Io`). Ese error sube hasta `apply_changes_requested` y sale por
+/// la barra como
+///
+///   lost contact with .../rest/api/3/issue/RM-100/comment while moving RM-100
+///   to "comment": io: Interrupted system call (os error 4)
+///
+/// que le dice al usuario que su tarjeta PUEDE haberse movido y que vaya a
+/// mirarlo a mano, cuando lo que paso es que el POST ni siquiera llego a salir.
+/// Decidir con el sintoma —"no contesta"— en vez de con la causa —"me
+/// interrumpieron"— convierte una interrupcion rutinaria en una alarma.
+///
+/// MEDIDO en la condicion en la que aparece —la suite ENTERA a 24 hilos con la
+/// maquina cargada, que es la que genera senales a chorro por los procesos que
+/// arrancan y mueren—: ver el numero en el mensaje del commit. Aislado NUNCA
+/// aparece: seis pasadas del test a solas con los mismos 12 spinners, seis
+/// verdes. La senal la traen los OTROS tests.
+///
+/// # Por que se reintenta AQUI y no la peticion entera
+///
+/// Porque son cosas distintas y confundirlas seria mucho peor que el defecto.
+/// Reintentar la PETICION volveria a mandar el POST, y este modulo dice desde su
+/// cabecera que el POST no se reintenta: un comentario duplicado o una tarjeta
+/// movida dos veces es dano en el tablero del usuario. Lo que se repite aqui es
+/// la LLAMADA AL SISTEMA, que por contrato no movio ni un byte — la peticion es
+/// la misma, el socket es el mismo, y para el servidor no ha pasado nada.
+///
+/// # Por que no toca ningun tope
+///
+/// El tope de lectura vive en el socket (`set_read_timeout`) y `ureq` lo vuelve
+/// a poner en cada vuelta, asi que un `EINTR` no regala tiempo: el `TimedOut`
+/// sigue llegando cuando le toca y se propaga sin tocarlo. Solo se filtra
+/// `Interrupted`; TODO lo demas —incluido el `TimedOut` que acota el ciclo—
+/// pasa intacto.
+///
+/// # La clase, no la instancia
+///
+/// Es EL MISMO arreglo que `testtmp::read_uninterrupted` hace en los servidores
+/// fixture, aplicado al otro lado del cable. Un `EINTR` que se tragan los
+/// fixtures y no el cliente deja el defecto vivo justo en el codigo que el
+/// usuario ejecuta.
+///
+/// Y el barrido de la clase se cierra MIDIENDO, no suponiendo: el otro sitio que
+/// lee de un descriptor es `github::drain`, que usa `read_to_end`. Sonda aparte,
+/// mismo socket y misma tormenta de senales para las dos llamadas:
+///
+///   read        -> Err(Interrupted, os error 4)
+///   read_to_end -> nunca Interrupted (reanuda por dentro)
+///
+/// O sea que `github.rs` nunca estuvo expuesto y no necesita nada. El agujero
+/// era este, y era el unico.
+#[derive(Debug)]
+struct Uninterrupted<T>(T);
+
+impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Transport
+    for Uninterrupted<T>
+{
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<(), ureq::Error> {
+        // AQUI NO SE REINTENTA, Y ES DELIBERADO. La simetria con `await_input`
+        // seria un defecto, no una virtud: este metodo manda `amount` bytes
+        // ENTEROS y no dice cuantos llevaba mandados cuando lo interrumpieron.
+        // Repetir la llamada volveria a mandar desde el principio, asi que un
+        // `EINTR` a mitad de escritura DUPLICARIA los bytes ya enviados y
+        // rompereria la peticion HTTP por el medio — bastante peor que el error
+        // que se esta arreglando.
+        //
+        // Y por lo que se ha visto tampoco hace falta: el `EINTR` que llega al
+        // usuario —el MEDIDO, con su traza— sale siempre de la lectura, nunca de
+        // aqui. `TcpTransport::transmit_output` escribe con `write_all` de la
+        // stdlib, que documenta que reanuda el `EINTR` ella misma.
+        //
+        // Eso ULTIMO no lo he medido, y por eso no se escribe como si lo
+        // estuviera: la sonda que si corrio compara las dos LECTURAS, que es
+        // donde estaba el defecto, con el mismo socket y la misma tormenta de
+        // senales —
+        //
+        //   read        -> Err(Interrupted, os error 4)
+        //   read_to_end -> nunca Interrupted (reanuda por dentro)
+        //
+        // — y lo que ese contraste demuestra es que la reanudacion de dentro de
+        // la stdlib existe y funciona; que `write_all` la tenga sale de su
+        // documentacion, no de una medida mia. Da igual para la decision: aunque
+        // NO la tuviera, el bucle de aqui seguiria siendo el arreglo equivocado
+        // por lo dicho arriba. Lo correcto entonces seria un transporte que
+        // llevara la cuenta de lo escrito, y reintentar a ciegas seria peor que
+        // no hacer nada.
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<bool, ureq::Error> {
+        // ESTA es la mitad por la que entra el defecto medido: `TcpTransport`
+        // hace un `read()` pelado, y un `read()` pelado NO reanuda solo.
+        loop {
+            match self.0.await_input(timeout) {
+                Err(e) if is_interrupted(&e) => continue,
+                other => return other,
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
+    }
+}
+
+/// Si este error de `ureq` es la interrupcion del nucleo y no otra cosa.
+///
+/// Se decide con el error TIPADO —la variante `Io` y el `ErrorKind`—, no mirando
+/// la cadena por dentro: `Interrupted system call` es el texto de esta libc y de
+/// este idioma del sistema, y un `contains("Interrupted")` dejaria de reconocerlo
+/// en cuanto cambiara cualquiera de los dos. Aqui la comparacion es contra el
+/// codigo, que no depende de como se escriba.
+fn is_interrupted(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::Interrupted)
+}
+
+/// El conector que envuelve lo que `ureq` monte en `Uninterrupted`.
+///
+/// Va ENCADENADO DETRAS del `DefaultConnector` y no en su lugar: lo que decide
+/// como se abre el socket —TCP, proxy, TLS con rustls— sigue siendo suyo, y
+/// esto solo envuelve el transporte que salga. Sustituirlo obligaria a
+/// reimplementar esa cadena aqui, que es codigo de una dependencia copiado a
+/// mano y con TLS por medio.
+#[derive(Debug)]
+struct UninterruptedConnector;
+
+impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
+    for UninterruptedConnector
+{
+    type Out = Uninterrupted<In>;
+
+    fn connect(
+        &self,
+        _details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(Uninterrupted))
+    }
+}
+
+/// El agente de `ureq` que ckan usa SIEMPRE, con la reanudacion del `EINTR`
+/// puesta.
+///
+/// Es UNA funcion y no dos copias del mismo `with_parts` porque los dos agentes
+/// del cliente —el del usuario y el del polling— solo se diferencian en los
+/// topes: con dos copias, la que se olvidara de encadenar el conector dejaria
+/// uno de los dos caminos sin arreglo, que es exactamente el defecto de "la
+/// instancia y no la clase" por la puerta de atras.
+fn agent_with(config: ureq::config::Config) -> ureq::Agent {
+    use ureq::unversioned::transport::{Connector, DefaultConnector};
+    ureq::Agent::with_parts(
+        config,
+        DefaultConnector::new().chain(UninterruptedConnector),
+        ureq::unversioned::resolver::DefaultResolver::default(),
+    )
+}
+
 impl JiraClient {
     pub fn new(cfg: &JiraConfig) -> JiraClient {
         // Auth basica de Jira Cloud: email + API token. El par va en base64,
@@ -1167,26 +1348,30 @@ impl JiraClient {
         let raw = format!("{}:{}", cfg.email, cfg.token.expose());
         let auth = format!("Basic {}", base64(raw.as_bytes()));
 
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_recv_response(Some(READ_TIMEOUT))
-            .timeout_recv_body(Some(READ_TIMEOUT))
-            // Que un 4xx no sea un error de transporte: queremos el codigo
-            // para distinguir credenciales malas (401) de proyecto inexistente
-            // (404), y con el error generico de ureq se perderia el matiz.
-            .http_status_as_error(false)
-            .build()
-            .into();
+        // Los dos agentes se montan con `agent_with`, que es quien encadena la
+        // reanudacion del `EINTR`. Ver `Uninterrupted`.
+        let agent = agent_with(
+            ureq::Agent::config_builder()
+                .timeout_connect(Some(CONNECT_TIMEOUT))
+                .timeout_recv_response(Some(READ_TIMEOUT))
+                .timeout_recv_body(Some(READ_TIMEOUT))
+                // Que un 4xx no sea un error de transporte: queremos el codigo
+                // para distinguir credenciales malas (401) de proyecto inexistente
+                // (404), y con el error generico de ureq se perderia el matiz.
+                .http_status_as_error(false)
+                .build(),
+        );
 
         // El del ciclo de reviews: mismos ajustes, otros topes. Ver
         // `POLL_CONNECT_TIMEOUT`.
-        let poll_agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(POLL_CONNECT_TIMEOUT))
-            .timeout_recv_response(Some(POLL_READ_TIMEOUT))
-            .timeout_recv_body(Some(POLL_READ_TIMEOUT))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let poll_agent = agent_with(
+            ureq::Agent::config_builder()
+                .timeout_connect(Some(POLL_CONNECT_TIMEOUT))
+                .timeout_recv_response(Some(POLL_READ_TIMEOUT))
+                .timeout_recv_body(Some(POLL_READ_TIMEOUT))
+                .http_status_as_error(false)
+                .build(),
+        );
 
         JiraClient {
             base: cfg.url.clone(),
