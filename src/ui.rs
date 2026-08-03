@@ -139,7 +139,13 @@ const APPROVED_MARK: &str = "⇧ approved";
 /// 23 de la seccion mas estrecha, y no cambia el peor caso —que sigue siendo
 /// `⚑ polling stopped`, con 17—. Se mide con las otras en
 /// `every_review_mark_fits_the_narrowest_section`.
-const MERGED_MARK: &str = "⇧ merged";
+///
+/// Es `pub(crate)` y no privada porque la prueba que la mide EN LA PANTALLA vive
+/// en `app.rs` —es la unica con el montaje e2e capaz de llevar una story hasta el
+/// merge de verdad— y un literal `"⇧ merged"` copiado alli seria un literal
+/// copiado: cambiar el texto aqui dejaria aquella prueba en verde buscando una
+/// marca que ya no se pinta.
+pub(crate) const MERGED_MARK: &str = "⇧ merged";
 
 /// Marca de una story cuyo polling de reviews SE PARO: su worktree ya no existe.
 ///
@@ -180,6 +186,59 @@ const POLLING_STOPPED_MARK: &str = "⚑ polling stopped";
 /// contra el `Layout` de verdad para que no se quede obsoleto.
 #[cfg(test)]
 const NARROWEST_SECTION: usize = 25;
+
+/// El tablero ENTERO dibujado a `w`x`h` y leido como texto plano.
+///
+/// Vive aqui y no dentro de `mod tests` porque lo usan DOS modulos: las pruebas
+/// de dibujado de este fichero y las de `app.rs`, que son las unicas que tienen
+/// el montaje e2e —Jira de mentira, `gh` de mentira, repo de verdad— capaz de
+/// llevar una story hasta el merge. La regla que este proyecto paga cara es
+/// MEDIR EN LA PANTALLA DIBUJADA y no en el estado, y sin esta funcion compartida
+/// el unico sitio con el montaje completo no podria mirar la pantalla.
+///
+/// El `expect` esta permitido: es codigo de prueba (`#[cfg(test)]`), y un
+/// `TestBackend` que no dibuja es un fallo del test, no un caso a manejar.
+#[cfg(test)]
+pub fn drawn_screen(app: &App, w: u16, h: u16) -> String {
+    let backend = ratatui::backend::TestBackend::new(w, h);
+    let mut term = ratatui::Terminal::new(backend).expect("terminal de prueba");
+    term.draw(|f| draw(f, app)).expect("debe dibujar");
+    let buf = term.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// La pantalla dibujada SIN LA BARRA DE ESTADO: solo las TARJETAS.
+///
+/// Hay una clase de asercion que dice "la TARJETA no puede afirmar X", y con la
+/// pantalla entera esa asercion mide ademas la lista de teclas que la barra pinta
+/// abajo — que habla de lo que el usuario PUEDE hacer, no de lo que la tarjeta
+/// afirma. Mezclarlas hacia que anadir una tecla tumbara un test de badges, que
+/// es un rojo que miente sobre su causa.
+///
+/// Es la unica forma de preguntar "¿esta la TARJETA?", y la diferencia no es
+/// cosmetica: MEDIDO con la sonda invertida, un test que buscaba `RM-9` y
+/// `merged` en la pantalla ENTERA seguia en verde con la tarjeta borrada del
+/// tablero, porque la barra de abajo dice `RM-9 · merged · card moved …`. O sea
+/// que preguntaba por el AVISO y creia estar preguntando por la tarjeta — que es
+/// justo la confusion que este tramo viene a arreglar, ya que el aviso se borra
+/// en el refresco siguiente y la tarjeta es el rastro que dura.
+///
+/// La barra es la ULTIMA fila del area (`Constraint::Length(1)` al final del
+/// `Layout` de `draw`); las dos ultimas lineas de la pantalla son esa fila y el
+/// borde inferior del bloque exterior.
+#[cfg(test)]
+pub fn drawn_cards(app: &App, w: u16, h: u16) -> String {
+    let full = drawn_screen(app, w, h);
+    let lines: Vec<&str> = full.lines().collect();
+    lines[..lines.len().saturating_sub(2)].join("\n")
+}
 
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
@@ -1572,9 +1631,16 @@ const JIRA_HELP: &str = "\
    blind could merge twice.
 
    The card then reads ⇧ merged, which replaces every other
-   pull request mark. THE WORKTREE AND THE BRANCH ARE LEFT
-   ALONE: ckan does not delete directories you may still
-   have work in.
+   pull request mark, AND IT STAYS ON THE BOARD until you
+   press r. It does not vanish the moment it lands: a card
+   disappearing is what happens when something goes wrong,
+   and this is the one irreversible thing ckan does — you
+   get to see what happened to it. The next r drops it,
+   because by then Jira reports the story as finished and
+   this board only shows live work.
+
+   THE WORKTREE AND THE BRANCH ARE LEFT ALONE: ckan does not
+   delete directories you may still have work in.
 
  NOTES
    The board is loaded once at start and whenever you press
@@ -3627,36 +3693,13 @@ mod tests {
 
     /// El tablero entero, dibujado a `w`x`h` y leido como texto.
     fn render_board(app: &App, w: u16, h: u16) -> String {
-        let backend = ratatui::backend::TestBackend::new(w, h);
-        let mut term = ratatui::Terminal::new(backend).expect("terminal de prueba");
-        term.draw(|f| draw(f, app)).expect("debe dibujar");
-        let buf = term.backend().buffer().clone();
-        (0..buf.area.height)
-            .map(|y| {
-                (0..buf.area.width)
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::ui::drawn_screen(app, w, h)
     }
 
-    /// El tablero dibujado SIN LA BARRA DE ESTADO: solo las tarjetas.
-    ///
-    /// Existe porque hay una clase de asercion que dice "la TARJETA no puede
-    /// afirmar X", y con la pantalla entera esa asercion mide ademas la lista de
-    /// teclas que la barra pinta abajo — que habla de lo que el usuario PUEDE
-    /// hacer, no de lo que la tarjeta afirma. Son dos cosas distintas y hay que
-    /// poder preguntarlas por separado: mezclarlas hacia que anadir una tecla
-    /// tumbara un test de badges, que es un rojo que miente sobre su causa.
-    ///
-    /// La barra es la ULTIMA fila del area, que es lo que `draw` reserva para ella
-    /// (`Constraint::Length(1)` al final del `Layout`); las dos ultimas lineas de
-    /// la pantalla son esa fila y el borde de abajo del bloque exterior.
+    /// El tablero dibujado SIN LA BARRA DE ESTADO: solo las tarjetas. El porque,
+    /// en `ui::drawn_cards`.
     fn render_cards(app: &App, w: u16, h: u16) -> String {
-        let full = render_board(app, w, h);
-        let lines: Vec<&str> = full.lines().collect();
-        lines[..lines.len().saturating_sub(2)].join("\n")
+        crate::ui::drawn_cards(app, w, h)
     }
 
     /// Un tablero de Jira con RM-9 en `In Progress`, atendida por `pane_id`

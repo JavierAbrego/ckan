@@ -2103,16 +2103,17 @@ impl App {
         // Y EL `clamp` VA DETRAS, no delante: recoge el hueco que el movimiento
         // acaba de dejar en la columna activa.
         self.clamp();
-        // PERO EL `clamp` NO BASTA CUANDO LA TARJETA SALE DEL TABLERO, y ese caso
-        // lo estrena el merge: hasta ahora TODOS los destinos eran de trabajo vivo,
-        // asi que "sigue a la tarjeta" siempre tenia a donde ir. Un estado TERMINAL
-        // la hace desaparecer (ver `jira_board::column_for`), y entonces
-        // `select_story` no la encuentra —no toca nada, que es lo correcto— y el
-        // `clamp` deja `row = 0` en una columna que se ha quedado VACIA.
+        // Y UN ULTIMO RESCATE PARA CUANDO LA TARJETA NO ESTA EN NINGUNA COLUMNA.
         //
-        // MEDIDO por el camino del usuario: tras mergear, la tecla siguiente
-        // contestaba `no story selected`, o sea que el usuario perdia el cursor
-        // justo despues de la operacion mas cara del proyecto.
+        // Hoy `set_story_status` no borra ninguna —un destino terminal la conserva
+        // en su sitio, ver alli el porque—, asi que por el camino del merge esto no
+        // se dispara. Se queda porque la propiedad que defiende es del CURSOR y no
+        // de aquella decision: la fila seleccionada tiene que existir DESPUES de
+        // aterrizar una tarjeta, y `select_story` no toca nada cuando no la
+        // encuentra —lo correcto— mientras que `clamp` solo encoge la fila DENTRO
+        // de la columna activa y deja `row = 0` sobre una columna vacia. Una lane
+        // que se quede sin stories por cualquier otra via dejaria el cursor en
+        // ninguna parte, y la tecla siguiente contestaria `no story selected`.
         //
         // Se salta a la primera columna QUE TENGA algo, y solo cuando la activa se
         // ha quedado sin nada: si el usuario tiene el cursor en una columna vacia
@@ -3376,12 +3377,6 @@ impl App {
     }
 }
 
-/// Cambia el estado de una story ya cargada, para que el reparto en columnas la
-/// recoloque en el siguiente frame.
-///
-/// Se mueve la story de columna a mano en vez de recalcular el tablero entero:
-/// `ProjectLane::new` agrupa al construirse, asi que reordenar exige sacarla de
-/// donde esta y volver a meterla.
 /// El estado que el tablero tiene de una story, buscandola por CLAVE en todas
 /// las lanes y columnas.
 ///
@@ -3399,6 +3394,16 @@ fn story_status(board: &JiraBoard, key: &str) -> Option<String> {
         .map(|s| s.status.clone())
 }
 
+/// Cambia el estado de una story ya cargada, para que el reparto en columnas la
+/// recoloque en el siguiente frame.
+///
+/// Se mueve la story de columna a mano en vez de recalcular el tablero entero:
+/// `ProjectLane::new` agrupa al construirse, asi que reordenar exige sacarla de
+/// donde esta y volver a meterla.
+///
+/// La story NUNCA desaparece por pasar por aqui: un destino que el tablero no
+/// muestra la deja donde estaba hasta la proxima carga. El porque, en el brazo
+/// `None` de mas abajo.
 fn set_story_status(board: &mut JiraBoard, key: &str, status: &str) {
     for lane in &mut board.lanes {
         for c in 0..lane.cols.len() {
@@ -3428,9 +3433,34 @@ fn set_story_status(board: &mut JiraBoard, key: &str, status: &str) {
             };
             match crate::jira_board::column_for(&story) {
                 Some(col) => lane.cols[col.idx()].push(story),
-                // Un estado que el tablero no muestra: la tarjeta desaparece,
-                // igual que si hubiera llegado asi de la API.
-                None => {}
+                // UN DESTINO TERMINAL NO BORRA LA TARJETA DEL TABLERO: se queda
+                // donde estaba, EN SU MISMA POSICION, hasta el proximo `r`.
+                //
+                // `column_for` devuelve `None` para lo terminal y esa regla es
+                // CORRECTA para lo que llega de la API —el tablero es de trabajo
+                // vivo desde T11 y arrastrar el historico lo llenaria de ruido—,
+                // pero aqui no estamos cargando: acabamos de MOVER esta tarjeta
+                // nosotros, ahora mismo, por una accion del usuario. Aplicarle la
+                // regla de la carga hacia que el merge —la operacion mas cara y la
+                // unica IRREVERSIBLE del proyecto— tuviera como unica senal de
+                // exito una DESAPARICION, que es justo el gesto que hace una
+                // tarjeta cuando algo va mal (se filtra, se pierde, se poda). Y de
+                // paso dejaba INVISIBLE en el camino feliz la marca `⇧ merged`,
+                // que solo se habria visto cuando la transicion FALLA.
+                //
+                // El precedente manda: al publicar, la tarjeta tampoco se esfuma —
+                // se queda con `⇧ PR open`. El merge hace lo mismo con `⇧ merged`.
+                //
+                // Conservarla NO convierte el tablero en un archivo: la siguiente
+                // carga la trae de Jira ya terminal y `column_for` la descarta
+                // entonces, que es cuando la regla toca. Lo unico que se evita es
+                // que el resultado de la accion se pierda EN EL MISMO INSTANTE en
+                // que ocurre. Un test mide las dos mitades EN LA PANTALLA: que
+                // sigue ahi tras el merge y que ya no esta tras `r`.
+                //
+                // Y va a `pos`, no al final: la tarjeta no da un salto por una
+                // recolocacion que para el usuario no es un movimiento.
+                None => lane.cols[c].insert(pos, story),
             }
             return;
         }
@@ -15942,24 +15972,35 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "la tarjeta tiene que moverse: {}",
             a.status
         );
-        // 3. Y DESAPARECE DEL TABLERO, porque el tablero es de trabajo vivo. Es lo
-        //    que `set_story_status` tenia mal: con la categoria cableada a
-        //    `indeterminate`, `Done` no cae ni en IN PROGRESS ni en WAITING y la
-        //    story VOLVIA A TODO — o sea que mergearla la mandaba al principio del
-        //    tablero.
+        // 3. LA TARJETA SIGUE EN EL TABLERO, con el estado terminal ya puesto.
+        //
+        //    Sigue AHI y no desaparece: la unica senal de exito de la operacion
+        //    IRREVERSIBLE no puede ser una desaparicion, y la marca `⇧ merged` que
+        //    se pinta sobre ella solo se veria cuando la transicion FALLA. Se va en
+        //    el proximo `r`, que es cuando Jira ya la da por terminada.
         //
         //    Se busca LA CLAVE en las tres columnas y no se cuentan tarjetas: el
         //    tablero de prueba lleva una segunda story (`RM-12`) que vive en TODO y
         //    no tiene nada que ver con esto, asi que un recuento mediria a las dos.
-        assert!(
-            story_status(&jira_board_of(&a), "RM-9").is_none(),
-            "una story mergeada deja de ser trabajo vivo y sale del tablero: {}",
+        //
+        //    Que se VEA en pantalla lo mide
+        //    `ui::a_merged_story_stays_on_the_drawn_board_until_the_next_refresh`:
+        //    esto de aqui es el estado, y el estado no es la pantalla.
+        assert_eq!(
+            story_status(&jira_board_of(&a), "RM-9").as_deref(),
+            Some("Done"),
+            "la story mergeada se queda en el tablero con su estado nuevo: {}",
             a.status
         );
+        // Y NO retrocede a TODO. Es lo que `set_story_status` tenia mal: con la
+        // categoria cableada a `indeterminate`, `Done` no cae ni en IN PROGRESS ni
+        // en WAITING y la story VOLVIA A TODO — o sea que mergearla la mandaba al
+        // principio del tablero. Se queda EN SU COLUMNA, que es WAITING: es donde
+        // la dejo la publicacion (`In Review`).
         assert_eq!(
             a.cards_in(0, Col::Waiting),
-            0,
-            "y desde luego no se queda en WAITING: {}",
+            1,
+            "se queda donde estaba, sin saltar de columna: {}",
             a.status
         );
         // SONDA DE CONTROL: la vecina sigue donde estaba. Sin ella, un
@@ -16009,6 +16050,202 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "{} columnas: {}",
             a.status.chars().count(),
             a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    /// Un Jira de mentira que ademas de mergear SABE CONTESTAR A UN REFRESCO.
+    ///
+    /// Anade a `a_jira_that_also_merges` las dos rutas que recorre la recarga del
+    /// tablero (`main::load_board`): `/project/search` para resolver `RM`, y
+    /// `/search/jql` para traer las stories. Y las contesta como el Jira DE VERDAD
+    /// contestaria DESPUES del merge: RM-9 ya con `statusCategory: done`, que es lo
+    /// que hace que el refresco sea el momento en que la tarjeta se va.
+    ///
+    /// Las dos formas de JSON son las MEDIDAS contra el Jira real y copiadas de
+    /// `jira::tests` —el fixture inventado que parece un fallo del codigo ya ha
+    /// caido diez veces en este proyecto—, y quien lo comprueba es el propio
+    /// producto: si ckan no parseara esto, la recarga dejaria la lane VACIA y
+    /// tambien se iria RM-12, que es la sonda de control del test.
+    fn a_jira_that_merges_and_answers_a_refresh(
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = recording_server(
+            vec![
+                (
+                    "GET /transitions",
+                    json_response(
+                        r#"{"transitions":[
+                            {"id":"41","name":"Review","to":{"name":"In Review"}},
+                            {"id":"11","name":"Start","to":{"name":"In Progress"}},
+                            {"id":"31","name":"Finish","to":{"name":"Done"}}]}"#,
+                    ),
+                ),
+                (
+                    "POST /transitions",
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+                ),
+                (
+                    "POST /comment",
+                    json_response(r#"{"id":"10002","self":"http://x/rest/api/3/comment/10002"}"#),
+                ),
+                (
+                    "GET /project/search",
+                    json_response(
+                        r#"{"isLast":true,"total":1,"values":[
+                            {"id":"10003","key":"RM","name":"revolucionmusic",
+                             "projectTypeKey":"software","simplified":true}]}"#,
+                    ),
+                ),
+                (
+                    // RM-9 vuelve DE JIRA ya terminal —es lo que el propio merge
+                    // acaba de escribir alli— y RM-12 sigue viva. Es exactamente el
+                    // reparto que hace que el refresco quite una y deje la otra.
+                    "GET /search/jql",
+                    json_response(
+                        r#"{"isLast":true,"issues":[
+                            {"id":"10009","key":"RM-9","fields":{
+                                "summary":"Arreglar el reproductor",
+                                "status":{"name":"Done","id":"10002",
+                                          "statusCategory":{"key":"done","name":"Done"}}}},
+                            {"id":"10012","key":"RM-12","fields":{
+                                "summary":"Otra cosa",
+                                "status":{"name":"To Do","id":"10000",
+                                          "statusCategory":{"key":"new","name":"New"}}}}]}"#,
+                    ),
+                ),
+            ],
+            seen.clone(),
+        );
+        (base, seen)
+    }
+
+    /// La recarga que sirve `main.rs` al pulsar `r`, recorrida por las mismas
+    /// llamadas: pedirla, traer el tablero por API y dejarlo puesto.
+    ///
+    /// Se reconstruye aqui —y no se llama a `main::load_board`, que es privada del
+    /// binario— con las MISMAS dos llamadas al cliente y en el mismo orden. Lo que
+    /// esto tiene que atar es que el refresco pasa POR LA API: un ayudante que
+    /// vaciara el tablero a mano mediria una recarga que el usuario no puede
+    /// pedir.
+    fn press_r(a: &mut App) {
+        a.request_jira_reload();
+        assert!(a.jira_reload_pending, "la tecla tiene que dejarla pedida");
+        a.jira_reload_pending = false;
+        let Source::Jira(j) = &a.source else {
+            return;
+        };
+        let key = match j.client.resolve_project("RM") {
+            Ok(p) => p.key,
+            Err(e) => panic!("el refresco tiene que resolver el proyecto: {}", e),
+        };
+        let stories = match j.client.list_stories("RM") {
+            Ok(s) => s,
+            Err(e) => panic!("el refresco tiene que traer las stories: {}", e),
+        };
+        // SONDA DEL FIXTURE: si el JSON de arriba estuviera mal escrito, esto
+        // llegaria vacio y el test de abajo pasaria por el motivo equivocado — la
+        // tarjeta no estaria por no haberse cargado NADA. Ha caido diez veces.
+        assert_eq!(
+            stories.len(),
+            2,
+            "ckan tiene que PARSEAR la respuesta del refresco: {:?}",
+            stories
+        );
+        let board = JiraBoard {
+            lanes: vec![crate::jira_board::ProjectLane::new(
+                key,
+                "revolucionmusic".into(),
+                stories,
+            )],
+        };
+        a.set_jira_board(board, HashMap::new());
+    }
+
+    #[test]
+    fn a_merged_story_stays_on_the_drawn_board_until_the_next_refresh() {
+        // EL CRITERIO DE T14, MEDIDO EN LA PANTALLA DIBUJADA a 80x24 y no en el
+        // estado: el estado ya lo mide el click-path de arriba, y un texto que no
+        // se renderiza NO EXISTE.
+        //
+        // Las dos mitades van JUNTAS en un solo test a proposito, porque son la
+        // misma decision: conservar la tarjeta HASTA el refresco. Separadas, una
+        // implementacion que la conservara PARA SIEMPRE pasaria la primera, y una
+        // que no la conservara nunca pasaria la segunda.
+        //
+        // Por que hace falta: en el camino feliz el usuario veia la tarjeta
+        // esfumarse y la marca `⇧ merged` no llegaba a dibujarse JAMAS —solo
+        // aparecia cuando la transicion fallaba—, o sea que la unica senal de la
+        // operacion IRREVERSIBLE del proyecto era una DESAPARICION, que es el gesto
+        // de cuando algo va mal.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-visible") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_merges_and_answers_a_refresh();
+        // EL MISMO `gh` que el click-path del merge, y no uno nuevo: lo que este
+        // test cambia es lo que se MIRA (la pantalla en vez del estado), no el
+        // camino. Un script propio podria divergir de aquel y entonces las dos
+        // pruebas hablarian de merges distintos.
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e");
+
+        // SE LEEN LAS TARJETAS, NO LA PANTALLA ENTERA, y esto no es un detalle:
+        // MEDIDO con la sonda invertida, la primera version de este test buscaba
+        // `RM-9` y `merged` en la pantalla completa y SEGUIA EN VERDE con la
+        // tarjeta borrada del tablero — porque la barra de abajo dice
+        // `RM-9 · merged · card moved · commented · Done`. O sea que preguntaba
+        // por el AVISO creyendo preguntar por la TARJETA, que es exactamente la
+        // confusion que este tramo arregla: el aviso se sobrescribe en el
+        // siguiente refresco y la tarjeta es el rastro que dura.
+        //
+        // SONDA DE CONTROL: antes del merge la tarjeta se ve y NO dice `merged`.
+        // Sin ella, una pantalla que no pintara nada pasaria la asercion negativa
+        // de despues del refresco.
+        let before = crate::ui::drawn_cards(&a, 80, 24);
+        assert!(before.contains("RM-9"), "sonda: la tarjeta se ve antes:\n{}", before);
+        assert!(
+            !before.contains(crate::ui::MERGED_MARK),
+            "sonda: antes del merge nada pinta la marca:\n{}",
+            before
+        );
+
+        assert!(press_m(&mut a), "{}", a.status);
+
+        // 1. SIGUE VISIBLE, Y CON LA MARCA. Las dos cosas en la MISMA pantalla: que
+        //    la tarjeta este pero sin marca dejaria al usuario sin saber que paso, y
+        //    una marca sobre una tarjeta que no esta no la puede ver nadie.
+        let after = crate::ui::drawn_cards(&a, 80, 24);
+        assert!(
+            after.contains("RM-9"),
+            "la tarjeta mergeada tiene que SEGUIR VISIBLE:\n{}",
+            after
+        );
+        // LA CONSTANTE, no un literal copiado: si alguien cambia el texto de la
+        // marca en `ui.rs`, un `"merged"` escrito aqui seguiria en verde buscando
+        // algo que ya no se pinta.
+        assert!(
+            after.contains(crate::ui::MERGED_MARK),
+            "y con su marca ENTERA ({}): no puede verse solo cuando algo falla:\n{}",
+            crate::ui::MERGED_MARK,
+            after
+        );
+
+        // 2. Y TRAS `r`, YA NO ESTA: Jira la da por terminada y el tablero es de
+        //    trabajo vivo. Tambien en la pantalla.
+        press_r(&mut a);
+        let refreshed = crate::ui::drawn_cards(&a, 80, 24);
+        assert!(
+            !refreshed.contains("RM-9"),
+            "el refresco tiene que quitarla: el tablero es de trabajo vivo:\n{}",
+            refreshed
+        );
+        // SONDA DE CONTROL DEL REFRESCO: la vecina SIGUE ahi. Sin esto, una recarga
+        // que dejara el tablero vacio —por un fixture que no parsea, por ejemplo—
+        // pasaria la asercion de arriba diciendo lo contrario de lo que pasa.
+        assert!(
+            refreshed.contains("RM-12"),
+            "sonda: el refresco trae las demas stories:\n{}",
+            refreshed
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
@@ -16160,28 +16397,27 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
-    fn the_cursor_does_not_get_lost_when_the_card_leaves_the_board() {
-        // EL DEFECTO QUE EL MERGE DESTAPA, y que `land_card` no cubria: hasta ahora
-        // TODOS los destinos eran de trabajo vivo, asi que "sigue a la tarjeta"
-        // siempre encontraba a donde ir. El estado terminal es el primero que hace
-        // DESAPARECER la tarjeta, y ahi `select_story` no la encuentra y el cursor
-        // se queda sobre una fila que ya no existe.
+    fn the_cursor_still_points_at_the_merged_card_after_the_merge() {
+        // El cursor tiene que seguir sobre una fila QUE EXISTE despues de mergear,
+        // y con la tarjeta conservada la fila que existe es LA SUYA: el usuario
+        // acaba de actuar sobre esa story y la sigue viendo, asi que mandarle el
+        // cursor a otra parte seria moverselo sin que nada se haya movido en
+        // pantalla.
         //
-        // MEDIDO por el camino del usuario antes de reordenar `clamp`: tras
-        // mergear, la tecla siguiente contestaba `no story selected` — o sea que el
-        // usuario perdia el cursor justo despues de la operacion mas cara del
-        // proyecto.
+        // MEDIDO por el camino del usuario: la tecla siguiente tiene que contestar
+        // sobre RM-9, no `no story selected`.
         let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-cursor") else {
             return;
         };
         let (base, _seen) = a_jira_that_also_merges();
         let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e");
         assert!(press_m(&mut a), "{}", a.status);
-        // La tarjeta se fue del tablero: es la condicion que hace falta para que
-        // esto mida algo.
-        assert!(
-            story_status(&jira_board_of(&a), "RM-9").is_none(),
-            "el montaje tiene que dejar la tarjeta fuera del tablero: {}",
+        // La tarjeta sigue en el tablero: es la condicion que hace falta para que
+        // esto mida lo que dice medir.
+        assert_eq!(
+            story_status(&jira_board_of(&a), "RM-9").as_deref(),
+            Some("Done"),
+            "el montaje tiene que dejar la tarjeta EN el tablero: {}",
             a.status
         );
         // Y EL CURSOR APUNTA A ALGO QUE EXISTE. Se comprueba por el EFECTO —una
@@ -16193,11 +16429,12 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "el cursor se quedo en un hueco: {}",
             a.status
         );
-        // Y es la story VECINA, que es la unica que queda: se nombra para que el
-        // test falle diciendo QUE paso y no solo que algo cambio.
+        // Y es LA MISMA story: se nombra para que el test falle diciendo QUE paso y
+        // no solo que algo cambio. `already merged` es lo que `m` contesta sobre
+        // una story ya mergeada, o sea que ademas confirma sobre CUAL actuo.
         assert!(
-            a.status.starts_with("RM-12"),
-            "el cursor tiene que caer en la story que queda: {}",
+            a.status.starts_with("RM-9"),
+            "el cursor tiene que quedarse en la story que el usuario acaba de mergear: {}",
             a.status
         );
 
@@ -16237,7 +16474,16 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "la tarjeta va al estado terminal igual: {}",
             a.status
         );
-        assert_eq!(a.cards_in(0, Col::Waiting), 0, "{}", a.status);
+        // Y SIGUE VISTIENDOSE: aqui tampoco desaparece. El aterrizaje es el mismo
+        // que el del merge propio —lo unico que cambia es el mensaje— asi que la
+        // tarjeta se queda en su columna con el estado nuevo, igual que alli.
+        assert_eq!(a.cards_in(0, Col::Waiting), 1, "{}", a.status);
+        assert_eq!(
+            story_status(&jira_board_of(&a), "RM-9").as_deref(),
+            Some("Done"),
+            "{}",
+            a.status
+        );
         // 3. Y EL COMENTARIO NO SE ATRIBUYE EL MERGE.
         let new_comments: Vec<String> = comments(&seen).into_iter().skip(comments_before).collect();
         assert_eq!(new_comments.len(), 1, "{:?}", new_comments);
