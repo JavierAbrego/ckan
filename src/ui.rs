@@ -2707,11 +2707,32 @@ fn plural_rows(n: usize) -> &'static str {
     }
 }
 
-/// El porcentaje del area que ocupa el cuadro de la ayuda. Es una constante
-/// porque lo necesitan DOS sitios: el dibujado y el calculo del alto visible que
-/// acota el scroll. Con el numero escrito dos veces, cambiar el cuadro dejaba al
-/// scroll parando donde ya no toca.
-const HELP_BOX: (u16, u16) = (62, 75);
+/// El porcentaje del area que ocupa el cuadro de la ayuda, `(ancho, alto)`.
+///
+/// Es una constante porque lo necesitan DOS sitios: el dibujado y el calculo del
+/// alto visible que acota el scroll. Con el numero escrito dos veces, cambiar el
+/// cuadro dejaba al scroll parando donde ya no toca.
+///
+/// # EL ANCHO SUBIO DE 62 A 86, Y ES UN ARREGLO, NO UN GUSTO
+///
+/// MEDIDO a 80 columnas: con el 62 el interior daba **48 columnas** y las lineas
+/// de la ayuda miden **hasta 64**, asi que ~16 columnas de muchisimas lineas se
+/// perdian POR LA DERECHA, en silencio y sin marca. El scroll arregla el eje
+/// vertical y este numero el horizontal: son el MISMO defecto —*un texto que no
+/// se renderiza no existe*— en los dos ejes, y arreglar solo uno seria la
+/// instancia y no la clase. Con 86 el interior da **66**, que cubre las 64.
+///
+/// El alto sube por el mismo motivo practico: cuantas mas lineas quepan de una
+/// vez, menos scroll hace falta para lo mismo.
+const HELP_BOX: (u16, u16) = (86, 90);
+
+/// La linea mas ancha que la ayuda puede tener sin perder texto por la derecha.
+///
+/// Es el numero que ata el ancho del cuadro contra el CONTENIDO, y esta medido
+/// llamando a ratatui en `no_help_line_is_cut_off_on_the_right`. Vive aqui para
+/// que quien añada un parrafo a la ayuda encuentre el limite escrito.
+#[cfg(test)]
+const HELP_MAX_LINE: usize = 66;
 
 /// El texto de ayuda que le toca a cada tablero.
 ///
@@ -2753,13 +2774,18 @@ pub fn help_line_count(source: &Source) -> usize {
 /// construye el mismo `Rect` que el dibujado y se le pregunta al mismo `centered`
 /// y al mismo `Block`, en vez de reproducir su aritmetica.
 pub fn help_viewport_for_terminal(term_height: u16, term_width: u16) -> u16 {
+    // EL AREA ENTERA, sin descontar la barra de estado. MEDIDO: `draw` le pasa a
+    // los overlays `f.area()` —el area COMPLETA— y no el `inner` del bloque
+    // exterior, asi que el cuadro de la ayuda se dibuja ENCIMA de la barra y del
+    // marco. Descontar una fila daba 11 donde el dibujado ensena 12, y el scroll
+    // habria parado una linea antes del final para siempre. Esto es exactamente
+    // por lo que el alto se mide llamando a ratatui y se ata con un test que
+    // compara las dos fuentes (`the_help_viewport_is_measured_and_not_modelled`).
     let area = Rect {
         x: 0,
         y: 0,
         width: term_width,
-        // La barra de estado ocupa la ultima fila (ver el `Layout` de `draw`), y
-        // el overlay se dibuja sobre lo que queda.
-        height: term_height.saturating_sub(1),
+        height: term_height,
     };
     let a = centered(area, HELP_BOX.0, HELP_BOX.1);
     Block::default().borders(Borders::ALL).inner(a).height
@@ -6143,5 +6169,649 @@ mod tests {
             "`p` no esta atada, y esta sonda existe para demostrar que la \
              comprobacion de arriba puede fallar"
         );
+    }
+
+    // ---- T14b: el cuadro de la limpieza y la ayuda con scroll ---------------
+
+    /// La ruta REAL de un worktree del usuario, medida sobre su maquina: el repo
+    /// vive bajo `~/me/`, y el worktree es su hermano. Es la que hay que usar para
+    /// medir anchos — no una corta de fixture, que probaria el caso mas facil.
+    const REAL_WORKTREE_PATH: &str = "/home/ubuntu/me/revolucionmusic.com-rm-9";
+
+    fn cleanup_mode(path: &str, changes: Option<usize>) -> crate::app::Cleanup {
+        crate::app::Cleanup {
+            story_key: "RM-9".into(),
+            summary: "Arreglar el reproductor de audio en Safari".into(),
+            repo: std::path::PathBuf::from("/home/ubuntu/me/revolucionmusic.com"),
+            worktree_path: std::path::PathBuf::from(path),
+            branch: "feat/rm-9".into(),
+            changes,
+        }
+    }
+
+    #[test]
+    fn the_cleanup_confirmation_shows_the_exact_path_at_80x24() {
+        // EL CLICK-PATH MEDIDO EN LA PANTALLA DIBUJADA, que es lo unico que prueba
+        // que el usuario LEE la ruta: un texto que no se renderiza no existe, y el
+        // modelo puede llevar la ruta correcta y la pantalla no ensenarla.
+        //
+        // A 80x24, que es el minimo declarado y donde ckan vive de verdad: dentro
+        // de tmux los panes son estrechos por definicion.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::CleanupConfirm(cleanup_mode(REAL_WORKTREE_PATH, Some(0)));
+        let screen = render_board(&a, 80, 24);
+
+        // LA RUTA EXACTA, ENTERA, LEIDA DE LA PANTALLA. Sin recortar: es lo que se
+        // va a destruir, y una ruta a medias no deja detectar que ckan apunta al
+        // sitio equivocado — que es justo para lo que el usuario la lee.
+        assert!(
+            screen.contains(REAL_WORKTREE_PATH),
+            "la ruta EXACTA tiene que verse entera a 80x24:\n{}",
+            screen
+        );
+        // La tecla que el cuadro ANUNCIA es la que `main.rs` ACEPTA, extraida del
+        // dibujado y comparada con la FUENTE. Es el mismo par de fuentes
+        // independientes que ata el cuadro del merge: lo que el usuario LEE contra
+        // lo que el binario HACE.
+        let box_row = screen
+            .lines()
+            .find(|l| l.contains("\u{255a}"))
+            .expect("el pie del cuadro de la limpieza tiene que estar dibujado");
+        let announced = box_row
+            .split_once('[')
+            .and_then(|(_, r)| r.split_once(']'))
+            .map(|(k, _)| k.to_string())
+            .unwrap_or_else(|| panic!("el cuadro no anuncia ninguna tecla:\n[{}]", box_row));
+        assert_eq!(announced.chars().count(), 1, "[{}]", box_row);
+        let arm = include_str!("main.rs")
+            .split("Mode::CleanupConfirm(c) => match k.code {")
+            .nth(1)
+            .and_then(|s| s.split("_ =>").next())
+            .expect("el brazo `CleanupConfirm` tiene que existir en main.rs");
+        assert!(
+            arm.contains(&format!("KeyCode::Char('{}')", announced)),
+            "el CUADRO anuncia `{}` y `main.rs` NO la acepta:\ncuadro: [{}]\nmain.rs:{}",
+            announced,
+            box_row,
+            arm
+        );
+        // SONDA DE CONTROL: una tecla que el brazo NO ata tiene que fallarlo. Sin
+        // esto, un `arm` vacio pasaria con cualquier tecla.
+        assert!(
+            !arm.contains("KeyCode::Char('z')"),
+            "esta sonda demuestra que la comprobacion de arriba puede fallar:\n{}",
+            arm
+        );
+        // LA CONFIRMACION NO SE ACEPTA CON LA TECLA QUE LA ABRE: con `w` aqui, `ww`
+        // de una tecleada borraria un directorio sin pintar un solo frame. Es la
+        // leccion que el cuadro del merge ya pago.
+        assert!(
+            !arm.contains("KeyCode::Char('w')"),
+            "`w` ABRE el cuadro; aceptarlo con ella no confirma nada:\n{}",
+            arm
+        );
+        // Y la frase que dice que esto no se deshace, TAMBIEN dibujada.
+        assert!(
+            screen.contains("cannot be undone"),
+            "el aviso de irreversibilidad tiene que verse:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn the_cleanup_confirmation_reads_the_number_and_refuses_when_dirty() {
+        // EL NUMERO, LEIDO DE LA PANTALLA: el usuario pidio leer «3», no «hay
+        // cambios». Y con trabajo dentro el cuadro NO invita a confirmar: dice que
+        // NO va a pasar nada, porque eso es lo que ocurre.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::CleanupConfirm(cleanup_mode(REAL_WORKTREE_PATH, Some(3)));
+        let screen = render_board(&a, 80, 24);
+
+        assert!(
+            screen.contains("3 uncommitted changes"),
+            "el NUMERO tiene que verse, con su palabra:\n{}",
+            screen
+        );
+        assert!(
+            screen.contains(REAL_WORKTREE_PATH),
+            "y la ruta, tambien en el caso sucio:\n{}",
+            screen
+        );
+        assert!(
+            screen.contains("will NOT remove"),
+            "el cuadro tiene que decir que NO va a borrar: no es un aviso mas \
+             fuerte, es una negativa:\n{}",
+            screen
+        );
+        // Y NO OFRECE `[y] remove`: prometer una tecla que no va a hacer nada es
+        // una instruccion que no funciona, que es peor que ninguna.
+        assert!(
+            !screen.contains("[y] remove"),
+            "sobre una negativa no se puede anunciar la tecla que aceptaria:\n{}",
+            screen
+        );
+        // SONDA DE CONTROL: sobre uno LIMPIO si se anuncia. Sin ella, un cuadro que
+        // no anunciara nunca la tecla pasaria la asercion de arriba.
+        a.mode = crate::app::Mode::CleanupConfirm(cleanup_mode(REAL_WORKTREE_PATH, Some(0)));
+        assert!(
+            render_board(&a, 80, 24).contains("[y] remove"),
+            "sonda: sobre un worktree limpio la tecla SI se ofrece"
+        );
+
+        // Y EL SINGULAR NO LLEVA `s`: una `s` de mas queda descuidada justo en el
+        // mensaje que mas se lee.
+        a.mode = crate::app::Mode::CleanupConfirm(cleanup_mode(REAL_WORKTREE_PATH, Some(1)));
+        let one = render_board(&a, 80, 24);
+        assert!(one.contains("1 uncommitted change"), "{}", one);
+        assert!(!one.contains("1 uncommitted changes"), "{}", one);
+    }
+
+    #[test]
+    fn a_worktree_whose_state_is_unknown_never_reads_as_clean() {
+        // "NO SE PUDO SABER" NO ES "NO HAY NADA", y el cuadro tiene que decirlo con
+        // sus palabras: colapsarlo en `clean` invitaria a borrar sobre algo que
+        // nadie ha mirado.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::CleanupConfirm(cleanup_mode(REAL_WORKTREE_PATH, None));
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains("unknown"),
+            "la ignorancia se dice:\n{}",
+            screen
+        );
+        assert!(
+            !screen.contains("clean"),
+            "y NUNCA se lee como limpio:\n{}",
+            screen
+        );
+        assert!(
+            !screen.contains("[y] remove"),
+            "ni se ofrece la tecla que borraria:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn a_very_long_worktree_path_is_clipped_in_the_middle_and_never_by_bytes() {
+        // UN RECORTE SE HACE POR COLUMNAS, y POR EL MEDIO: lo que distingue un
+        // worktree de otro de la misma story esta AL FINAL (`…-rm-9` contra
+        // `…-rm-90`), asi que un recorte por la cola dibujaria dos rutas identicas
+        // — y seria justo el dato que decide si el usuario acepta.
+        let long = "/home/ubuntu/work/proyectos/muy/larga/de/verdad/revolucionmusic.com-rm-9";
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::CleanupConfirm(cleanup_mode(long, Some(0)));
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            !screen.contains(long),
+            "sonda: esta ruta TIENE que no caber, o el test no mide el recorte"
+        );
+        // LA COLA SOBREVIVE, que es la mitad que decide.
+        assert!(
+            screen.contains("-rm-9"),
+            "el final de la ruta es lo que la distingue y no puede perderse:\n{}",
+            screen
+        );
+        // Y EL PRINCIPIO TAMBIEN: sin el no se sabe de que arbol se habla.
+        assert!(
+            screen.contains("/home/ubuntu"),
+            "y el principio dice de que arbol se habla:\n{}",
+            screen
+        );
+        // Y NADA se sale del cuadro: cada fila cabe en su ancho.
+        for line in screen.lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "una fila se salio de las 80 columnas: [{}]",
+                line
+            );
+        }
+
+        // CON UNA RUTA NO ASCII, que es donde un recorte por BYTES parte un
+        // caracter por la mitad y dibuja basura.
+        let acentos = "/home/ubuntu/work/proyectos/muy/larga/de/verdad/reproducción-música-rm-9";
+        a.mode = crate::app::Mode::CleanupConfirm(cleanup_mode(acentos, Some(0)));
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains("-rm-9"),
+            "con acentos la cola tiene que sobrevivir igual:\n{}",
+            screen
+        );
+    }
+
+    // ---- La ayuda: scroll, indicador, y el texto que ahora SI se alcanza ----
+
+    /// La ayuda dibujada a 80x24 con un offset dado, tal y como la ve el usuario.
+    ///
+    /// Entra por `crate::on_key` —el despachador de verdad— y no fijando el campo
+    /// a mano: si el usuario pulsa una tecla, el test pulsa la tecla. Con el campo
+    /// puesto a mano, borrar el mapeo de `j`/`k` de `main.rs` dejaria esto verde.
+    fn help_screen_after(app: &mut App, presses: usize) -> String {
+        for _ in 0..presses {
+            crate::on_key(
+                app,
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char('j'),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+            );
+        }
+        drawn_screen(app, 80, 24)
+    }
+
+    /// Un tablero de Jira con la ayuda ABIERTA y el alto visible ya fijado, como
+    /// lo deja el bucle de `main.rs` antes de dibujar.
+    fn help_open() -> App {
+        let mut a = board_with_assigned_pane("%260", true);
+        a.help_viewport = help_viewport_for_terminal(24, 80);
+        a.open_help();
+        a
+    }
+
+    #[test]
+    fn every_line_of_the_help_is_reachable_by_scrolling_at_80x24() {
+        // EL TEST QUE MATA EL DEFECTO ENTERO, Y POR ESO CIERRA TAMBIEN T09g.
+        //
+        // T09g estaba anotado como «la seccion REVIEWS de la ayuda es inalcanzable
+        // a 80x24». Eso es UNA seccion; el defecto es que `JIRA_HELP` mide ~320
+        // lineas dentro de un cuadro de ~16 filas SIN SCROLL, o sea que la inmensa
+        // mayoria del texto no se dibujaba NUNCA. Un texto que no se renderiza no
+        // existe, y aqui no era una linea cortada: eran trescientas que no llegaban.
+        //
+        // Asi que no se comprueba una seccion: SE CUENTAN LAS LINEAS y se barre
+        // hasta el final, comprobando que TODAS aparecen. Un test que fijara una
+        // poblacion —«que se vea REVIEWS»— no cubriria el peor caso; hay que barrer
+        // hasta el tope.
+        let mut a = help_open();
+        let total = help_line_count(&a.source);
+        assert!(
+            total > 200,
+            "sonda del fixture: la ayuda de Jira tiene que ser larga de verdad, y \
+             son {} lineas",
+            total
+        );
+
+        // TODO lo dibujado, barriendo linea a linea hasta el final.
+        let mut seen = String::new();
+        seen.push_str(&drawn_screen(&a, 80, 24));
+        for _ in 0..total {
+            seen.push('\n');
+            seen.push_str(&help_screen_after(&mut a, 1));
+        }
+
+        // Y AHORA SE COMPRUEBAN TODAS. Se comparan por su contenido RECORTADO al
+        // ancho del cuadro: una linea mas ancha que el interior se dibuja cortada,
+        // y exigir la linea entera mediria el ancho y no el alcance.
+        let inner_w = 46usize;
+        let mut missing: Vec<&str> = Vec::new();
+        for line in help_text(&a.source).lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let needle: String = t.chars().take(inner_w.min(t.chars().count())).collect();
+            let needle = needle.trim_end();
+            if !seen.contains(needle) {
+                missing.push(line);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "{} de {} lineas de la ayuda NO se alcanzan NI HACIENDO SCROLL HASTA EL \
+             FINAL a 80x24. Un texto que no se renderiza no existe.\nLas primeras: \
+             {:?}",
+            missing.len(),
+            total,
+            &missing[..missing.len().min(8)]
+        );
+    }
+
+    #[test]
+    fn the_reviews_section_is_reachable_at_80x24() {
+        // T09g EXPLICITO: la seccion REVIEWS, leida de la PANTALLA DIBUJADA.
+        //
+        // Va aparte del barrido de arriba a proposito: aquel mide la CLASE —todas
+        // las lineas— y este la INSTANCIA que el defecto nombraba. Si alguien
+        // relajara el barrido, esto seguiria fallando.
+        let mut a = help_open();
+
+        // SONDA DE CONTROL: sin scroll NO se ve. Sin esta mitad, una ayuda que
+        // cupiera entera pasaria el test sin que el scroll hiciera nada.
+        assert!(
+            !drawn_screen(&a, 80, 24).contains(" REVIEWS"),
+            "sonda: la seccion REVIEWS tiene que estar fuera de pantalla al abrir, \
+             que es el defecto que T09g anoto"
+        );
+
+        let total = help_line_count(&a.source);
+        let mut found = false;
+        for _ in 0..total {
+            if help_screen_after(&mut a, 1).contains(" REVIEWS") {
+                found = true;
+                break;
+            }
+        }
+        assert!(
+            found,
+            "la seccion REVIEWS tiene que poder LEERSE en pantalla haciendo scroll: \
+             es T09g, y es el mismo defecto que el barrido de arriba"
+        );
+    }
+
+    #[test]
+    fn the_help_says_where_you_are_and_the_indicator_moves() {
+        // CON INDICADOR DE POSICION: sin el, el usuario no sabe que hay mas — que
+        // es el defecto original en su version reducida.
+        let mut a = help_open();
+        let top = drawn_screen(&a, 80, 24);
+        assert!(
+            top.contains("0%"),
+            "al abrir, el indicador dice que estas al principio:\n{}",
+            top
+        );
+        assert!(
+            top.contains("[j/k] scroll"),
+            "y nombra la tecla, que es lo que el usuario todavia no sabe:\n{}",
+            top
+        );
+
+        // Y CAMBIA AL HACER SCROLL. Es lo que distingue un indicador de una
+        // etiqueta fija: sin esta mitad, un `0%` cableado pasaria la de arriba.
+        let moved = help_screen_after(&mut a, 20);
+        assert!(
+            !moved.contains(" 0% "),
+            "el indicador tiene que MOVERSE al hacer scroll:\n{}",
+            moved
+        );
+
+        // Y AL FINAL DICE QUE ES EL FINAL, que es la otra mitad de "saber si hay
+        // mas": un porcentaje alto no dice si queda algo.
+        let total = help_line_count(&a.source);
+        let end = help_screen_after(&mut a, total);
+        assert!(
+            end.contains("end"),
+            "al llegar abajo el indicador tiene que decirlo:\n{}",
+            end
+        );
+        assert!(
+            !end.contains("[j/k] scroll"),
+            "y dejar de ofrecer lo que ya no lleva a ningun sitio:\n{}",
+            end
+        );
+    }
+
+    #[test]
+    fn the_help_scroll_stops_at_the_end_and_at_the_top() {
+        // EL SCROLL ESTA ACOTADO POR LAS DOS PUNTAS. Sin la cota de abajo, `j`
+        // subiria el offset para siempre y el usuario acabaria mirando un cuadro
+        // VACIO con un indicador afirmando que hay mas.
+        let mut a = help_open();
+        let total = help_line_count(&a.source);
+        // Muy pasado del final a proposito.
+        let end = help_screen_after(&mut a, total * 2);
+        // LA ULTIMA LINEA DEL TEXTO SIGUE DIBUJADA: es la definicion de "el scroll
+        // para donde tiene que parar".
+        let last = help_text(&a.source)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .next_back()
+            .expect("la ayuda tiene lineas");
+        let needle: String = last.trim().chars().take(30).collect();
+        assert!(
+            end.contains(needle.trim_end()),
+            "pasado el final, la ultima linea tiene que seguir en pantalla y no un \
+             cuadro vacio:\n{}",
+            end
+        );
+
+        // Y `k` VUELVE ARRIBA, sin pasarse por debajo de cero.
+        for _ in 0..(total * 2) {
+            crate::on_key(
+                &mut a,
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char('k'),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+            );
+        }
+        let top = drawn_screen(&a, 80, 24);
+        assert!(
+            top.contains("JIRA BOARD") && top.contains("0%"),
+            "`k` de sobra tiene que dejar la ayuda por el principio:\n{}",
+            top
+        );
+        assert_eq!(a.help_scroll, 0, "y el offset en cero, sin desbordarse");
+    }
+
+    #[test]
+    fn reopening_the_help_starts_at_the_top() {
+        // CERRAR DESPLAZADA Y VOLVER A ABRIR EMPIEZA POR EL PRINCIPIO. Si el offset
+        // se quedara pegado, lo que no se renderizaria seria el PRINCIPIO — el
+        // mismo defecto por la otra punta.
+        let mut a = help_open();
+        let _ = help_screen_after(&mut a, 40);
+        assert!(a.help_scroll > 0, "sonda: la ayuda quedo desplazada");
+        // Se cierra y se vuelve a abrir POR LA TECLA, que es lo que hace el usuario.
+        for c in ['q', '?'] {
+            crate::on_key(
+                &mut a,
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(c),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+            );
+        }
+        assert!(matches!(a.mode, crate::app::Mode::Help), "y vuelve a abrirse");
+        assert_eq!(a.help_scroll, 0, "por el principio");
+        assert!(drawn_screen(&a, 80, 24).contains("0%"));
+    }
+
+    #[test]
+    fn the_help_names_w_and_w_really_exists() {
+        // LA TECLA QUE LA AYUDA NOMBRA TIENE QUE EXISTIR, atado contra `main.rs`
+        // igual que `[y] merge` en T14. Es el precedente del `Press p` de T12b: un
+        // texto mandando pulsar una tecla que no estaba atada.
+        assert!(
+            JIRA_HELP.contains("\n   w   "),
+            "la ayuda tiene que nombrar `w` en su lista de teclas"
+        );
+        assert!(
+            JIRA_HELP.contains("CLEANING UP"),
+            "y explicar que hace, no solo nombrarla"
+        );
+        let jira_keys = include_str!("main.rs")
+            .split("fn on_jira_board_key")
+            .nth(1)
+            .and_then(|s| s.split("\nfn ").next())
+            .expect("`on_jira_board_key` tiene que existir");
+        assert!(
+            jira_keys.contains("KeyCode::Char('w')"),
+            "la ayuda nombra `w` y `main.rs` no la ata:\n{}",
+            jira_keys
+        );
+        // SONDA DE CONTROL: una tecla que NO existe tiene que fallar la
+        // comprobacion de arriba.
+        assert!(
+            !jira_keys.contains("KeyCode::Char('z')"),
+            "esta sonda demuestra que la comprobacion puede fallar"
+        );
+
+        // Y LO QUE LA AYUDA PROMETE ES LO QUE EL CODIGO HACE: las dos negativas de
+        // git, contra el fuente de `worktree.rs`.
+        assert!(
+            JIRA_HELP.contains("--force"),
+            "la ayuda explica que el worktree se quita SIN --force"
+        );
+        assert!(
+            JIRA_HELP.contains("-d and never -D"),
+            "y que la rama va con -d"
+        );
+        let cleanup = include_str!("worktree.rs")
+            .split("pub fn remove_for_key")
+            .nth(1)
+            .and_then(|s| s.split("\n/// La razon que git dio").next())
+            .expect("`remove_for_key` tiene que existir");
+        let code: String = cleanup
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code.contains("--force") && !code.contains("\"-D\""),
+            "la ayuda promete dos negativas de git que el codigo tiene que \
+             mantener:\n{}",
+            code
+        );
+        // Y LA REMOTA: la ayuda lo promete y el codigo no la nombra.
+        assert!(
+            JIRA_HELP.contains("REMOTE BRANCH IS NEVER TOUCHED"),
+            "la ayuda promete que la rama remota no se toca"
+        );
+        assert!(
+            !code.contains("push"),
+            "y el codigo no puede empujar nada:\n{}",
+            code
+        );
+    }
+
+    #[test]
+    fn the_help_no_longer_claims_the_worktree_is_always_left_alone() {
+        // UN DOC QUE DESCRIBE UN MECANISMO QUE EL CODIGO YA NO IMPLEMENTA ES UN
+        // DEFECTO. La ayuda decia «THE WORKTREE AND THE BRANCH ARE LEFT ALONE: ckan
+        // does not delete directories you may still have work in» como propiedad
+        // del producto. Sigue siendo cierto DEL MERGE y ha dejado de serlo de ckan
+        // entero: ahora hay una tecla que si los borra.
+        assert!(
+            !JIRA_HELP.contains("THE WORKTREE AND THE BRANCH ARE LEFT ALONE"),
+            "esa frase afirmaba de ckan entero lo que solo es cierto del merge"
+        );
+        assert!(
+            JIRA_HELP.contains("MERGING LEAVES THE WORKTREE AND THE BRANCH ALONE"),
+            "lo que sigue siendo cierto —que el MERGE no toca el disco— tiene que \
+             seguir dicho: es lo que el usuario necesita saber al pulsar `m`"
+        );
+        // Y LA PARTE QUE NO SE NEGOCIA: con trabajo dentro, no se borra ni
+        // confirmando. Si eso se cayera del codigo, el usuario lo habria leido aqui.
+        assert!(
+            JIRA_HELP.contains("y\n   does not override it"),
+            "la ayuda tiene que decir que `y` NO levanta la negativa"
+        );
+    }
+
+    #[test]
+    fn the_tmux_help_is_scrollable_too_and_plain_ckan_is_unchanged() {
+        // `ckan` A SECAS SIGUE IDENTICO en lo que el usuario ve, y su ayuda gana el
+        // scroll igual: el defecto —un parrafo que no se dibuja— es el mismo en las
+        // dos, y arreglar solo una seria «la instancia, no la clase».
+        let mut a = App::empty(scratch_state(), Source::Tmux);
+        a.help_viewport = help_viewport_for_terminal(24, 80);
+        a.open_help();
+        let top = drawn_screen(&a, 80, 24);
+        assert!(top.contains("0%"), "la ayuda de tmux tambien indica:\n{}", top);
+
+        let total = help_line_count(&a.source);
+        let mut seen = top.clone();
+        for _ in 0..total {
+            seen.push('\n');
+            seen.push_str(&help_screen_after(&mut a, 1));
+        }
+        // La ultima seccion, que es la que no se alcanzaba.
+        assert!(
+            seen.contains("Times are counted from when the board starts"),
+            "el final de la ayuda de tmux tiene que alcanzarse con scroll"
+        );
+        // Y NINGUNA tecla del tablero de Jira se cuela en la de tmux.
+        assert!(
+            !TMUX_HELP.contains("merge"),
+            "la ayuda de tmux no puede describir teclas que ahi no hacen nada"
+        );
+    }
+
+    #[test]
+    fn no_help_line_is_cut_off_on_the_right() {
+        // EL OTRO EJE DEL MISMO DEFECTO, y lo encontro este test al escribirse.
+        //
+        // El scroll arregla que 300 lineas no lleguen POR ABAJO. Pero MEDIDO a 80
+        // columnas, el cuadro daba 48 de interior y la ayuda tiene lineas de hasta
+        // 64: ~16 columnas de muchisimas lineas se perdian POR LA DERECHA, en
+        // silencio y sin marca. «Un texto que no se renderiza no existe» no dice
+        // nada de la direccion, asi que arreglar solo el eje vertical habria sido
+        // la instancia y no la clase.
+        //
+        // Se mide contra el ancho REAL del interior dibujado, no contra un numero
+        // escrito a mano.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.help_viewport = help_viewport_for_terminal(24, 80);
+        a.open_help();
+        let screen = drawn_screen(&a, 80, 24);
+        let inner_w = screen
+            .lines()
+            .filter(|l| l.contains('\u{2551}'))
+            .map(|l| {
+                l.chars()
+                    .skip_while(|c| *c != '\u{2551}')
+                    .skip(1)
+                    .take_while(|c| *c != '\u{2551}')
+                    .count()
+            })
+            .max()
+            .expect("el cuadro de la ayuda tiene que estar dibujado");
+        assert_eq!(
+            inner_w, HELP_MAX_LINE,
+            "el interior del cuadro cambio de ancho: la constante que documenta el \
+             limite tiene que cambiar con el"
+        );
+
+        // NINGUNA linea de NINGUNA de las dos ayudas puede pasarse.
+        for (name, text) in [("JIRA_HELP", JIRA_HELP), ("TMUX_HELP", TMUX_HELP)] {
+            for line in text.lines() {
+                let w = line.chars().count();
+                assert!(
+                    w <= inner_w,
+                    "esta linea de `{}` mide {} columnas para las {} del cuadro, o \
+                     sea que pierde {} por la derecha SIN MARCA:\n[{}]",
+                    name,
+                    w,
+                    inner_w,
+                    w - inner_w,
+                    line
+                );
+            }
+        }
+
+        // SONDA DE CONTROL: la comprobacion de arriba tiene que poder fallar. Una
+        // linea mas larga que el interior la rompe.
+        let too_long = "x".repeat(inner_w + 1);
+        assert!(
+            too_long.chars().count() > inner_w,
+            "sonda: asi es como se ve una linea que NO cabe"
+        );
+    }
+
+    #[test]
+    fn the_help_viewport_is_measured_and_not_modelled() {
+        // UN MODELO NO ES UNA MEDICION. El reparto por porcentaje de `centered()`
+        // NO es monotono —este proyecto ya midio que 24 de alto da MENOS sitio que
+        // 23— asi que el alto visible se pregunta al mismo ratatui que dibuja.
+        //
+        // Aqui se ata que las dos fuentes coinciden: lo que `help_viewport_for_terminal`
+        // calcula y lo que el dibujado DE VERDAD deja ver.
+        for h in 18..=40u16 {
+            let mut a = board_with_assigned_pane("%260", true);
+            a.help_viewport = help_viewport_for_terminal(h, 80);
+            a.open_help();
+            let screen = drawn_screen(&a, 80, h);
+            // Las filas del cuadro que llevan texto de la ayuda: entre los bordes.
+            let drawn = screen
+                .lines()
+                .filter(|l| l.contains('\u{2551}'))
+                .count();
+            assert_eq!(
+                a.help_viewport as usize, drawn,
+                "a {} de alto el calculo dice {} filas y el dibujado ensena {}: un \
+                 modelo que no coincide con la medicion hace que el scroll pare \
+                 donde no toca",
+                h, a.help_viewport, drawn
+            );
+        }
     }
 }

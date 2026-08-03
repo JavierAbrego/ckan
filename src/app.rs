@@ -3578,8 +3578,19 @@ impl App {
             return;
         };
         // 2. LA RUTA SALE DEL REGISTRO Y NO DEL SLUG.
+        //
+        // Sin registro NO SE ADIVINA: componer `<repo>-<slug>` daria una ruta
+        // plausible y equivocada en cuanto el worktree estuviera en otro sitio, y
+        // aqui una ruta equivocada es un directorio ajeno borrado. Adivinar un dato
+        // que no consta es peor que perderlo.
         let Some((worktree_path, branch)) = registered_worktree(j, &self.store, &key) else {
-            self.status = format!("{} · no worktree registered · nothing to remove", key);
+            // Y ES LA OTRA MITAD DE LA IDEMPOTENCIA: tras una limpieza que funciono,
+            // el registro queda vacio A PROPOSITO, asi que la segunda `w` llega
+            // aqui. Decir "no worktree registered" sonaria a que falta un dato
+            // —y mandaria a buscar un defecto— cuando lo que pasa es que el trabajo
+            // ya esta hecho. Se distingue por la marca del merge, que es lo unico
+            // que separa "ya se limpio" de "nunca se registro".
+            self.status = format!("{} · already cleaned up · nothing to remove", key);
             return;
         };
         // 3. Y SE MIRA EL DISCO. Un registro es una afirmacion sobre el pasado; lo
@@ -17764,6 +17775,383 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    // ---- T14b: la limpieza del worktree, por el camino de la tecla ----------
+    //
+    // Estos NO montan `gh` ni servidor de Jira: la limpieza es git LOCAL y no
+    // habla con ninguno de los dos. Lo que si es de verdad es el repo, el
+    // worktree hermano y los ficheros de dentro — que es lo unico que puede
+    // demostrar que un directorio sobrevivio o no.
+
+    /// Un `App` de Jira con una story YA MERGEADA y su worktree REAL registrado.
+    ///
+    /// Devuelve el guarda del `App` y la ruta EXACTA del worktree, que es contra
+    /// la que se comprueba `exists()`. El repo cuelga del mismo guarda para que
+    /// no se recoja antes de tiempo.
+    ///
+    /// El worktree se crea con `ensure_for_key` —produccion— y no a mano: un
+    /// directorio inventado no seria un worktree para git, y `worktree remove`
+    /// fallaria por una razon que no es la que el test mide.
+    fn merged_story_with_worktree(
+        name: &str,
+    ) -> Option<(ScratchApp, std::path::PathBuf, std::path::PathBuf)> {
+        use std::process::Command;
+        let dir = crate::testtmp::Scratch::new("cleanup-tests").into_kept();
+        let repo = dir.join(name);
+        std::fs::create_dir_all(&repo).ok()?;
+        let git = |d: &std::path::Path, args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "t"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            if !git(&repo, &args) {
+                return None;
+            }
+        }
+        let wt = crate::worktree::ensure_for_key(&repo, "RM-9").ok()?;
+        // Un commit dentro y mergeado en la principal: es lo que hace que
+        // `branch -d` acepte, o sea el caso en el que la limpieza se ofrece.
+        std::fs::write(wt.path.join("hecho.txt"), "trabajo\n").ok()?;
+        if !git(&wt.path, &["add", "hecho.txt"])
+            || !git(&wt.path, &["commit", "-q", "-m", "trabajo"])
+            || !git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", &wt.branch])
+        {
+            return None;
+        }
+
+        let repo_for_app = repo.clone();
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board: board_with("In Review"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: "https://example.atlassian.net".into(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::from([("RM".to_string(), repo_for_app)]),
+                    mappings: Vec::new(),
+                    assignments: Assignments::default(),
+                    gh: crate::github::Gh::unusable(),
+                }),
+            )
+        });
+        // EL REGISTRO, con la ruta EXACTA que git creo. Es de donde la limpieza
+        // saca lo que borra: nunca se compone con el slug.
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%700".into(),
+                worktree_path: wt.path.to_string_lossy().into_owned(),
+                branch: wt.branch.clone(),
+                project_key: "RM".into(),
+            });
+        }
+        a.store
+            .set_published("RM-9", &wt.path.to_string_lossy(), &wt.branch);
+        // Y la marca del merge, que es la puerta: sin ella `w` no ofrece nada.
+        a.store.set_merged("RM-9");
+        // El cursor SOBRE RM-9: sin esto la tecla actuaria sobre otra tarjeta y el
+        // test mediria otra cosa diciendolo en verde.
+        a.select_story("RM-9");
+        assert_eq!(story_key_selected(&a), "RM-9", "el cursor tiene que estar en RM-9");
+        let path = wt.path.clone();
+        Some((a, path, repo))
+    }
+
+    /// La secuencia COMPLETA que teclea el usuario: `w` abre la confirmacion e
+    /// `y` la acepta. LAS DOS por `crate::on_key`, el despachador de verdad.
+    ///
+    /// Es el mismo patron que `press_m` y por el mismo motivo: un test que llama a
+    /// `confirm_cleanup` a mano deja el MAPEO sin atar, y entonces la tecla puede
+    /// no existir con la suite en verde.
+    ///
+    /// Devuelve si la confirmacion llego a abrirse.
+    fn press_w(a: &mut App) -> bool {
+        send_key(a, 'w');
+        if !matches!(a.mode, Mode::CleanupConfirm(_)) {
+            return false;
+        }
+        send_key(a, 'y');
+        true
+    }
+
+    #[test]
+    fn pressing_w_on_a_dirty_worktree_refuses_and_leaves_the_directory_on_disk() {
+        // EL CRITERIO QUE NO SE PUEDE FINGIR, POR EL CAMINO DE LA TECLA.
+        //
+        // El worktree esta sucio DE VERDAD —ficheros escritos en disco—, el usuario
+        // pulsa `w`, LEE el numero y la ruta, confirma con `y`... y el worktree
+        // SIGUE EXISTIENDO. La confirmacion protege de un descuido; no protege de
+        // que el usuario no sepa lo que hay dentro, asi que aqui `y` no manda.
+        let Some((mut a, path, _repo)) = merged_story_with_worktree("cleanup-dirty") else {
+            return;
+        };
+        // SUCIO DE VERDAD: tres ficheros, para que el numero no sea 1 ni 0 —los dos
+        // valores que un contador roto puede acertar por casualidad—.
+        for n in 0..3 {
+            std::fs::write(path.join(format!("a_medias{}.txt", n)), "sin commitear\n")
+                .expect("el test escribe sus ficheros");
+        }
+
+        send_key(&mut a, 'w');
+        let Mode::CleanupConfirm(ref c) = a.mode else {
+            panic!("`w` tiene que abrir la confirmacion: {}", a.status);
+        };
+        // EL NUMERO Y LA RUTA, que son los dos datos que el usuario pidio leer.
+        assert_eq!(
+            c.changes,
+            Some(3),
+            "la confirmacion tiene que llevar el NUMERO de cambios"
+        );
+        assert_eq!(c.worktree_path, path, "y LA RUTA EXACTA que se va a borrar");
+
+        // Y AHORA CONFIRMA. La negativa tiene que ganar.
+        send_key(&mut a, 'y');
+        assert!(
+            path.exists(),
+            "EL WORKTREE TIENE QUE SEGUIR AHI despues de confirmar: {}",
+            path.display()
+        );
+        assert!(
+            path.join("a_medias0.txt").exists(),
+            "y el trabajo sin commitear dentro"
+        );
+        // Y EL MENSAJE EXPLICA POR QUE NO SE BORRO, con el numero y la ruta.
+        assert!(
+            a.status.contains('3'),
+            "el rojo dice cuantos cambios hay: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("uncommitted"),
+            "y por que no se borro: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains(&path.display().to_string()),
+            "y la ruta exacta: {}",
+            a.status
+        );
+    }
+
+    #[test]
+    fn pressing_w_on_a_clean_merged_worktree_really_removes_it() {
+        // LA SONDA DE CONTROL del test de arriba, POR EL MISMO CAMINO. Sin ella,
+        // "no se borro" no distingue "no borro porque estaba sucio" de "la tecla
+        // no borra nunca" — y un producto que no limpiara jamas pasaria aquel test.
+        let Some((mut a, path, repo)) = merged_story_with_worktree("cleanup-clean") else {
+            return;
+        };
+        assert!(path.exists(), "sonda: el worktree existe antes de la tecla");
+
+        assert!(press_w(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
+
+        assert!(
+            !path.exists(),
+            "el directorio tenia que desaparecer del disco: {}\n{}",
+            path.display(),
+            a.status
+        );
+        // LA RAMA LOCAL TAMBIEN, y se comprueba EN EL REPO y no en el mensaje: un
+        // texto no prueba un efecto.
+        let branches = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["branch", "--list", "feat/rm-9"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        assert!(
+            branches.trim().is_empty(),
+            "la rama local de una story mergeada se borra: {:?}",
+            branches
+        );
+        // Y EL REGISTRO SE LIMPIA: dejarlo apuntando a un directorio borrado haria
+        // que el polling le preguntara a `gh` desde un sitio que no existe.
+        assert!(
+            !a.store.published.contains_key("RM-9"),
+            "el registro de publicadas tiene que soltar la ruta borrada"
+        );
+        if let Source::Jira(j) = &a.source {
+            assert!(
+                j.assignments.for_story("RM-9").is_none(),
+                "y el de asignaciones tambien"
+            );
+        }
+        // LA MARCA DEL MERGE NO SE TOCA: sigue siendo cierta, y borrarla dejaria la
+        // tarjeta ofreciendo `m` sobre un Pull Request ya mergeado.
+        assert!(
+            a.store.is_merged("RM-9"),
+            "el merge sigue constando: el worktree se fue, el Pull Request no"
+        );
+    }
+
+    #[test]
+    fn pressing_w_twice_does_not_fail_the_second_time() {
+        // IDEMPOTENCIA POR EL CAMINO DE LA TECLA: pulsar dos veces es lo que hace
+        // cualquiera cuando no esta seguro de si la primera funciono.
+        let Some((mut a, path, _repo)) = merged_story_with_worktree("cleanup-twice") else {
+            return;
+        };
+        assert!(press_w(&mut a), "la primera: {}", a.status);
+        assert!(!path.exists(), "que si borra");
+
+        // LA SEGUNDA. No abre confirmacion —no hay nada que confirmar— y dice que
+        // ya no esta, sin sonar a fallo.
+        send_key(&mut a, 'w');
+        assert!(
+            matches!(a.mode, Mode::Board),
+            "la segunda no puede volver a preguntar por un directorio que no existe"
+        );
+        assert!(
+            a.status.contains("already cleaned up"),
+            "y lo dice como lo que es —trabajo ya hecho— y no como un dato que \
+             falta: {}",
+            a.status
+        );
+        assert!(
+            !a.status.contains("failed") && !a.status.contains("error"),
+            "un 'ya estaba hecho' no es un fallo: {}",
+            a.status
+        );
+
+        // Y LA OTRA PUERTA DE LA IDEMPOTENCIA: si el registro SIGUE puesto pero el
+        // directorio ya no esta —el usuario lo borro a mano entre las dos teclas—,
+        // tambien se dice sin error feo. Son dos caminos distintos al mismo sitio y
+        // el test de arriba solo anda uno.
+        a.store.set_published("RM-9", &path.to_string_lossy(), "feat/rm-9");
+        // `set_published` RETIRA la marca del merge a proposito —registrar un Pull
+        // Request nuevo invalida lo que se sabia del anterior, ver `store`— asi que
+        // hay que volver a ponerla o este montaje mediria la puerta equivocada.
+        a.store.set_merged("RM-9");
+        send_key(&mut a, 'w');
+        assert!(
+            a.status.contains("already gone"),
+            "con el registro puesto y el directorio fuera, se dice que ya no esta: {}",
+            a.status
+        );
+        assert!(
+            !a.store.published.contains_key("RM-9"),
+            "y el registro que apuntaba a un directorio borrado se suelta"
+        );
+    }
+
+    #[test]
+    fn w_offers_nothing_on_a_story_that_is_not_merged() {
+        // SOBRE UNA STORY NO MERGEADA LA TECLA NO OFRECE NADA: lo que hay en ese
+        // worktree no esta entregado en ningun sitio todavia.
+        let Some((mut a, path, _repo)) = merged_story_with_worktree("cleanup-unmerged") else {
+            return;
+        };
+        // Se le quita la marca del merge, que es la unica puerta.
+        a.store.merged.retain(|k| k != "RM-9");
+
+        send_key(&mut a, 'w');
+        assert!(
+            matches!(a.mode, Mode::Board),
+            "no puede abrirse la confirmacion sobre una story sin mergear"
+        );
+        assert!(
+            a.status.contains("not merged"),
+            "y se dice QUE FALTA, que es lo accionable: {}",
+            a.status
+        );
+        assert!(
+            path.exists(),
+            "y nada se toca: {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn cancelling_the_cleanup_removes_nothing() {
+        // POR DEFECTO NO, igual que el arranque y el merge: cualquier tecla que no
+        // sea `y` cancela. Se prueba con `w` —LA MISMA QUE ABRIO EL CUADRO—, que es
+        // el caso peligroso: repetir la tecla que acabas de pulsar es lo que hace
+        // cualquiera cuando no parece haber respondido, y lo que hace el autorepeat
+        // del teclado solo. Con `w` confirmando, `ww` de una tecleada borraria un
+        // directorio sin pintar un frame.
+        let Some((mut a, path, _repo)) = merged_story_with_worktree("cleanup-cancel") else {
+            return;
+        };
+        send_key(&mut a, 'w');
+        assert!(matches!(a.mode, Mode::CleanupConfirm(_)), "{}", a.status);
+        send_key(&mut a, 'w');
+        assert!(
+            path.exists(),
+            "`ww` NO puede borrar: {}\n{}",
+            path.display(),
+            a.status
+        );
+        assert!(
+            a.status.contains("cancelled") && a.status.contains("nothing was removed"),
+            "y se dice que no paso nada: {}",
+            a.status
+        );
+
+        // Y la sonda: `y` SI borra. Sin ella, un cuadro que no borrara nunca
+        // pasaria la asercion de arriba.
+        send_key(&mut a, 'w');
+        send_key(&mut a, 'y');
+        assert!(!path.exists(), "sonda: con `y` si se borra: {}", a.status);
+    }
+
+    #[test]
+    fn the_cleanup_never_runs_on_its_own() {
+        // EL PRINCIPIO DEL PROYECTO, atado donde se puede romper: lo irreversible
+        // lo confirma el usuario. Ni el refresco ni el ciclo de polling pueden
+        // borrar un directorio, por muy mergeada que este la story.
+        let Some((mut a, path, _repo)) = merged_story_with_worktree("cleanup-auto") else {
+            return;
+        };
+        a.poll_reviews_every(Duration::from_millis(0));
+        for _ in 0..5 {
+            a.refresh();
+            a.poll_reviews();
+            a.drive_continuous();
+        }
+        assert!(
+            path.exists(),
+            "NADA automatico puede borrar el worktree: {}",
+            path.display()
+        );
+
+        // Y LA SONDA: la tecla si. Sin ella, esto lo pasaria un producto que no
+        // limpiara nunca.
+        assert!(press_w(&mut a), "{}", a.status);
+        assert!(!path.exists(), "sonda: la tecla si borra: {}", a.status);
+    }
+
+    #[test]
+    fn plain_ckan_never_offers_the_cleanup() {
+        // `ckan` A SECAS SIGUE IDENTICO: en el tablero de tmux `w` no esta atada, y
+        // la segunda linea de defensa dice por que en vez de callarse.
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        send_key(&mut a, 'w');
+        assert!(
+            matches!(a.mode, Mode::Board),
+            "`w` no puede abrir nada en el tablero de sesiones"
+        );
+        // Y llamando al metodo directamente —la segunda linea— se dice que falta.
+        a.cleanup_selected();
+        assert!(
+            a.status.contains("needs the Jira board") && a.status.contains("--jira"),
+            "tiene que decir que falta y el flag que lo arregla: {}",
+            a.status
+        );
     }
 }
 
