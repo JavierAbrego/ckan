@@ -188,7 +188,35 @@ pub enum Mode {
     /// EXACTAMENTE lo que se va a ejecutar, y un refresco entre la pregunta y la
     /// respuesta puede mover la seleccion a otra story.
     StartConfirm(Start),
+    /// Confirmacion antes de MERGEAR. Lleva los datos ya resueltos por el mismo
+    /// motivo que `StartConfirm`, y aqui es lo unico que hay entre el usuario y la
+    /// primera escritura irreversible del proyecto: si la seleccion cambiara entre
+    /// la pregunta y la `m` de confirmar, el merge caeria sobre OTRA story.
+    MergeConfirm(Merge),
     Help,
+}
+
+/// El merge que espera confirmacion.
+///
+/// Lleva TODO resuelto —clave, rama, PR y destino— y no la posicion de la tarjeta:
+/// lo que el usuario acepta tiene que ser EXACTAMENTE lo que se ejecuta. Es la
+/// misma razon que en `Start` y aqui pesa mas, porque lo que se dispara no se
+/// deshace.
+pub struct Merge {
+    pub story_key: String,
+    /// El summary, para que la confirmacion diga de QUE story se habla y no solo
+    /// su clave.
+    pub summary: String,
+    /// El worktree desde el que se invoca a `gh`. Del REGISTRO de publicadas, que
+    /// es donde se guardo al abrir el Pull Request.
+    pub worktree_path: PathBuf,
+    /// LA RAMA QUE SE VA A MERGEAR. Es el dato que el usuario no puede adivinar y
+    /// el que decide sobre que cae la operacion.
+    pub branch: String,
+    /// Los estados terminales candidatos, para poder ensenar A DONDE va la
+    /// tarjeta antes de aceptar. Se nombran todos y no uno: cual se aplica depende
+    /// del workflow del proyecto (ver `orchestrator::done_state_label`).
+    pub target: String,
 }
 
 /// El arranque que espera confirmacion.
@@ -361,6 +389,14 @@ pub struct App {
     /// pintar el aviso, para que el usuario vea "starting RM-9…" en vez de una
     /// interfaz congelada sin explicacion.
     pub start_pending: Option<Start>,
+    /// Hay un merge aceptado y sin ejecutar.
+    ///
+    /// Mismo motivo que `start_pending`, y aqui con mas: mergear bloquea el bucle
+    /// varios segundos —dos invocaciones de `gh` por red y hasta tres peticiones a
+    /// Jira— y es la operacion que no se deshace. `main.rs` lo sirve DESPUES de
+    /// pintar el aviso, para que el usuario vea `merging RM-9…` en vez de una
+    /// interfaz congelada justo despues de aceptar.
+    pub merge_pending: Option<Merge>,
     /// Cuando se pollearon los reviews por ultima vez.
     ///
     /// Arranca en el instante de construir el `App` y no en "nunca", y eso es lo
@@ -681,6 +717,7 @@ impl App {
             section_cols: 1,
             jira_reload_pending: false,
             start_pending: None,
+            merge_pending: None,
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
             review_budget: REVIEW_BUDGET,
@@ -2048,7 +2085,6 @@ impl App {
         if let (Source::Jira(j), Some(to)) = (&mut self.source, to) {
             set_story_status(&mut j.board, key, to);
         }
-        self.clamp();
         // La seleccion sigue a la tarjeta a su columna nueva. El usuario acaba de
         // actuar sobre ESTA story y lo siguiente que hara es actuar otra vez sobre
         // ella; dejarle el cursor en el hueco donde ya no hay nada le responde
@@ -2063,6 +2099,35 @@ impl App {
         // movido en pantalla.
         if to.is_some() && follow {
             self.select_story(key);
+        }
+        // Y EL `clamp` VA DETRAS, no delante: recoge el hueco que el movimiento
+        // acaba de dejar en la columna activa.
+        self.clamp();
+        // PERO EL `clamp` NO BASTA CUANDO LA TARJETA SALE DEL TABLERO, y ese caso
+        // lo estrena el merge: hasta ahora TODOS los destinos eran de trabajo vivo,
+        // asi que "sigue a la tarjeta" siempre tenia a donde ir. Un estado TERMINAL
+        // la hace desaparecer (ver `jira_board::column_for`), y entonces
+        // `select_story` no la encuentra —no toca nada, que es lo correcto— y el
+        // `clamp` deja `row = 0` en una columna que se ha quedado VACIA.
+        //
+        // MEDIDO por el camino del usuario: tras mergear, la tecla siguiente
+        // contestaba `no story selected`, o sea que el usuario perdia el cursor
+        // justo despues de la operacion mas cara del proyecto.
+        //
+        // Se salta a la primera columna QUE TENGA algo, y solo cuando la activa se
+        // ha quedado sin nada: si el usuario tiene el cursor en una columna vacia
+        // porque asi lo dejo el, no se le mueve. Mismo criterio que `select_story`
+        // —no inventar una respuesta— aplicado al unico caso en que quedarse quieto
+        // deja el cursor en ninguna parte.
+        if follow && self.selected().is_none() {
+            for c in 0..3 {
+                let col = Col::from_idx(c);
+                if !self.column_cells(col).is_empty() {
+                    self.col = col;
+                    self.row = 0;
+                    break;
+                }
+            }
         }
     }
 
@@ -3147,6 +3212,168 @@ impl App {
             }
         }
     }
+
+    /// Prepara el MERGE de la story seleccionada. NO mergea nada: abre la
+    /// confirmacion.
+    ///
+    /// # POR QUE HAY CONFIRMACION, Y POR QUE NO ES AUTOMATICO
+    ///
+    /// El merge es la primera escritura IRREVERSIBLE del proyecto. Todo lo demas
+    /// que ckan hace se deshace —una tarjeta vuelve, un comentario se borra, un
+    /// worktree se recrea— y un merge no. Por eso NO lo dispara el polling aunque
+    /// el polling ya sepa que la story esta aprobada: el disparo automatico se
+    /// escribio para acciones REVERSIBLES.
+    ///
+    /// # Las tres puertas, y por que en este orden
+    ///
+    /// 1. **¿Esta aprobada?** Es lo que el usuario ve en la tarjeta (`⇧ approved`),
+    ///    asi que es lo primero que se comprueba: ofrecer `m` sobre una story sin
+    ///    veredicto seria ofrecer una operacion que GitHub va a rechazar.
+    /// 2. **¿Ya esta mergeada?** La marca del disco corta ANTES de gastar un
+    ///    proceso, y es la primera mitad de la idempotencia.
+    /// 3. **¿Hay por donde preguntar?** El worktree y la rama salen del registro de
+    ///    PUBLICADAS y no de una ruta compuesta: es donde `gh` sabe hablar de este
+    ///    Pull Request.
+    ///
+    /// Ninguna de las tres se salta en silencio: cada una dice QUE PASA y, cuando
+    /// hay algo que hacer, con que tecla. Un descarte silencioso dejaria al usuario
+    /// pulsando `m` sin enterarse de por que no ocurre nada.
+    pub fn merge_selected(&mut self) {
+        let Source::Jira(j) = &self.source else {
+            // La tecla no esta atada en el tablero de tmux; esto es la segunda
+            // linea de defensa, igual que en `start_selected`.
+            self.status = "merging a pull request needs the Jira board — run ckan --jira".into();
+            return;
+        };
+        let Some((lane, i)) = self.selected() else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let Some(story) = j.board.stories(lane, self.col).get(i) else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let key = story.key.clone();
+        let summary = story.summary.clone();
+        // 1. Sin aprobacion no se ofrece el merge. Se dice lo que FALTA, que es lo
+        // accionable: no hay tecla que pulsar porque lo que tiene que pasar ocurre
+        // en GitHub y ckan lo detecta solo en el ciclo siguiente.
+        if !self.store.is_approved(&key) {
+            self.status = format!("{} · not approved yet · nothing merged", key);
+            return;
+        }
+        // 2. LA IDEMPOTENCIA, primera mitad: la marca del disco corta antes de
+        // gastar un proceso. La segunda mitad es la lectura del `state` en
+        // `merge_story`, que cubre el caso de que esta marca no exista (otra
+        // maquina, un board borrado).
+        if self.store.is_merged(&key) {
+            self.status = format!("{} · already merged · nothing to do", key);
+            return;
+        }
+        // 3. Por donde preguntar. Del registro de PUBLICADAS, que es donde se
+        // guardo al abrir el Pull Request y lo unico que sobrevive al pane.
+        let Some(pr) = self.store.published.get(&key) else {
+            self.status = format!("{} · no pull request registered · nothing merged", key);
+            return;
+        };
+        self.mode = Mode::MergeConfirm(Merge {
+            story_key: key,
+            summary,
+            worktree_path: PathBuf::from(&pr.worktree_path),
+            branch: pr.branch.clone(),
+            // Todos los candidatos y no el preferido: cual se aplica depende del
+            // workflow del proyecto. Ver `orchestrator::done_state_label`.
+            target: orchestrator::done_state_label(),
+        });
+    }
+
+    /// Acepta el merge, pero NO lo ejecuta: lo deja pedido y pone el aviso.
+    ///
+    /// La ejecucion la sirve `main.rs`, igual que el arranque y la recarga y por el
+    /// mismo motivo: mergear bloquea el bucle varios segundos —dos invocaciones de
+    /// `gh` por red y hasta tres peticiones a Jira— y sin pintar antes el aviso la
+    /// interfaz se queda muda y parece colgada justo cuando el usuario acaba de
+    /// aceptar la operacion que no se deshace.
+    pub fn confirm_merge(&mut self, m: Merge) {
+        self.mode = Mode::Board;
+        self.status = format!("merging {}…", m.story_key);
+        self.merge_pending = Some(m);
+    }
+
+    /// Ejecuta el merge ya confirmado.
+    ///
+    /// La secuencia entera vive en `orchestrator::merge_story`; aqui solo se le
+    /// pasa lo que necesita, se le da POR DONDE escribir la marca local, y se
+    /// traduce el resultado a estado de la aplicacion.
+    ///
+    /// # LA MARCA SE ESCRIBE DENTRO DE LA SECUENCIA, no despues
+    ///
+    /// El orden LOCAL-PRIMERO exige que la marca del disco este puesta ANTES de
+    /// hablar con Jira, y eso es un punto DE LA SECUENCIA: entre el merge y el
+    /// comentario. Escribirla aqui, al volver, la dejaria detras de las tres
+    /// peticiones a Jira — y un corte en medio dejaria el PR mergeado sin ningun
+    /// rastro local, o sea a un `m` de distancia de intentarlo otra vez.
+    ///
+    /// Por eso viaja como callback: el orchestrator decide CUANDO y este modulo QUE
+    /// se escribe. El orchestrator no conoce el store y no puede tener estado
+    /// propio.
+    pub fn run_merge(&mut self, m: Merge) {
+        let state = self.state.clone();
+        // El store se presta al callback, asi que no puede estar prestado tambien
+        // por `self.source`. Se sacan las dos mitades antes: `merged` es lo que la
+        // marca escribe, y el `Source` lo que habla por red.
+        let mut marked = false;
+        let key = m.story_key.clone();
+        let Source::Jira(j) = &self.source else {
+            return;
+        };
+        let story = orchestrator::MergeRef {
+            key: &m.story_key,
+            worktree_path: &m.worktree_path,
+            branch: &m.branch,
+        };
+        // EL CLIENTE DE SIEMPRE, sin acotar, al reves que en el ciclo de reviews.
+        // Aquel corre SOLO y sus peticiones se suman contra `REVIEW_POLL`; esta la
+        // pide el usuario con una tecla y no compite con nadie, asi que acotarla le
+        // quitaria tiempo a la escritura mas cara del proyecto sin que nadie gane
+        // nada. Es el mismo criterio que en `run_start` y `publish_block`.
+        //
+        // Y por eso el presupuesto del ciclo NO SE TOCA: este camino no corre
+        // dentro de el, asi que la cota `REVIEW_BUDGET + peor caso = REVIEW_POLL`
+        // sigue valiendo tal cual.
+        let out = orchestrator::merge_story(&j.client, &j.gh, &story, &mut || marked = true);
+        // La marca, ya con `self.source` libre. El `bool` viaja desde dentro de la
+        // secuencia porque es AHI donde el orden importa; lo que se retrasa hasta
+        // aqui es solo el prestamo, no la decision.
+        if marked {
+            self.store.set_merged(&key);
+            // Y AL DISCO en el acto: un estado que decide si una operacion
+            // IRREVERSIBLE se vuelve a disparar no puede vivir solo en memoria. Si
+            // ckan muriera entre esta linea y el `persist` del final, el `m`
+            // siguiente volveria a pedir el merge.
+            self.store.save_without_pruning(&state);
+        }
+        match out {
+            Ok(orchestrator::Merged::Done(landed)) => {
+                self.status = merged_summary(&key, &landed, false);
+                self.land_card(&key, landed.moved_to.as_deref(), true);
+            }
+            Ok(orchestrator::Merged::AlreadyMerged(landed)) => {
+                // MISMO aterrizaje y MENSAJE DISTINTO: la tarjeta va al estado
+                // terminal igual —el trabajo esta entregado— pero decir "merged" de
+                // un merge ajeno afirmaria algo que ckan no hizo.
+                self.status = merged_summary(&key, &landed, true);
+                self.land_card(&key, landed.moved_to.as_deref(), true);
+            }
+            Err(e) => {
+                // El mensaje de cada variante ya dice que quedo hecho, que no, y si
+                // se puede reintentar. La tarjeta NO se toca: esta en el contrato
+                // de `MergeError`.
+                self.status = format!("{} · {}", key, e);
+            }
+        }
+        self.persist();
+    }
 }
 
 /// Cambia el estado de una story ya cargada, para que el reparto en columnas la
@@ -3180,10 +3407,25 @@ fn set_story_status(board: &mut JiraBoard, key: &str, status: &str) {
             };
             let mut story = lane.cols[c].remove(pos);
             story.status = status.to_string();
-            // La categoria tambien: sin ella una story movida a un estado
-            // terminal seguiria pintandose. El destino del arranque no lo es,
-            // pero dejarla con la categoria vieja seria guardar un dato falso.
-            story.status_category = "indeterminate".to_string();
+            // LA CATEGORIA SE DERIVA DEL DESTINO, no se cablea. El tablero
+            // descarta lo terminal por `statusCategory` y no por el nombre
+            // (`jira_board::column_for`), asi que una categoria fija decide si la
+            // tarjeta sigue viendose.
+            //
+            // Aqui habia `"indeterminate"` fijo, con un comentario que lo
+            // justificaba con "el destino del arranque no lo es". Era cierto
+            // mientras los destinos eran de trabajo vivo —arrancar, bloquear,
+            // revisar, volver a desarrollo— y con el merge DEJA DE SERLO: una story
+            // movida a `Done` se quedaria con categoria de trabajo vivo, y como
+            // `Done` no esta ni en `IN_PROGRESS_STATES` ni en `WAITING_STATES`,
+            // `column_for` la mandaria a TODO. O sea que mergear una story la
+            // habria devuelto al principio del tablero. Una premisa que deja de ser
+            // cierta es un defecto, no un comentario viejo.
+            story.status_category = if crate::orchestrator::is_done_state(status) {
+                crate::jira_board::done_category().to_string()
+            } else {
+                "indeterminate".to_string()
+            };
             match crate::jira_board::column_for(&story) {
                 Some(col) => lane.cols[col.idx()].push(story),
                 // Un estado que el tablero no muestra: la tarjeta desaparece,
@@ -3438,6 +3680,72 @@ fn changes_summary(key: &str, out: &orchestrator::ChangesRequested) -> String {
 /// habia tocado. El mensaje es de tamano fijo: no hay campo libre que recortar.
 fn approved_summary(key: &str) -> String {
     format!("{} · approved · card unchanged · nothing written to Jira", key)
+}
+
+/// Que contarle al usuario cuando el Pull Request de una story queda mergeado.
+///
+/// Mismas reglas que `changes_summary` y `block_summary`, que son sus gemelos:
+///
+/// - LO QUE CKAN HIZO VA DELANTE, porque la barra son 78 columnas sin wrap.
+/// - Los motivos de un fallo se resumen a una FRASE CORTA de tamano fijo, y la
+///   frase depende de la causa decidida con el error aun TIPADO en el orchestrator
+///   (`no_done_state`, `comment_rejected`).
+/// - EL NOMBRE DEL ESTADO ES EL CAMPO DE LONGITUD LIBRE y por eso va AL FINAL, y
+///   solo cuando todo lo demas salio bien. Parece un dato corto porque en RM y VT
+///   vale `Done`, pero lo configura cada proyecto.
+///
+/// # `merged` Y `was already merged` NO SON EL MISMO MENSAJE
+///
+/// `already` distingue el merge que hizo ckan del que ya estaba hecho cuando miro,
+/// y esa distincion es el motivo de que `PrState` conserve los tres `state` de
+/// GitHub separados hasta aqui. Decir "merged" de un merge ajeno AFIRMARIA ALGO
+/// QUE NO OCURRIO — el defecto que este proyecto lleva media docena de rondas
+/// persiguiendo.
+///
+/// MEDIDO con la clave larga (`PROJECT-1234`, no `RM-9`), los seis desenlaces
+/// —tres del merge propio y los mismos tres con `was already merged`— en
+/// `every_merge_outcome_fits_the_status_bar_with_a_long_key`.
+fn merged_summary(key: &str, out: &orchestrator::Landed, already: bool) -> String {
+    let lost = out.comment_failed.is_some();
+    let mut msg = format!(
+        "{} · {}",
+        key,
+        // "was already merged" en pasado y sin sujeto: lo unico que consta es que
+        // el PR estaba mergeado cuando ckan miro, no QUIEN lo mergeo. Nombrar a
+        // alguien seria inventarselo.
+        if already { "was already merged" } else { "merged" }
+    );
+    match &out.moved_to {
+        // Sin nombrar el estado aqui: es el campo libre y va al final, si es que
+        // queda sitio. Mismo reparto que en `changes_summary`.
+        Some(_) => msg.push_str(" · card moved"),
+        // Frase corta y de tamano fijo: el texto de `TransitionUnavailable` mide
+        // 199 columnas y se comeria la linea entera. La causa la decide
+        // `no_done_state`, con el error aun TIPADO en el orchestrator.
+        //
+        // Con el comentario perdido las dos causas colapsan en `not moved` a
+        // secas, igual que en `changes_summary` y por la misma aritmetica: la
+        // alternativa era perder `check token` por el borde de la pantalla.
+        None if lost => msg.push_str(" · not moved"),
+        None if out.no_done_state => msg.push_str(" · not moved: no done state"),
+        None => msg.push_str(" · NOT moved (move failed)"),
+    }
+    match &out.comment_failed {
+        Some(_) if out.comment_rejected => msg.push_str(" · NOT commented (check token)"),
+        // El error SI va entero y ocupa el hueco del final: si el POST no entro, en
+        // la tarjeta no hay ni una linea de que el PR se mergeo y esta barra es el
+        // unico sitio donde queda algo.
+        Some(why) => msg.push_str(&format!(" · NOT commented · {}", why)),
+        None => {
+            msg.push_str(" · commented");
+            // Y solo aqui el estado, que es lo prescindible: cuando todo salio
+            // bien, es el unico dato que la linea aporta de mas.
+            if let Some(to) = &out.moved_to {
+                msg.push_str(&format!(" · {}", to));
+            }
+        }
+    }
+    msg
 }
 
 /// La parte FIJA del aviso de polling parado: todo menos la clave.
@@ -8304,6 +8612,88 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
              'pr create'*) echo https://github.com/me/repo/pull/74; exit 0;;\n\
              esac\nexit 0",
         ),
+        // ---- LOS DEL MERGE (T14) --------------------------------------------
+        //
+        // Atienden EL CAMINO ENTERO —publicar, leer los reviews, leer el estado
+        // del PR y mergearlo— porque el click-path que hay que medir empieza en una
+        // story publicada y acaba en la tarjeta terminal.
+        //
+        // El despacho distingue `*state*` de `*reviews*` ANTES que `'pr view'*`:
+        // son tres consultas sobre el mismo subcomando, y contestar lo mismo a las
+        // tres haria que el merge leyera un JSON donde espera otro. El orden de las
+        // ramas del `case` ES el despacho.
+        //
+        // TODOS REGISTRAN, y aqui el registro es LO QUE SE MIDE: la idempotencia se
+        // cuenta contando `pr merge` en el log, no mirando un desenlace.
+        //
+        // El PR aprobado, abierto y mergeable: el camino feliz entero.
+        (
+            "gh-merge-e2e",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *state*) echo '{\"state\":\"OPEN\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\"}'; exit 0;;\n\
+             *reviews*) echo '{\"url\":\"https://github.com/me/repo/pull/80\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             'pr merge'*) exit 0;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/80; exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Aprobado pero CON CONFLICTOS: la sonda de control. Si `pr merge` se
+        // invocara igual, el log lo dice.
+        (
+            "gh-merge-e2e-conflict",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *state*) echo '{\"state\":\"OPEN\",\"mergeable\":\"CONFLICTING\",\"mergeStateStatus\":\"CONFLICTING\"}'; exit 0;;\n\
+             *reviews*) echo '{\"url\":\"https://github.com/me/repo/pull/81\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             'pr merge'*) exit 0;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/81; exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Aprobado y YA MERGEADO por otro.
+        (
+            "gh-merge-e2e-already",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *state*) echo '{\"state\":\"MERGED\",\"mergeable\":\"UNKNOWN\",\"mergeStateStatus\":\"UNKNOWN\"}'; exit 0;;\n\
+             *reviews*) echo '{\"url\":\"https://github.com/me/repo/pull/82\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             'pr merge'*) exit 0;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/82; exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Aprobado y CERRADO SIN MERGEAR.
+        (
+            "gh-merge-e2e-closed",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *state*) echo '{\"state\":\"CLOSED\",\"mergeable\":\"UNKNOWN\",\"mergeStateStatus\":\"UNKNOWN\"}'; exit 0;;\n\
+             *reviews*) echo '{\"url\":\"https://github.com/me/repo/pull/83\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             'pr merge'*) exit 0;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/83; exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Aprobado y mergeable, pero EL `pr merge` SE CUELGA: el desenlace
+        // AMBIGUO. `exec` para que el proceso que ckan mata SEA el que duerme y no
+        // quede un nieto huerfano 30 s (MEDIDO en `gh-review-hangs`).
+        (
+            "gh-merge-e2e-hangs",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *state*) echo '{\"state\":\"OPEN\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\"}'; exit 0;;\n\
+             *reviews*) echo '{\"url\":\"https://github.com/me/repo/pull/84\",\"reviews\":[\
+             {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
+             'pr merge'*) exec sleep 30;;\n\
+             'pr view'*) echo 'no pull requests found' >&2; exit 1;;\n\
+             'pr create'*) echo https://github.com/me/repo/pull/84; exit 0;;\n\
+             esac\nexit 0",
+        ),
     ];
 
     /// Las invocaciones que el `gh` de mentira dejo registradas junto al
@@ -8387,6 +8777,125 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             seen.clone(),
         );
         (base, seen)
+    }
+
+    /// Un Jira que acepta el ciclo entero HASTA EL MERGE: publicar (a
+    /// `In Review`), devolver la tarjeta a `In Progress` si piden cambios, y
+    /// llevarla a `Done` al mergear.
+    ///
+    /// Ofrece las TRES transiciones en la misma lista porque `transition_to_first_of`
+    /// resuelve por `to.name` contra lo que este GET devuelva: un servidor que solo
+    /// ofreciera una haria que la parte que falta fallara por el montaje del test y
+    /// no por el producto.
+    ///
+    /// `Done` va con el nombre real y no con uno inventado: es el que MEDIDO tienen
+    /// RM y VT, o sea el caso que el usuario va a vivir.
+    fn a_jira_that_also_merges() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = recording_server(
+            vec![
+                (
+                    "GET /transitions",
+                    json_response(
+                        r#"{"transitions":[
+                            {"id":"41","name":"Review","to":{"name":"In Review"}},
+                            {"id":"11","name":"Start","to":{"name":"In Progress"}},
+                            {"id":"31","name":"Finish","to":{"name":"Done"}}]}"#,
+                    ),
+                ),
+                (
+                    "POST /transitions",
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+                ),
+                (
+                    "POST /comment",
+                    json_response(r#"{"id":"10002","self":"http://x/rest/api/3/comment/10002"}"#),
+                ),
+            ],
+            seen.clone(),
+        );
+        (base, seen)
+    }
+
+    /// UN `App` con RM-9 publicada, APROBADA y lista para que el usuario pulse `m`.
+    ///
+    /// Recorre el camino de verdad —senal `done`, publicacion, un ciclo de polling
+    /// que trae el `APPROVED`— en vez de escribir las marcas a mano: lo que el
+    /// click-path tiene que medir es que la tecla funciona sobre el estado que el
+    /// producto DEJA, no sobre uno fabricado.
+    fn approved_and_ready_to_merge(
+        base: &str,
+        repo: &std::path::Path,
+        gh_name: &str,
+    ) -> ScratchApp {
+        let mut a = published_and_ready_to_poll(base, repo, gh_name);
+        assert!(a.poll_reviews(), "el ciclo de review tiene que correr");
+        assert!(
+            a.store.is_approved("RM-9"),
+            "el montaje tiene que dejar la story APROBADA: {}",
+            a.status
+        );
+        a
+    }
+
+    /// La clave de la story bajo el cursor.
+    ///
+    /// Existe para que un test pueda afirmar SOBRE QUE va a actuar la tecla
+    /// siguiente. Sin ella, un montaje que dejara el cursor en la story equivocada
+    /// haria que el test midiera otra cosa y lo dijera en verde.
+    fn story_key_selected(a: &App) -> String {
+        let Source::Jira(j) = &a.source else {
+            return String::new();
+        };
+        a.selected()
+            .and_then(|(lane, i)| j.board.stories(lane, a.col).get(i).map(|s| s.key.clone()))
+            .unwrap_or_default()
+    }
+
+    /// El tablero que el `App` tiene cargado.
+    ///
+    /// Existe para poder preguntar por UNA story por su clave (con `story_status`,
+    /// que es produccion) en vez de contar tarjetas por columna: el tablero de
+    /// prueba lleva mas de una story, asi que un recuento mide a todas y no dice
+    /// nada de la que interesa.
+    fn jira_board_of(a: &App) -> JiraBoard {
+        match &a.source {
+            Source::Jira(j) => j.board.clone(),
+            Source::Tmux => JiraBoard { lanes: Vec::new() },
+        }
+    }
+
+    /// Cuantas veces se invoco `gh pr merge`. CONTADO por el `gh` de mentira, que
+    /// es lo unico que distingue "no mergeo" de "mergeo una vez" y de "mergeo dos".
+    fn merges(repo: &std::path::Path) -> usize {
+        gh_log(repo)
+            .iter()
+            .filter(|l| l.starts_with("pr merge"))
+            .count()
+    }
+
+    /// Simula la tecla `m` sobre la story seleccionada, ENTERA: abre la
+    /// confirmacion, la acepta y ejecuta.
+    ///
+    /// Reproduce lo que hace `main.rs` —`merge_selected` pone el modo,
+    /// `confirm_merge` deja el pendiente, el bucle lo sirve— en vez de llamar a
+    /// `run_merge` directamente: un test que se saltara la confirmacion mediria un
+    /// camino que el usuario NO puede recorrer, y este es justo el camino cuyo
+    /// unico freno es la confirmacion.
+    ///
+    /// Devuelve si la confirmacion llego a abrirse: los caminos que ni la ofrecen
+    /// —sin aprobacion, ya mergeada— salen por aqui con `false`.
+    fn press_m(a: &mut App) -> bool {
+        a.merge_selected();
+        let Mode::MergeConfirm(m) = std::mem::replace(&mut a.mode, Mode::Board) else {
+            return false;
+        };
+        a.confirm_merge(m);
+        let Some(pending) = a.merge_pending.take() else {
+            return false;
+        };
+        a.run_merge(pending);
+        true
     }
 
     /// Los comentarios que llegaron al servidor, con su cuerpo.
@@ -15381,6 +15890,800 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // No puede afirmar un comentario que no existe.
         assert!(!m.contains("commented"), "{}", m);
         assert!(m.contains("nothing written to Jira"), "{}", m);
+    }
+
+    // ---- EL MERGE (T14) --------------------------------------------------
+
+    #[test]
+    fn pressing_m_on_an_approved_story_merges_it_and_lands_the_card() {
+        // EL CLICK-PATH ENTERO: story publicada -> el revisor aprueba -> EL USUARIO
+        // PULSA `m` -> confirma -> el `gh` de mentira REGISTRA `pr merge` -> la
+        // tarjeta va al estado terminal LEIDO POR API -> la barra lo dice.
+        //
+        // Se recorre por las mismas funciones que `main.rs` llama (ver `press_m`),
+        // no llamando a `run_merge` a pelo: el unico freno de esta operacion es la
+        // confirmacion, y un test que se la saltara mediria un camino que el
+        // usuario no puede recorrer.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_also_merges();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e");
+
+        // SONDA DE CONTROL: antes de la tecla no se ha mergeado NADA.
+        assert_eq!(merges(&repo), 0, "{:?}", gh_log(&repo));
+        assert!(!a.store.is_merged("RM-9"));
+        let comments_before = comments(&seen).len();
+        let transitions_before = transitions_posted(&seen);
+
+        assert!(press_m(&mut a), "la tecla tiene que ofrecer la confirmacion");
+
+        // 1. EL MERGE OCURRIO, y lo prueba el `gh` de mentira: exactamente UNA
+        //    invocacion de `pr merge`, con la rama del registro.
+        assert_eq!(
+            merges(&repo),
+            1,
+            "tiene que haberse mergeado una vez: {:?}",
+            gh_log(&repo)
+        );
+        assert!(
+            gh_log(&repo)
+                .iter()
+                .any(|l| l.starts_with("pr merge") && l.contains("feat/rm-9")),
+            "el merge tiene que caer sobre la rama del registro: {:?}",
+            gh_log(&repo)
+        );
+        // 2. LA TARJETA FUE AL ESTADO TERMINAL, y se sabe POR API: hay un POST de
+        //    transicion mas que antes. Y el destino es el que el servidor OFRECE
+        //    (`Done`), no uno que ckan se invente.
+        assert_eq!(
+            transitions_posted(&seen),
+            transitions_before + 1,
+            "la tarjeta tiene que moverse: {}",
+            a.status
+        );
+        // 3. Y DESAPARECE DEL TABLERO, porque el tablero es de trabajo vivo. Es lo
+        //    que `set_story_status` tenia mal: con la categoria cableada a
+        //    `indeterminate`, `Done` no cae ni en IN PROGRESS ni en WAITING y la
+        //    story VOLVIA A TODO — o sea que mergearla la mandaba al principio del
+        //    tablero.
+        //
+        //    Se busca LA CLAVE en las tres columnas y no se cuentan tarjetas: el
+        //    tablero de prueba lleva una segunda story (`RM-12`) que vive en TODO y
+        //    no tiene nada que ver con esto, asi que un recuento mediria a las dos.
+        assert!(
+            story_status(&jira_board_of(&a), "RM-9").is_none(),
+            "una story mergeada deja de ser trabajo vivo y sale del tablero: {}",
+            a.status
+        );
+        assert_eq!(
+            a.cards_in(0, Col::Waiting),
+            0,
+            "y desde luego no se queda en WAITING: {}",
+            a.status
+        );
+        // SONDA DE CONTROL: la vecina sigue donde estaba. Sin ella, un
+        // `set_story_status` que se llevara el tablero entero por delante pasaria
+        // la asercion de arriba.
+        assert_eq!(
+            a.cards_in(0, Col::Todo),
+            1,
+            "la story vecina no se toca: {}",
+            a.status
+        );
+        // 4. UN SOLO COMENTARIO, y DICE QUE LO MERGEO CKAN. Un 2xx no prueba un
+        //    efecto: lo que se comprueba es el CUERPO que se envio.
+        let new_comments: Vec<String> = comments(&seen).into_iter().skip(comments_before).collect();
+        assert_eq!(
+            new_comments.len(),
+            1,
+            "UN comentario por merge, ni cero ni dos: {:?}",
+            new_comments
+        );
+        assert!(
+            new_comments[0].contains("pull request merged"),
+            "el comentario tiene que decir que se mergeo: {}",
+            new_comments[0]
+        );
+        assert!(
+            !new_comments[0].contains("already"),
+            "esto lo mergeo ckan, no estaba mergeado: {}",
+            new_comments[0]
+        );
+        assert!(new_comments[0].contains("ckan"), "y firmado: {}", new_comments[0]);
+        // 5. LA MARCA LOCAL, en memoria Y EN DISCO: es lo que impide un segundo
+        //    merge, asi que no puede vivir solo en RAM.
+        assert!(a.store.is_merged("RM-9"), "la marca tiene que quedar puesta");
+        let back = Store::load(a.state());
+        assert!(
+            back.is_merged("RM-9"),
+            "la marca del merge tiene que llegar al disco: un estado que decide si \
+             una operacion IRREVERSIBLE se repite no puede vivir en memoria"
+        );
+        // 6. Y LA BARRA LO DICE, dentro de sus columnas.
+        assert!(a.status.contains("merged"), "{}", a.status);
+        assert!(a.status.contains("card moved"), "{}", a.status);
+        assert!(a.status.contains("commented"), "{}", a.status);
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            a.status.chars().count(),
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_conflicting_pull_request_is_never_merged_and_says_why() {
+        // LA SONDA DE CONTROL del test de arriba. Sin ella, aquel no distingue "no
+        // mergeo por conflicto" de "no mergea nunca": un camino que NUNCA invocara
+        // `pr merge` pasaria todas las aserciones negativas de este fichero.
+        //
+        // Se mide CONTANDO en el log del `gh` de mentira, no mirando el desenlace.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-conflict") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_also_merges();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e-conflict");
+        let comments_before = comments(&seen).len();
+        let transitions_before = transitions_posted(&seen);
+
+        assert!(press_m(&mut a), "la confirmacion se ofrece igual");
+
+        // 1. NO SE INVOCO `pr merge`. Esta es la asercion que da sentido al resto.
+        assert_eq!(
+            merges(&repo),
+            0,
+            "un PR con conflictos NO se mergea: {:?}",
+            gh_log(&repo)
+        );
+        // 2. Y EL ESTADO SI SE LEYO: lo que paso es que se decidio con el, no que
+        //    no se preguntara. Sin esto, un `merge_selected` que se rindiera antes
+        //    de hablar con `gh` pasaria la asercion de arriba.
+        assert!(
+            gh_log(&repo).iter().any(|l| l.contains("mergeStateStatus")),
+            "el estado tiene que haberse leido: {:?}",
+            gh_log(&repo)
+        );
+        // 3. NADA EN JIRA y la tarjeta donde estaba: esta en el contrato de
+        //    `MergeError`.
+        assert_eq!(comments(&seen).len(), comments_before, "no se comenta");
+        assert_eq!(transitions_posted(&seen), transitions_before, "no se mueve");
+        assert_eq!(a.cards_in(0, Col::Waiting), 1, "sigue donde estaba");
+        assert!(!a.store.is_merged("RM-9"), "no se marca lo que no ocurrio");
+        // 4. Y LA CAUSA SE DICE, distinguida de las otras tres.
+        assert!(
+            a.status.contains("conflicts with the base branch"),
+            "el rojo tiene que decir la causa: {}",
+            a.status
+        );
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            a.status.chars().count(),
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn pressing_m_twice_merges_exactly_once() {
+        // LA IDEMPOTENCIA, CONTADA por el `gh` de mentira y no deducida. El merge
+        // es la unica operacion que no se deshace, asi que "una sola vez" no es una
+        // optimizacion: es la propiedad.
+        //
+        // # POR QUE ESTE MONTAJE Y NO EL DEL CAMINO FELIZ
+        //
+        // Porque un merge que sale ENTERO manda la tarjeta a un estado TERMINAL, o
+        // sea FUERA del tablero, y entonces el usuario ya no puede seleccionarla:
+        // la segunda `m` caeria sobre otra story y el test mediria otra cosa.
+        //
+        // El escenario que deja la tarjeta seleccionable es el de PRODUCCION que
+        // hace falta cubrir, y no una rareza: **el merge ocurre y la transicion de
+        // Jira NO**. Pasa en cuanto el workflow del proyecto no ofrece ningun
+        // estado terminal desde donde esta la tarjeta —el caso MEDIDO de RM con
+        // `DEV_STATES`, aplicado a `DONE_STATES`— o si Jira no contesta. Ahi el PR
+        // ESTA MERGEADO, la marca esta en disco, y la tarjeta se queda en WAITING:
+        // exactamente a un `m` de distancia, con el usuario mirandola. Es el unico
+        // sitio donde un segundo merge podria dispararse de verdad.
+        //
+        // El Jira que lo produce es `a_jira_that_reviews`, que NO ofrece `Done`:
+        // los estados terminales no estan en su lista de transiciones.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-twice") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e");
+        let comments_before = comments(&seen).len();
+
+        assert!(press_m(&mut a), "la primera tecla mergea");
+        assert_eq!(merges(&repo), 1, "{:?}", gh_log(&repo));
+        let comments_after_first = comments(&seen).len();
+        let transitions_after_first = transitions_posted(&seen);
+        assert_eq!(
+            comments_after_first,
+            comments_before + 1,
+            "un comentario tras el primer merge"
+        );
+        // La condicion del montaje, dicha: el merge ocurrio y la tarjeta NO se
+        // movio, asi que sigue en el tablero. Sin esto, un cambio que hiciera
+        // desaparecer la tarjeta dejaria este test midiendo a la vecina y en verde.
+        assert!(
+            a.status.contains("no done state"),
+            "el montaje tiene que ser el del workflow sin estado terminal: {}",
+            a.status
+        );
+        assert_eq!(
+            story_key_selected(&a),
+            "RM-9",
+            "y la tarjeta tiene que seguir seleccionada: {}",
+            a.status
+        );
+
+        // LA SEGUNDA TECLA, sobre LA MISMA STORY.
+        assert!(
+            !press_m(&mut a),
+            "la segunda `m` no puede ni ofrecer la confirmacion: {}",
+            a.status
+        );
+        assert_eq!(
+            merges(&repo),
+            1,
+            "UN SOLO merge por mucho que se pulse: {:?}",
+            gh_log(&repo)
+        );
+        // Y NADA NUEVO EN JIRA: ni un segundo comentario ni una segunda
+        // transicion. Un historial con la misma linea dos veces es como se vuelve
+        // inservible una tarjeta.
+        assert_eq!(
+            comments(&seen).len(),
+            comments_after_first,
+            "ni un comentario de mas: {:?}",
+            comments(&seen)
+        );
+        assert_eq!(
+            transitions_posted(&seen),
+            transitions_after_first,
+            "ni una transicion de mas"
+        );
+        // Y SE DICE. Un descarte silencioso dejaria al usuario pulsando `m` sin
+        // enterarse de por que no pasa nada.
+        assert!(
+            a.status.contains("already merged"),
+            "la segunda tecla tiene que decir por que no hace nada: {}",
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_cursor_does_not_get_lost_when_the_card_leaves_the_board() {
+        // EL DEFECTO QUE EL MERGE DESTAPA, y que `land_card` no cubria: hasta ahora
+        // TODOS los destinos eran de trabajo vivo, asi que "sigue a la tarjeta"
+        // siempre encontraba a donde ir. El estado terminal es el primero que hace
+        // DESAPARECER la tarjeta, y ahi `select_story` no la encuentra y el cursor
+        // se queda sobre una fila que ya no existe.
+        //
+        // MEDIDO por el camino del usuario antes de reordenar `clamp`: tras
+        // mergear, la tecla siguiente contestaba `no story selected` — o sea que el
+        // usuario perdia el cursor justo despues de la operacion mas cara del
+        // proyecto.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-cursor") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_also_merges();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e");
+        assert!(press_m(&mut a), "{}", a.status);
+        // La tarjeta se fue del tablero: es la condicion que hace falta para que
+        // esto mida algo.
+        assert!(
+            story_status(&jira_board_of(&a), "RM-9").is_none(),
+            "el montaje tiene que dejar la tarjeta fuera del tablero: {}",
+            a.status
+        );
+        // Y EL CURSOR APUNTA A ALGO QUE EXISTE. Se comprueba por el EFECTO —una
+        // tecla que actua sobre la seleccion— y no leyendo `self.row`: lo que el
+        // usuario nota es que la tecla siguiente le contesta.
+        a.merge_selected();
+        assert!(
+            !a.status.contains("no story selected"),
+            "el cursor se quedo en un hueco: {}",
+            a.status
+        );
+        // Y es la story VECINA, que es la unica que queda: se nombra para que el
+        // test falle diciendo QUE paso y no solo que algo cambio.
+        assert!(
+            a.status.starts_with("RM-12"),
+            "el cursor tiene que caer en la story que queda: {}",
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_pull_request_someone_else_merged_lands_the_card_without_claiming_the_merge() {
+        // `state: MERGED` -> NO se invoca `pr merge`, la tarjeta va al estado
+        // terminal IGUAL, y EL MENSAJE DICE QUE YA ESTABA MERGEADO.
+        //
+        // Es la decision de producto de T14: decir "merged" cuando lo mergeo otro
+        // AFIRMARIA ALGO QUE NO OCURRIO, que es el defecto que este proyecto lleva
+        // media docena de rondas persiguiendo.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-already") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_also_merges();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e-already");
+        let comments_before = comments(&seen).len();
+        let transitions_before = transitions_posted(&seen);
+
+        assert!(press_m(&mut a), "la confirmacion se ofrece");
+
+        // 1. NO SE VOLVIO A MERGEAR: lo que ya ocurrio no se repite.
+        assert_eq!(
+            merges(&repo),
+            0,
+            "un PR ya mergeado NO se vuelve a mergear: {:?}",
+            gh_log(&repo)
+        );
+        // 2. PERO LA TARJETA SI SE MOVIO: el trabajo esta entregado, lo mergeara
+        //    quien lo mergeara.
+        assert_eq!(
+            transitions_posted(&seen),
+            transitions_before + 1,
+            "la tarjeta va al estado terminal igual: {}",
+            a.status
+        );
+        assert_eq!(a.cards_in(0, Col::Waiting), 0, "{}", a.status);
+        // 3. Y EL COMENTARIO NO SE ATRIBUYE EL MERGE.
+        let new_comments: Vec<String> = comments(&seen).into_iter().skip(comments_before).collect();
+        assert_eq!(new_comments.len(), 1, "{:?}", new_comments);
+        assert!(
+            new_comments[0].contains("was already merged"),
+            "el comentario no puede atribuirse un merge ajeno: {}",
+            new_comments[0]
+        );
+        // 4. NI LA BARRA.
+        assert!(
+            a.status.contains("was already merged"),
+            "el aviso tiene que decir que ckan no lo mergeo: {}",
+            a.status
+        );
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            a.status.chars().count(),
+            a.status
+        );
+        // Y la marca queda puesta igual: el PR esta mergeado, lo haya hecho quien
+        // lo haya hecho, asi que un `m` mas no tiene nada que hacer.
+        assert!(a.store.is_merged("RM-9"));
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_pull_request_closed_without_merging_moves_nothing() {
+        // `state: CLOSED` -> NI merge NI movimiento, y se avisa.
+        //
+        // Es lo que distingue `state` de `mergeable`: un PR cerrado sin mergear
+        // tampoco es mergeable, pero su desenlace es OTRO. Llevar la tarjeta a un
+        // estado terminal afirmaria que el trabajo se entrego cuando se descarto.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-closed") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_also_merges();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e-closed");
+        let comments_before = comments(&seen).len();
+        let transitions_before = transitions_posted(&seen);
+
+        assert!(press_m(&mut a), "la confirmacion se ofrece");
+
+        assert_eq!(merges(&repo), 0, "no se mergea: {:?}", gh_log(&repo));
+        assert_eq!(
+            transitions_posted(&seen),
+            transitions_before,
+            "NI SE MUEVE: el trabajo se descarto, no se entrego"
+        );
+        assert_eq!(comments(&seen).len(), comments_before, "ni se comenta");
+        assert_eq!(a.cards_in(0, Col::Waiting), 1, "sigue donde estaba");
+        assert!(!a.store.is_merged("RM-9"), "no se marca lo que no ocurrio");
+        // Y SE AVISA, con la causa que lo distingue de "todavia no se puede".
+        assert!(
+            a.status.contains("closed without merging"),
+            "el aviso tiene que decir que el PR se cerro: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("card NOT moved"),
+            "y que la tarjeta no se movio, o el usuario la espera: {}",
+            a.status
+        );
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            a.status.chars().count(),
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_merge_cut_off_halfway_says_it_may_have_happened_and_offers_no_blind_retry() {
+        // EL CASO AMBIGUO, EJECUTADO POR EL CAMINO DEL USUARIO: `gh pr merge` se
+        // cuelga y vence el tope.
+        //
+        // El merge PUEDE haber ocurrido, asi que el mensaje no puede afirmar que no
+        // — y NO puede ofrecer reintentar a ciegas, porque un segundo `m` sobre un
+        // merge que ya paso es exactamente lo que no se hace con una operacion
+        // irreversible.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-hangs") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_also_merges();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e-hangs");
+        // EL TOPE BAJADO: lo que se mide es el DESENLACE del corte, no esperar los
+        // 60 s de verdad. Un test que tardara un minuto no se ejecuta.
+        let Source::Jira(j) = &mut a.source else {
+            unreachable!("el montaje es de Jira")
+        };
+        j.gh = crate::github::Gh::at(fake_gh_script("gh-merge-e2e-hangs"))
+            .with_timeout(Duration::from_millis(300));
+        let comments_before = comments(&seen).len();
+        let transitions_before = transitions_posted(&seen);
+
+        let t0 = Instant::now();
+        assert!(press_m(&mut a), "la confirmacion se ofrece");
+        // El tope corta DE VERDAD: sin esto el test podria estar pasando por haber
+        // esperado los 30 s del `sleep`, que es un test que CUELGA con otro nombre.
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "el tope no corto: {:?}",
+            t0.elapsed()
+        );
+
+        // 1. SE INTENTO: el log lo prueba. Sin esta asercion, un camino que no
+        //    llamara a `pr merge` daria el mismo desenlace observable.
+        assert_eq!(
+            merges(&repo),
+            1,
+            "el merge se INTENTO: {:?}",
+            gh_log(&repo)
+        );
+        // 2. NADA EN JIRA: no se sabe si ocurrio, asi que no se afirma en la
+        //    tarjeta. Una linea que dijera "merged" sobre un merge que no consta es
+        //    peor que no escribir nada.
+        assert_eq!(comments(&seen).len(), comments_before, "no se comenta");
+        assert_eq!(transitions_posted(&seen), transitions_before, "no se mueve");
+        // 3. EL MENSAJE DICE QUE PUEDE HABER OCURRIDO...
+        assert!(
+            a.status.contains("MERGE UNCONFIRMED"),
+            "el aviso no puede afirmar ninguna de las dos cosas: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("check GitHub"),
+            "y tiene que mandar a mirarlo: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("the merge may have gone through anyway"),
+            "el usuario tiene que enterarse de que el merge PUDO ocurrir: {}",
+            a.status
+        );
+        // 4. ...Y NO OFRECE REINTENTAR A CIEGAS.
+        assert!(
+            !a.status.contains("try again"),
+            "un segundo `m` a ciegas podria mergear dos veces: {}",
+            a.status
+        );
+        // Y lo accionable CABE en la barra: lo que va detras es el error de `gh`,
+        // que es el campo libre y se corta por diseno.
+        let visible: String = a.status.chars().take(STATUS_COLS).collect();
+        assert!(
+            visible.contains("check GitHub"),
+            "lo accionable cae fuera de las {} columnas: {}",
+            STATUS_COLS,
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn m_is_never_offered_on_a_story_that_has_no_verdict() {
+        // La primera puerta de `merge_selected`, y su SONDA DE CONTROL: la MISMA
+        // story, con y sin aprobacion.
+        //
+        // Sin ella, un `merge_selected` que no ofreciera nunca la confirmacion
+        // pasaria la mitad negativa — y con ella se comprueba ademas que lo que
+        // decide es la aprobacion y no otra cosa.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-unapproved") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_also_merges();
+        // Publicada pero SIN pasar por el ciclo de review: no hay veredicto.
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-merge-e2e");
+        assert!(!a.store.is_approved("RM-9"), "el montaje no aprueba nada");
+
+        assert!(
+            !press_m(&mut a),
+            "sin veredicto no se ofrece la confirmacion: {}",
+            a.status
+        );
+        assert_eq!(merges(&repo), 0, "y no se mergea nada: {:?}", gh_log(&repo));
+        // Y SE DICE POR QUE. Un descarte silencioso dejaria al usuario pulsando
+        // sin enterarse.
+        assert!(
+            a.status.contains("not approved yet"),
+            "la tecla tiene que decir que falta: {}",
+            a.status
+        );
+        assert!(
+            a.status.chars().count() <= STATUS_COLS,
+            "{} columnas: {}",
+            a.status.chars().count(),
+            a.status
+        );
+
+        // LA SONDA: la misma story, ya aprobada, SI la ofrece.
+        assert!(a.poll_reviews(), "el ciclo trae el veredicto");
+        assert!(a.store.is_approved("RM-9"), "{}", a.status);
+        a.merge_selected();
+        assert!(
+            matches!(a.mode, Mode::MergeConfirm(_)),
+            "con veredicto SI se ofrece: {}",
+            a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn every_merge_message_fits_the_status_bar_with_a_long_key() {
+        // Los SEIS desenlaces del camino `Ok` —tres del merge propio y los mismos
+        // tres con `was already merged`— con la clave larga. Los de error se miden
+        // en `orchestrator::every_merge_error_says_its_cause_and_fits_the_status_bar`.
+        //
+        // El nombre del estado es el CAMPO LIBRE y va al final, asi que se mide la
+        // cabecera: lo que no puede cortarse es el veredicto.
+        let landed = |to: Option<&str>, no_done: bool, rejected: bool, why: Option<&str>| {
+            orchestrator::Landed {
+                moved_to: to.map(|s| s.to_string()),
+                move_failed: to.is_none().then(|| "x".to_string()),
+                no_done_state: no_done,
+                comment_failed: why.map(|s| s.to_string()),
+                comment_rejected: rejected,
+            }
+        };
+        let cases = [
+            landed(Some("Done"), false, false, None),
+            landed(None, true, false, None),
+            landed(None, false, false, None),
+            landed(Some("Done"), false, true, Some("x")),
+            landed(None, true, true, Some("x")),
+            landed(None, false, true, Some("x")),
+        ];
+        for already in [false, true] {
+            for l in &cases {
+                let m = merged_summary("PROJECT-1234", l, already);
+                let head = m.rsplit_once(" · ").map(|(h, _)| h).unwrap_or(&m);
+                assert!(
+                    head.chars().count() <= STATUS_COLS,
+                    "{} columnas para {}: {}",
+                    head.chars().count(),
+                    STATUS_COLS,
+                    m
+                );
+                // Y LO QUE DISTINGUE LOS DOS SE VE, siempre, en las dos versiones:
+                // es la unica diferencia entre afirmar lo que ckan hizo y afirmar
+                // lo que hizo otro.
+                let visible: String = m.chars().take(STATUS_COLS).collect();
+                if already {
+                    assert!(
+                        visible.contains("was already merged"),
+                        "se pierde la unica clausula que dice que no lo hizo ckan: {}",
+                        m
+                    );
+                } else {
+                    assert!(visible.contains("merged"), "{}", m);
+                    assert!(
+                        !visible.contains("already"),
+                        "esto lo mergeo ckan: {}",
+                        m
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_merge_mark_is_written_before_jira_is_touched() {
+        // EL ORDEN LOCAL-PRIMERO, medido por su EFECTO y no leyendo el codigo.
+        //
+        // La marca del merge tiene que estar en DISCO antes de que ckan hable con
+        // Jira. Si estuviera detras, un Jira que no contesta dejaria el Pull
+        // Request MERGEADO y sin ningun rastro local — o sea la story a un `m` de
+        // que alguien pidiera un SEGUNDO merge, que es lo unico que este proyecto
+        // no puede permitirse.
+        //
+        // Se provoca con un Jira que NO RESPONDE A NADA (un puerto muerto): ni el
+        // comentario ni la transicion llegan, y la marca tiene que estar puesta
+        // igual. Con la marca detras de las dos, este test se pone rojo.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-local-first") else {
+            return;
+        };
+        // El `App` se monta contra un Jira que SI contesta —hace falta para llegar
+        // a tener la story aprobada— y se le cambia el cliente justo antes de
+        // mergear: asi lo que falla es la mitad que se quiere medir y no el
+        // montaje.
+        let (base, _seen) = a_jira_that_also_merges();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e");
+        // Un puerto cerrado: `127.0.0.1:1` no escucha nadie. Es un fallo de
+        // TRANSPORTE, que es el caso real —Jira caido, red cortada— y no un 4xx.
+        let Source::Jira(j) = &mut a.source else {
+            unreachable!("el montaje es de Jira")
+        };
+        j.client = crate::jira::JiraClient::new(&crate::config::JiraConfig {
+            url: "http://127.0.0.1:1".into(),
+            email: "x@example.com".into(),
+            token: crate::config::Secret::new("t"),
+        });
+
+        assert!(press_m(&mut a), "{}", a.status);
+
+        // 1. EL MERGE OCURRIO: es la condicion que hace falta para que esto mida
+        //    algo. Sin ella, un camino que no mergeara pasaria el resto.
+        assert_eq!(merges(&repo), 1, "{:?}", gh_log(&repo));
+        // 2. Y JIRA NO SE ENTERO: ni comentario ni transicion.
+        assert!(
+            a.status.contains("NOT commented"),
+            "el montaje tiene que dejar a Jira sin contestar: {}",
+            a.status
+        );
+        // 3. LA MARCA ESTA EN DISCO IGUAL, pese a que Jira no contesto. Es la
+        //    consecuencia que importa: la marca no depende de que la parte remota
+        //    salga bien.
+        let back = Store::load(a.state());
+        assert!(
+            back.is_merged("RM-9"),
+            "la marca tiene que sobrevivir a un Jira caido: sin ella, el PR queda \
+             mergeado y la story a un `m` de un SEGUNDO merge. Barra: {}",
+            a.status
+        );
+        // 4. Y ESO BASTA para que un segundo `m` no mergee, que es para lo que la
+        //    marca existe. Se mide por el EFECTO: la tarjeta sigue en el tablero
+        //    —Jira no la movio— asi que se puede volver a seleccionar.
+        assert_eq!(
+            story_key_selected(&a),
+            "RM-9",
+            "la tarjeta no se movio, asi que sigue seleccionable: {}",
+            a.status
+        );
+        assert!(!press_m(&mut a), "{}", a.status);
+        assert_eq!(
+            merges(&repo),
+            1,
+            "UN SOLO merge aunque Jira se cayera: {:?}",
+            gh_log(&repo)
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_plain_board_never_merges_anything() {
+        // `ckan` A SECAS TIENE QUE SEGUIR IDENTICO: cero invocaciones a `gh`. El
+        // tablero de sesiones no sabe de Jira ni de Pull Requests, y una tecla
+        // nueva no puede haberle abierto un camino a la red.
+        //
+        // Se mide con un `gh` de mentira QUE REGISTRA en un directorio propio: si
+        // algo lo invocara, el log existiria. Un `Gh::unusable()` mediria que la
+        // llamada FALLA, no que no se hace.
+        let Some((repo, _bare)) = scratch_repo_with_remote("plain-board") else {
+            return;
+        };
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        a.tmux_answered = true;
+
+        // La tecla, por el camino del usuario. En el tablero de tmux `m` NI
+        // SIQUIERA esta atada (ver `on_tmux_board_key`), asi que esto ejercita la
+        // segunda linea de defensa: que la accion se niegue si alguien la llamara.
+        a.merge_selected();
+        assert!(
+            !matches!(a.mode, Mode::MergeConfirm(_)),
+            "el tablero de sesiones no puede ofrecer un merge: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("needs the Jira board"),
+            "y tiene que decir por que, con el flag literal: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("--jira"),
+            "el flag que lo arregla tiene que nombrarse: {}",
+            a.status
+        );
+        // NI UNA INVOCACION A `gh`: el log del `gh` de mentira ni existe, porque
+        // este camino no lanza procesos.
+        assert!(
+            gh_log(&repo).is_empty(),
+            "`ckan` a secas no puede hablar con GitHub: {:?}",
+            gh_log(&repo)
+        );
+        // Y el ciclo de polling tampoco: sin `Source::Jira` no hay stories
+        // publicadas que mirar.
+        for _ in 0..3 {
+            a.poll_reviews();
+        }
+        assert!(
+            gh_log(&repo).is_empty(),
+            "ni el polling: {:?}",
+            gh_log(&repo)
+        );
+        assert!(
+            a.store.merged.is_empty(),
+            "ni marca nada: {:?}",
+            a.store.merged
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn the_merge_never_touches_the_review_cycle_budget() {
+        // EL PRESUPUESTO DEL CICLO NO SE TOCA, y esto lo ata: el merge lo dispara
+        // la TECLA y no el polling, asi que no corre dentro del bucle
+        // presupuestado y la cota `REVIEW_BUDGET + peor caso = REVIEW_POLL` sigue
+        // valiendo tal cual.
+        //
+        // Se mide CONTANDO las lecturas del ciclo antes y despues de mergear: si
+        // `poll_reviews` hubiera empezado a mergear por su cuenta —que es la T14c
+        // DESCARTADA— este numero cambiaria.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-budget") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_also_merges();
+        let mut a = approved_and_ready_to_merge(&base, &repo, "gh-merge-e2e");
+
+        // CICLOS DE POLLING SOBRE UNA STORY APROBADA, SIN TOCAR `m`: ninguno puede
+        // mergear. Esta es la decision de producto —el disparo automatico se
+        // rechazo por unanimidad— y sin este test nada la mantiene.
+        for _ in 0..3 {
+            a.poll_reviews();
+        }
+        assert_eq!(
+            merges(&repo),
+            0,
+            "EL POLLING NO MERGEA: es la decision del comite, y aqui es donde se \
+             mantiene. Log: {:?}",
+            gh_log(&repo)
+        );
+        assert!(!a.store.is_merged("RM-9"), "ni marca lo que no hizo");
+
+        // Y LA SONDA: la tecla SI mergea. Sin ella, un producto que no mergeara
+        // nunca pasaria la asercion de arriba.
+        assert!(press_m(&mut a), "{}", a.status);
+        assert_eq!(merges(&repo), 1, "{:?}", gh_log(&repo));
+
+        // La cota del ciclo sigue siendo la de siempre, con los mismos operandos:
+        // el merge no anadio ningun tope en serie DENTRO del bucle.
+        let per_story = crate::github::reviews_timeout()
+            + crate::worktree::usable_timeout()
+            + crate::jira::POLL_WRITE_BUDGET;
+        assert_eq!(
+            REVIEW_BUDGET + per_story,
+            REVIEW_POLL,
+            "la cota del ciclo tiene que seguir JUSTA: si el merge hubiera entrado \
+             en el bucle, habria que volver a repartirla"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
 }
 

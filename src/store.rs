@@ -168,6 +168,29 @@ pub struct Store {
     /// revisar) tiene que poder existir sin inventarse un tercer valor.
     #[serde(default)]
     pub approved: Vec<String>,
+    /// Stories cuyo Pull Request YA ESTA MERGEADO.
+    ///
+    /// # ESTA MARCA ES LO QUE HACE EL MERGE IDEMPOTENTE
+    ///
+    /// Las otras tres marcas de review son informativas: si se perdieran, el ciclo
+    /// siguiente las volveria a poner. Esta no. El merge es la primera escritura
+    /// IRREVERSIBLE del proyecto y esta marca es lo que impide que un segundo `m`
+    /// vuelva a pedirlo — se escribe ANTES de hablar con Jira (orden
+    /// LOCAL-PRIMERO), asi que sobrevive a que Jira no conteste.
+    ///
+    /// Y NO es la unica defensa, a proposito: `merge_story` lee el `state` del PR
+    /// antes de mergear, asi que un PR ya mergeado tampoco se vuelve a mergear
+    /// aunque la marca se hubiera perdido. La marca ahorra la lectura y —lo que
+    /// importa— hace que el tablero lo diga sin preguntar a nadie.
+    ///
+    /// Va por `story_key` como las demas marcas de review y por el mismo motivo: la
+    /// noticia es de la tarjeta, y el pane de una story publicada suele estar
+    /// cerrado mucho antes de que llegue el merge.
+    ///
+    /// La retirada la decide `set_published`, via `clear_reviews`: republicar
+    /// escribe un Pull Request NUEVO, y lo que esta marca afirma es del anterior.
+    #[serde(default)]
+    pub merged: Vec<String>,
     /// Stories cuyo polling de reviews se PARO porque su worktree ya no existe.
     ///
     /// Es un estado PERMANENTE y por eso llega al disco, al reves que un fallo de
@@ -412,6 +435,7 @@ impl Default for Store {
             reviews: HashMap::new(),
             changes_requested: Vec::new(),
             approved: Vec::new(),
+            merged: Vec::new(),
             polling_stopped: Vec::new(),
             // Por el principio: es lo que hacia antes de persistirse, y sigue
             // siendo lo correcto para un board que nunca ha corrido un ciclo.
@@ -531,9 +555,9 @@ impl Store {
     /// sesiones, y esta poda borraria del disco las notas de todos los panes:
     /// para ese caso esta `save_without_pruning`.
     ///
-    /// `published`, `reviews`, `changes_requested` y `approved` NO se podan aqui,
-    /// y no es un olvido: van por `story_key` y no por `pane_id`, asi que una
-    /// lista de panes no dice nada de ellas. Podarlas contra los panes borraria
+    /// `published`, `reviews`, `changes_requested`, `approved`, `merged` y
+    /// `polling_stopped` NO se podan aqui, y no es un olvido: van por `story_key` y
+    /// no por `pane_id`, asi que una lista de panes no dice nada de ellas. Podarlas contra los panes borraria
     /// justo el caso que existen para cubrir —la story publicada cuya sesion ya se
     /// cerro—, que es ademas el mas frecuente. Se retiran una a una con
     /// `clear_published` y `clear_reviews`, cuando el usuario vuelve a poner esa
@@ -767,6 +791,16 @@ impl Store {
         // `DISMISSED`, que solo retira lo que la tarjeta afirma del Pull Request.
         // Un review descartado no devuelve un worktree borrado.
         self.polling_stopped.retain(|k| k != story_key);
+        // LA MARCA DEL MERGE TAMBIEN, y por el mismo criterio: lo que afirma es
+        // del Pull Request ANTERIOR, y quien llama a esto (`set_published`) acaba
+        // de registrar uno nuevo. Dejarla puesta pintaria `⇧ merged` sobre un PR
+        // recien abierto y —peor— haria que `m` sobre esa story se creyera ya
+        // hecha.
+        //
+        // Y NO va en `clear_review_marks`: un `DISMISSED` retira el veredicto de un
+        // review, y un review descartado no des-mergea nada. Esa es exactamente la
+        // frontera entre las dos funciones.
+        self.merged.retain(|k| k != story_key);
     }
 
     /// Retira las dos marcas VISIBLES del review —cambios pedidos y aprobada— sin
@@ -788,6 +822,30 @@ impl Store {
     pub fn clear_review_marks(&mut self, story_key: &str) {
         self.changes_requested.retain(|k| k != story_key);
         self.approved.retain(|k| k != story_key);
+    }
+
+    /// Si el Pull Request de esa story YA ESTA MERGEADO.
+    pub fn is_merged(&self, story_key: &str) -> bool {
+        self.merged.iter().any(|k| k == story_key)
+    }
+
+    /// Anota que el Pull Request de esa story ya esta mergeado, y dice SI ES
+    /// NUEVO.
+    ///
+    /// Devuelve `false` cuando ya estaba anotado, igual que `stop_polling`, y aqui
+    /// no es solo para no repetir un aviso: ES EL GUARDA DE LA IDEMPOTENCIA. Quien
+    /// llama lo mira ANTES de invocar `pr merge`, asi que un segundo `m` sobre la
+    /// misma story no llega a lanzar el proceso.
+    ///
+    /// Anotar y preguntar son LA MISMA LLAMADA a proposito: con un `is_merged` y un
+    /// `set_merged` sueltos, olvidarse de comprobar antes de escribir compilaria —y
+    /// lo que se dispararia por ese olvido es la unica operacion que no se deshace.
+    pub fn set_merged(&mut self, story_key: &str) -> bool {
+        if self.is_merged(story_key) {
+            return false;
+        }
+        self.merged.push(story_key.to_string());
+        true
     }
 
     /// Si el polling de esa story esta PARADO porque su worktree desaparecio.
@@ -1598,6 +1656,82 @@ mod tests {
         assert!(!s.wants_changes("RM-9"));
         assert_eq!(s.last_review("VT-3"), Some("r9"), "la vecina no se toca");
         assert!(s.is_approved("VT-3"), "la vecina no se toca");
+    }
+
+    #[test]
+    fn republishing_takes_the_merge_mark_with_the_rest() {
+        // LA MARCA DEL MERGE ES DEL PULL REQUEST ANTERIOR, y republicar abre uno
+        // NUEVO. Dejarla puesta haria dos cosas malas a la vez: pintar `⇧ merged`
+        // sobre un PR recien abierto, y —peor— hacer que `m` sobre esa story se
+        // creyera ya hecha, o sea DESARMAR el merge del PR nuevo para siempre.
+        //
+        // Se ejercita por `set_published`, que es el camino de produccion que llama
+        // a `clear_reviews`: atar solo la funcion auxiliar no ata su uso.
+        let mut s = Store::default();
+        s.set_published("RM-9", "/wt/rm-9", "feat/rm-9");
+        s.set_last_review("RM-9", "r1");
+        s.set_approved("RM-9");
+        assert!(s.set_merged("RM-9"), "la primera marca es nueva");
+        // Otra story, para comprobar que solo se toca la suya.
+        s.set_published("VT-3", "/wt/vt-3", "feat/vt-3");
+        assert!(s.set_merged("VT-3"));
+
+        // REPUBLICAR: el hecho que hace que la marca deje de ser cierta.
+        s.set_published("RM-9", "/wt/rm-9", "feat/rm-9");
+        assert!(
+            !s.is_merged("RM-9"),
+            "la marca del merge habla del PR anterior: {:?}",
+            s.merged
+        );
+        assert!(s.is_merged("VT-3"), "la vecina no se toca: {:?}", s.merged);
+        // Y las demas marcas se fueron con ella, que es lo que `clear_reviews`
+        // garantiza como una sola cosa.
+        assert_eq!(s.last_review("RM-9"), None);
+        assert!(!s.is_approved("RM-9"));
+    }
+
+    #[test]
+    fn marking_a_merge_twice_says_the_second_time_that_it_was_not_new() {
+        // ES EL GUARDA DE LA IDEMPOTENCIA, no un detalle de aviso: quien llama lo
+        // mira ANTES de invocar `pr merge`, asi que un `set_merged` que devolviera
+        // siempre `true` dejaria pasar un SEGUNDO merge sobre el mismo Pull
+        // Request — la unica operacion del proyecto que no se deshace.
+        let mut s = Store::default();
+        assert!(s.set_merged("RM-9"), "la primera vez es nueva");
+        assert!(!s.set_merged("RM-9"), "la segunda YA NO, y por eso corta");
+        assert_eq!(s.merged.len(), 1, "sin duplicar: {:?}", s.merged);
+        // Y la sonda por el otro lado: otra story SI es nueva. Sin ella, un
+        // `set_merged` que devolviera siempre `false` pasaria la asercion de
+        // arriba y no se podria mergear nada nunca.
+        assert!(s.set_merged("VT-3"), "otra story si es nueva");
+        assert!(s.is_merged("RM-9") && s.is_merged("VT-3"));
+    }
+
+    #[test]
+    fn the_merge_mark_survives_a_round_trip_to_disk() {
+        // Un estado que decide si una operacion IRREVERSIBLE se vuelve a disparar
+        // TIENE que llegar al disco: sin esto, reabrir ckan dejaria la story a un
+        // `m` de un segundo merge.
+        let scratch = crate::testtmp::Scratch::new("store-merged");
+        let state = StateDir::at(scratch.path());
+        let mut s = Store::default();
+        s.set_merged("RM-9");
+        s.save_without_pruning(&state);
+        let back = Store::load(&state);
+        assert!(
+            back.is_merged("RM-9"),
+            "la marca del merge tiene que sobrevivir al reinicio: {:?}",
+            back.merged
+        );
+        // Y NO se poda contra los panes: va por clave de story, y el pane de una
+        // story mergeada esta cerrado casi por definicion. Podarla ahi borraria
+        // justo el caso que existe para cubrir.
+        let mut s = back;
+        s.save(&state, &[]);
+        assert!(
+            Store::load(&state).is_merged("RM-9"),
+            "una lista de panes no dice nada de una marca por clave de story"
+        );
     }
 
     #[test]

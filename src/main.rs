@@ -364,6 +364,18 @@ fn run<B: Backend>(
             last = Instant::now();
         }
 
+        // El merge bloquea por lo mismo que los dos de arriba —dos invocaciones de
+        // `gh` por red y hasta tres peticiones a Jira— y con mas motivo para
+        // pintar antes: es la operacion que no se deshace, asi que el usuario
+        // acaba de aceptar algo y necesita ver que esta ocurriendo. Se dibuja aqui,
+        // con el `merging …` que puso la confirmacion ya en el estado y ANTES de
+        // ejecutar.
+        if let Some(m) = app.merge_pending.take() {
+            term.draw(|f| ui::draw(f, &app))?;
+            app.run_merge(m);
+            last = Instant::now();
+        }
+
         if last.elapsed() >= REFRESH {
             app.refresh();
             last = Instant::now();
@@ -554,6 +566,22 @@ fn on_key(app: &mut App, k: KeyEvent) {
             }
         },
 
+        // Por defecto NO, igual que el arranque, y con MAS motivo: esto mergea un
+        // Pull Request, que es la unica cosa que ckan hace y no se puede deshacer.
+        //
+        // Confirma LA MISMA TECLA que lo abrio (`m`) y no una `y`, y es
+        // deliberado: una `y` es la que se pulsa por inercia viniendo del cuadro
+        // de arranque, mientras que repetir `m` es un gesto de esta operacion y de
+        // ninguna otra. Es la tecla que el propio cuadro nombra, y existe en
+        // `on_jira_board_key`.
+        Mode::MergeConfirm(m) => match k.code {
+            KeyCode::Char('m') | KeyCode::Char('M') => app.confirm_merge(m),
+            _ => {
+                app.mode = Mode::Board;
+                app.status = "merge cancelled — nothing was merged".into();
+            }
+        },
+
         Mode::Help => {
             if matches!(k.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')) {
                 app.mode = Mode::Board;
@@ -601,6 +629,15 @@ fn on_jira_board_key(app: &mut App, k: KeyEvent) {
         // toca Jira y se apaga con la misma tecla. La confirmacion se guarda para
         // lo irreversible.
         KeyCode::Char('c') => app.toggle_continuous(),
+        // `m` de merge, y la tecla ESTABA LIBRE: las ocupadas son
+        // `? J K R Y c d e h j k l n q r s y`. Minuscula porque las minusculas
+        // actuan sobre la story seleccionada, que es la convencion de este
+        // tablero.
+        //
+        // CON CONFIRMACION, como `s` y al reves que `c`: esto MERGEA UN PULL
+        // REQUEST, que es lo unico que ckan hace y no se deshace. Aqui solo se
+        // PREPARA; nada se mergea hasta confirmar.
+        KeyCode::Char('m') => app.merge_selected(),
         _ => {}
     }
 }

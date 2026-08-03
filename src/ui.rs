@@ -1,6 +1,6 @@
 //! Dibujado del tablero.
 
-use crate::app::{App, Col, Mode, Source, Start, StoryPane};
+use crate::app::{App, Col, Merge, Mode, Source, Start, StoryPane};
 use crate::store::{fmt_dur, now, N_LANES};
 use crate::tmux::State;
 use ratatui::prelude::*;
@@ -121,6 +121,26 @@ const CHANGES_MARK: &str = "⚑ review changes";
 /// estrecha.
 const APPROVED_MARK: &str = "⇧ approved";
 
+/// Marca de una story cuyo Pull Request YA ESTA MERGEADO.
+///
+/// FAMILIA `⇧` y NO `⚑`, y es la misma distincion que separa a `⇧ approved` de
+/// `⚑ review changes`: el `⚑` significa "algo espera por ti", y un PR mergeado NO
+/// PIDE NADA AL USUARIO. Ponerle el `⚑` haria que la unica noticia buena del ciclo
+/// se leyera como una tarea pendiente.
+///
+/// Comparte simbolo con `⇧ PR open` y `⇧ approved` porque es la misma noticia dos
+/// pasos mas adelante —el Pull Request— y SUSTITUYE a las dos cuando llega.
+///
+/// Dice "merged" y nada mas: es lo unico que consta. NO dice "done" ni "shipped",
+/// que hablarian de la tarjeta —que puede no haberse movido, si el workflow no
+/// ofrece estado terminal— ni de un despliegue que ckan no ha visto.
+///
+/// MEDIDO: 8 columnas, 10 con el `⟳ ` de continuous delante. Cabe de sobra en las
+/// 23 de la seccion mas estrecha, y no cambia el peor caso —que sigue siendo
+/// `⚑ polling stopped`, con 17—. Se mide con las otras en
+/// `every_review_mark_fits_the_narrowest_section`.
+const MERGED_MARK: &str = "⇧ merged";
+
 /// Marca de una story cuyo polling de reviews SE PARO: su worktree ya no existe.
 ///
 /// MISMA FAMILIA VISUAL que `⚑ needs you` y `⚑ review changes` —el `⚑` amarillo—
@@ -200,6 +220,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::LaneRename { lane, buf } => draw_rename(f, area, *lane, buf, app),
         Mode::SendConfirm { targets, sel, .. } => draw_send(f, area, targets, *sel),
         Mode::StartConfirm(s) => draw_start_confirm(f, area, s),
+        Mode::MergeConfirm(m) => draw_merge_confirm(f, area, m),
         Mode::Help => draw_help(f, area, app),
         Mode::Board => {}
     }
@@ -1006,6 +1027,26 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
         ));
         return out;
     }
+    // EL MERGE GANA A TODAS LAS DEMAS MARCAS DEL PULL REQUEST, incluido el aviso
+    // de polling parado, y es el unico que lo hace. El motivo es que es el FINAL
+    // del recorrido: `⇧ PR open`, `⚑ review changes`, `⇧ approved` y
+    // `⚑ polling stopped` hablan de lo que puede pasarle todavia a ese PR, y aqui
+    // ya no puede pasarle nada. Que ckan haya dejado de mirar deja de ser una
+    // noticia cuando no queda nada que mirar, y `⚑ polling stopped` pediria al
+    // usuario que restaurara un worktree para vigilar un PR ya cerrado.
+    //
+    // Sigue perdiendo contra el bloqueo de la sesion, igual que todas: eso es lo
+    // que esta parado AHORA. Y se resuelve por CLAVE DE STORY, no por el pane: el
+    // pane de una story mergeada esta cerrado casi por definicion.
+    if app.store.is_merged(key) {
+        out.push(Span::styled(
+            MERGED_MARK,
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+        return out;
+    }
     // El polling PARADO gana a las tres marcas de review que vienen detras, y el
     // motivo es que las CONTRADICE: `⇧ PR open`, `⚑ review changes` y `⇧ approved`
     // dicen lo que se sabe del Pull Request, y esto dice que ckan YA NO ESTA
@@ -1014,9 +1055,10 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
     // habia PR abierto mientras el polling llevaba muerto desde que se borro el
     // worktree.
     //
-    // Solo pierde contra el bloqueo de la sesion, por lo mismo que las demas: eso
-    // es lo que esta parado AHORA. Y se resuelve por CLAVE DE STORY, no por el
-    // pane: aqui el pane no existe casi por definicion.
+    // Solo pierde contra el bloqueo de la sesion y contra el merge, por lo mismo
+    // que las demas: eso es lo que esta parado AHORA, y aquello es el final del
+    // recorrido. Y se resuelve por CLAVE DE STORY, no por el pane: aqui el pane no
+    // existe casi por definicion.
     if app.store.polling_stopped(key) {
         out.push(Span::styled(
             POLLING_STOPPED_MARK,
@@ -1213,7 +1255,18 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     // [e]dit ahi seria decirle al usuario que puede hacer cosas que no puede.
     let keys = match (&app.mode, &app.source) {
         (Mode::Board, Source::Tmux) => "[←→↑↓] nav  [J/K] move swimlane  [1-9] assign  [n]ew [e]dit [d]el  [y] copy  [s] send  [c]ontinuous  [enter] jump  [R] rename  [?] help  [q] quit",
-        (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [s] start story  [c]ontinuous  [r] reload  [?] help  [q] quit",
+        (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [s] start story  [m] merge PR  [c]ontinuous  [r] reload  [?] help  [q] quit",
+        // LA CONFIRMACION DEL MERGE TIENE SU PROPIA LINEA, y no el `[esc] cancel`
+        // generico. Con aquel, la barra y el cuadro decian cosas distintas del
+        // mismo momento: el cuadro ofrece `[m] merge · any other key cancels` y la
+        // barra anunciaba SOLO `esc`, o sea que escondia la tecla que acepta —la
+        // unica que importa aqui— y presentaba como unica salida una de las
+        // muchas que cancelan. Dos textos del mismo binario no pueden contradecirse
+        // sobre el mismo flujo.
+        //
+        // Se nombra `m` y no `y`, que es lo que confirma: es la tecla de ESTA
+        // operacion, y existe en `main.rs`.
+        (Mode::MergeConfirm(_), _) => "[m] merge · any other key cancels",
         _ => "[esc] cancel",
     };
     let line = Line::from(vec![
@@ -1241,6 +1294,7 @@ const JIRA_HELP: &str = "\
                it switches column (TODO / IN PROGRESS / WAITING)
    ↑  ↓        move up/down within the card column
    s           start the selected story
+   m           merge its pull request (asks first)
    c           keep its session going (continuous mode)
    r           reload the stories from Jira
    q           quit
@@ -1409,7 +1463,14 @@ const JIRA_HELP: &str = "\
    you — something is waiting on you. 'approved' says
    approved and not 'ready to merge': what is certain is
    that one reviewer approved, not that the merge can
-   happen. Both marks outlive the pane, which usually
+   happen — pressing m is what finds that out.
+
+   Once the pull request is merged the card reads ⇧ merged,
+   which replaces all of the above: nothing else can happen
+   to that pull request. It keeps the ⇧ and not the ⚑
+   because it asks nothing of you.
+
+   The review marks outlive the pane, which usually
    closes right after publishing — and so does the polling
    itself, so a review that lands after you closed the pane
    still reaches the card. Starting the story again with s,
@@ -1462,7 +1523,8 @@ const JIRA_HELP: &str = "\
                         link to the pull request
      approved           shown on the card, nothing written
                         to Jira: being approved does not
-                        change what you have to do yet
+                        change what you have to do yet.
+                        Press m to merge it — see MERGING
      commented          seen and nothing else
 
    The comment carries the LINK and not the review text: a
@@ -1471,6 +1533,48 @@ const JIRA_HELP: &str = "\
    The same review never acts twice: ckan remembers how far
    it read, per story. And if the read fails the card is not
    moved — it tries again next cycle.
+
+ MERGING
+   m merges the pull request of the selected story. It is
+   the one thing ckan does that CANNOT BE UNDONE, so it is
+   the one thing the polling never does on its own: you
+   press the key, and the box asks first showing the branch
+   it merges, the worktree it runs from and where the card
+   goes. Only m merges; any other key cancels.
+
+   m is offered on a card that reads ⇧ approved. On any
+   other one it says what is missing instead of doing
+   nothing.
+
+   ckan asks GitHub what happened to the pull request before
+   merging, and the answer decides:
+
+     open, mergeable  it merges, the card moves to Done /
+                      Closed / Resolved, whichever your
+                      project offers, and ONE comment is
+                      written on it
+     already merged   it does NOT merge again — the card
+                      still moves and the message says it
+                      was already merged, not that ckan did
+     closed           nothing is merged and the card is NOT
+                      moved: that work was dropped, and
+                      moving it would claim it shipped
+     not mergeable    nothing happens, and the reason is
+                      named: conflicts, checks still
+                      running, or the base branch blocking
+
+   No merge strategy is passed: squash or rebase is your
+   repo's policy, not ckan's.
+
+   The merge is never retried on its own. If gh is cut off
+   mid-merge the message says the merge MAY have gone
+   through and sends you to GitHub, because pressing m again
+   blind could merge twice.
+
+   The card then reads ⇧ merged, which replaces every other
+   pull request mark. THE WORKTREE AND THE BRANCH ARE LEFT
+   ALONE: ckan does not delete directories you may still
+   have work in.
 
  NOTES
    The board is loaded once at start and whenever you press
@@ -2153,6 +2257,154 @@ fn draw_start_confirm(f: &mut Frame, area: Rect, s: &Start) {
 /// La frase de cierre del cuadro de confirmacion. Fuera de la funcion para que el
 /// test pueda medir SU ancho y no una copia.
 const CONFIRM_CLOSING: &str = "A Claude session opens in that worktree. Focus stays here.";
+
+/// La frase de cierre del cuadro del MERGE.
+///
+/// DICE QUE NO SE DESHACE, que es lo unico que este cuadro tiene que transmitir y
+/// que el de arranque no necesita: alli todo lo que se crea se puede borrar. Fuera
+/// de la funcion para que el test mida SU ancho y no una copia.
+///
+/// Y dice lo que ckan NO va a hacer con el worktree, porque es la pregunta que un
+/// usuario se hace justo aqui y la respuesta no es evidente: ckan no borra
+/// directorios del usuario. La limpieza es otra cosa y va aparte (T14b).
+const MERGE_CLOSING: &str = "This cannot be undone. Your worktree is left alone.";
+
+/// Confirmacion del MERGE de un Pull Request.
+///
+/// # POR QUE ESTE CUADRO EXISTE
+///
+/// Porque el merge es la primera escritura IRREVERSIBLE del proyecto. Una accion
+/// con consecuencias avisa ANTES de aceptar, y el aviso TIENE QUE CABER: por eso
+/// este cuadro es corto a proposito y no una copia del de arranque.
+///
+/// Ensena las TRES cosas que el usuario no puede adivinar y que deciden si acepta:
+/// **que Pull Request** (por su rama, que es lo que `gh pr merge` recibe), **desde
+/// que worktree** se va a invocar, y **a que estado va la tarjeta**. Sin la rama no
+/// sabe sobre que cae el merge; sin el destino no sabe que le van a mover la
+/// tarjeta.
+///
+/// # El presupuesto de ALTO
+///
+/// El cuadro no hace scroll, igual que el de arranque, asi que todo lo que se
+/// pinta tiene que caber. Este tiene POBLACION FIJA —no hay adjuntos, ni
+/// descripcion, ni una lista de descartes que crezca con la story— asi que su alto
+/// es constante: 6 filas de contenido mas la frase de cierre. Con
+/// `MERGE_CONFIRM_HEIGHT` sobra a 80x24, y esta MEDIDO en
+/// `the_merge_confirmation_fits_at_80x24`.
+///
+/// Aun asi lleva el mismo aviso de sobrante que el de arranque, por si la terminal
+/// fuera mas baja del minimo declarado: un descarte silencioso es peor que no
+/// hacer nada, y aqui lo que se caeria por abajo seria justo la frase que dice que
+/// esto no se deshace.
+fn draw_merge_confirm(f: &mut Frame, area: Rect, m: &Merge) {
+    let a = centered(area, 78, MERGE_CONFIRM_HEIGHT);
+    f.render_widget(Clear, a);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        // ROJO y no el amarillo del arranque, y es la unica diferencia visual
+        // deliberada entre los dos cuadros: aquel crea cosas que se borran y este
+        // no se deshace. El color es lo primero que el ojo lee.
+        .border_style(Style::default().fg(Color::Red))
+        .title(Span::styled(
+            format!(" Merge {}? ", m.story_key),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ))
+        // LA TECLA QUE SE NOMBRA AQUI TIENE QUE EXISTIR EN `main.rs`, y `m`
+        // existe: es la misma que abrio este cuadro. Se pide LA MISMA TECLA para
+        // confirmar y no una `y` como en el arranque, y es deliberado: `m` es la
+        // tecla de esta operacion, repetirla es un gesto consciente, y una `y`
+        // suelta es la que se pulsa por inercia viniendo de otro cuadro.
+        .title_bottom(Span::styled(
+            " [m] merge · any other key cancels ",
+            Style::default().fg(DIM),
+        ));
+    let inner = block.inner(a);
+    f.render_widget(block, a);
+
+    let label =
+        |t: &str| Span::styled(format!("{:<w$}", t, w = CONFIRM_LABEL), Style::default().fg(FAINT));
+    // El presupuesto sale del ancho QUE HAY, no de una constante calculada para 80
+    // columnas: el ancho del cuadro es un PORCENTAJE. Es el mismo defecto (M3) que
+    // `confirm_value_for` cerro en el cuadro de arranque, y esta funcion no puede
+    // reintroducirlo por la puerta de al lado.
+    let budget = confirm_value_for(inner.width);
+    let value = |t: String| Span::styled(clip_value(&t, budget), Style::default().fg(TEXT));
+
+    let mut lines = vec![
+        Line::from(vec![
+            label("story"),
+            value(format!("{}  {}", m.story_key, m.summary)),
+        ]),
+        Line::from(""),
+        // LA RAMA PRIMERO de los tres datos: es lo que `gh pr merge` recibe y lo
+        // que decide sobre que cae la operacion. En rojo, porque es EL dato que
+        // hay que mirar antes de aceptar.
+        Line::from(vec![
+            label("merges"),
+            Span::styled(clip_value(&m.branch, budget), Style::default().fg(Color::Red)),
+        ]),
+        Line::from(vec![
+            label("worktree"),
+            value(m.worktree_path.display().to_string()),
+        ]),
+        // El destino se nombra como la LISTA de candidatos y no como un estado
+        // concreto, igual que en el cuadro de arranque: el nombre del estado
+        // terminal lo configura cada proyecto, y prometer `Done` a uno que solo
+        // tenga `Resolved` seria ensenar algo que no va a pasar.
+        Line::from(vec![
+            label("card"),
+            value(format!("→  first of: {}", m.target)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            // Se recorta CONTRA EL INTERIOR ENTERO y no contra `budget`: no lleva
+            // etiqueta, asi que ocupa la fila completa. Mismo motivo que la frase
+            // de cierre del cuadro de arranque.
+            clip_value(MERGE_CLOSING, inner.width as usize),
+            Style::default().fg(Color::Red),
+        )),
+    ];
+
+    // EL SOBRANTE SE DICE, igual que en el cuadro de arranque: por debajo del
+    // minimo declarado seguiria cayendose algo por abajo, y aqui lo que se caeria
+    // es la frase que avisa de que esto no se deshace. Un descarte silencioso es
+    // peor que no hacer nada, y sobre esta operacion es lo peor que puede pasar.
+    let visible = inner.height as usize;
+    if lines.len() > visible && visible > 0 {
+        let hidden = lines.len() - visible + 1;
+        lines.truncate(visible.saturating_sub(1));
+        lines.push(Line::from(Span::styled(
+            clip_value(
+                &format!(
+                    "… {} more {} cut off · this cannot be undone",
+                    hidden,
+                    plural_rows(hidden)
+                ),
+                inner.width as usize,
+            ),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
+    // SIN `wrap`, por lo mismo que el cuadro de arranque: cada fila se recorta ya
+    // al presupuesto del ancho que hay, y dejar el wrap puesto haria que una fila
+    // partida en dos empujara la frase de cierre fuera del cuadro.
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+/// Alto del cuadro del merge, en porcentaje del area.
+///
+/// 45 y no el 70 del cuadro de arranque, y no es un numero de gusto: la poblacion
+/// de este cuadro es FIJA —siete filas contando los blancos y la frase de cierre—
+/// mientras que aquel crece con los adjuntos y la descripcion de la story. Un
+/// cuadro alto con siete filas dentro deja un hueco vacio que hace que lo escrito
+/// pese menos, y esto es justo el cuadro que tiene que leerse entero.
+///
+/// A 80x24 el 45% da 10 filas de area, o sea 8 de interior para 7 de contenido:
+/// una de margen. MEDIDO en `the_merge_confirmation_fits_at_80x24`, que cuenta las
+/// filas del dibujado real y no se cree este numero.
+const MERGE_CONFIRM_HEIGHT: u16 = 45;
 
 /// "1 row" / "2 rows" para el aviso del sobrante. Existe por lo mismo que
 /// `orchestrator::images`: una `s` de mas en el singular queda descuidada.
@@ -3389,6 +3641,24 @@ mod tests {
             .join("\n")
     }
 
+    /// El tablero dibujado SIN LA BARRA DE ESTADO: solo las tarjetas.
+    ///
+    /// Existe porque hay una clase de asercion que dice "la TARJETA no puede
+    /// afirmar X", y con la pantalla entera esa asercion mide ademas la lista de
+    /// teclas que la barra pinta abajo — que habla de lo que el usuario PUEDE
+    /// hacer, no de lo que la tarjeta afirma. Son dos cosas distintas y hay que
+    /// poder preguntarlas por separado: mezclarlas hacia que anadir una tecla
+    /// tumbara un test de badges, que es un rojo que miente sobre su causa.
+    ///
+    /// La barra es la ULTIMA fila del area, que es lo que `draw` reserva para ella
+    /// (`Constraint::Length(1)` al final del `Layout`); las dos ultimas lineas de
+    /// la pantalla son esa fila y el borde de abajo del bloque exterior.
+    fn render_cards(app: &App, w: u16, h: u16) -> String {
+        let full = render_board(app, w, h);
+        let lines: Vec<&str> = full.lines().collect();
+        lines[..lines.len().saturating_sub(2)].join("\n")
+    }
+
     /// Un tablero de Jira con RM-9 en `In Progress`, atendida por `pane_id`
     /// segun el REGISTRO. `marked` dice si ese pane ademas aparece con marca en
     /// el titulo (`Marked`) o solo como vivo (`Silent`).
@@ -3626,11 +3896,17 @@ mod tests {
         let mut a = board_with_assigned_pane("%260", true);
         a.store.set_published("RM-9", "/x", "feat/rm-9");
         a.store.set_approved("RM-9");
-        let screen = render_board(&a, 80, 24);
+        // SIN LA BARRA: lo que se mide es lo que LA TARJETA afirma, y la barra
+        // pinta la lista de teclas —donde `[m] merge PR` dice lo que el usuario
+        // PUEDE hacer, que es otra cosa—. Con la pantalla entera, esta asercion
+        // pasaba a medir tambien esa lista y anadir la tecla la tumbaba: un rojo
+        // que miente sobre su causa.
+        let screen = render_cards(&a, 80, 24);
         assert!(screen.contains("approved"), "{}", screen);
         // NO dice "ready to merge": lo que consta es que un revisor aprobo, no que
-        // el merge pueda hacerse (puede faltar CI, u otro revisor). El merge es
-        // T14, y afirmarlo aqui seria un aviso que miente.
+        // el merge pueda hacerse (puede faltar CI, u otro revisor). Lo que averigua
+        // si el merge cabe es pulsar `m`, y afirmarlo aqui seria un aviso que
+        // miente.
         assert!(!screen.contains("merge"), "{}", screen);
         // Y NO lleva el `⚑`: una aprobacion no espera nada de ti, asi que no puede
         // llevar el simbolo que significa exactamente eso.
@@ -3778,7 +4054,15 @@ mod tests {
         // porque su longitud es el mismo supuesto fragil, y dejarla fuera seria
         // volver a medir la instancia en vez de la clase.
         let text = NARROWEST_SECTION - 2; // la barra lateral y su espacio
-        for mark in [CHANGES_MARK, APPROVED_MARK, POLLING_STOPPED_MARK] {
+        for mark in [
+            CHANGES_MARK,
+            APPROVED_MARK,
+            POLLING_STOPPED_MARK,
+            // La del merge entra el dia que nace, y por la misma razon que la del
+            // polling parado: su longitud es el mismo supuesto fragil, y dejarla
+            // fuera seria medir la instancia en vez de la clase.
+            MERGED_MARK,
+        ] {
             let worst = format!("⟳ {}", mark);
             assert!(
                 worst.chars().count() <= text,
@@ -4508,6 +4792,385 @@ mod tests {
             !drawn_status_bar(&app).contains(&over),
             "{} columnas NO pueden caber: la constante miente",
             DRAWN_STATUS_COLS + 1
+        );
+    }
+
+    // ---- EL MERGE (T14) --------------------------------------------------
+
+    #[test]
+    fn a_merged_story_says_merged_and_replaces_every_other_pull_request_mark() {
+        // La marca del merge es el FINAL del recorrido del Pull Request, asi que
+        // gana a las cuatro que hablan de lo que aun puede pasarle. Se mide
+        // PONIENDOLAS TODAS a la vez: con una sola, un orden equivocado pasaria.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_approved("RM-9");
+        a.store.stop_polling("RM-9");
+        a.store.set_merged("RM-9");
+        let screen = render_cards(&a, 80, 24);
+        assert!(screen.contains("merged"), "{}", screen);
+        // Y NINGUNA de las otras: la tarjeta no puede afirmar dos cosas del mismo
+        // Pull Request, y `⚑ polling stopped` pediria restaurar un worktree para
+        // vigilar un PR que ya esta cerrado.
+        for gone in ["PR open", "approved", "polling stopped", "review changes"] {
+            assert!(
+                !screen.contains(gone),
+                "«{}» no puede seguir viendose sobre una story mergeada:\n{}",
+                gone,
+                screen
+            );
+        }
+        // Y NO lleva el `⚑`: un PR mergeado no pide nada al usuario, asi que no
+        // puede llevar el simbolo que significa exactamente eso.
+        assert!(
+            !MERGED_MARK.contains('⚑'),
+            "un merge no pide trabajo a nadie: {}",
+            MERGED_MARK
+        );
+        assert!(
+            MERGED_MARK.contains('⇧'),
+            "es la misma noticia del Pull Request, un paso mas: {}",
+            MERGED_MARK
+        );
+    }
+
+    #[test]
+    fn a_story_that_is_not_merged_never_shows_the_merged_mark() {
+        // LA SONDA DE CONTROL del test de arriba: sin ella, una marca que se
+        // pintara siempre lo pasaria, y cualquier story se anunciaria como
+        // mergeada. Decir eso sin que sea cierto es lo peor que esta tarjeta puede
+        // hacer: el merge es la unica operacion que no se deshace.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_approved("RM-9");
+        let screen = render_cards(&a, 80, 24);
+        assert!(!screen.contains("merged"), "{}", screen);
+        assert!(screen.contains("approved"), "sonda: la de aprobada si:\n{}", screen);
+
+        // Y es de ESA story y no de cualquiera: marcando otra clave, esta tarjeta
+        // sigue sin la marca. Es lo que comprueba que se resuelve POR CLAVE.
+        a.store.set_merged("VT-3");
+        let screen = render_cards(&a, 80, 24);
+        assert!(
+            !screen.contains("merged"),
+            "la marca es de la story que se mergeo, no de la vecina:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn a_blocked_session_still_beats_the_merged_mark() {
+        // La UNICA que gana al merge: lo que esta parado AHORA. Es la misma regla
+        // que rige a las otras cuatro marcas del Pull Request, y sin este test el
+        // orden nuevo podria haberla roto por el camino.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.store.set_published("RM-9", "/x", "feat/rm-9");
+        a.store.set_merged("RM-9");
+        a.store.set_blocked("%260");
+        let screen = render_cards(&a, 80, 24);
+        assert!(screen.contains("needs you"), "{}", screen);
+        assert!(
+            !screen.contains("merged"),
+            "una sesion parada AHORA gana a una noticia del Pull Request:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn the_merge_confirmation_says_what_is_going_to_happen_and_fits_at_80x24() {
+        // UNA ACCION CON CONSECUENCIAS AVISA ANTES DE ACEPTAR, Y EL AVISO CABE.
+        // Aqui las consecuencias no se deshacen, asi que el cuadro tiene que
+        // ensenar los tres datos que deciden si el usuario acepta —que rama se
+        // mergea, desde donde, y a donde va la tarjeta— Y la frase que dice que
+        // esto es irreversible.
+        //
+        // Se mide DIBUJANDO a 80x24, que es el minimo declarado: un texto que no se
+        // renderiza NO EXISTE.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::MergeConfirm(Merge {
+            story_key: "PROJECT-1234".into(),
+            summary: "Arreglar el reproductor de audio en Safari".into(),
+            worktree_path: std::path::PathBuf::from(
+                "/home/me/revolucionmusic.com-project-1234",
+            ),
+            branch: "feat/project-1234".into(),
+            target: crate::orchestrator::done_state_label(),
+        });
+        let screen = render_board(&a, 80, 24);
+
+        // 1. LA TECLA QUE SE NOMBRA EXISTE en `main.rs`, y es la que confirma.
+        assert!(
+            screen.contains("[m] merge"),
+            "la confirmacion tiene que nombrar la tecla que la acepta:\n{}",
+            screen
+        );
+        // 2. Los tres datos que deciden.
+        assert!(
+            screen.contains("feat/project-1234"),
+            "sin la rama el usuario no sabe sobre que cae el merge:\n{}",
+            screen
+        );
+        assert!(
+            screen.contains("PROJECT-1234"),
+            "y de que story se habla:\n{}",
+            screen
+        );
+        // El destino se nombra como la LISTA de candidatos, no como un estado
+        // concreto: prometer `Done` a un proyecto que solo tenga `Resolved` seria
+        // ensenar algo que no va a pasar.
+        assert!(
+            screen.contains("Done"),
+            "el destino de la tarjeta tiene que verse:\n{}",
+            screen
+        );
+        // 3. Y LA FRASE QUE DICE QUE NO SE DESHACE. Es lo unico que este cuadro
+        //    aporta sobre el de arranque, asi que si se cae no queda cuadro.
+        assert!(
+            screen.contains("cannot be undone"),
+            "el aviso de que esto es irreversible tiene que VERSE:\n{}",
+            screen
+        );
+        // 4. Y NO se anuncia nada del worktree que ckan no vaya a hacer: no lo
+        //    borra. Prometer una limpieza que no ocurre es una instruccion que
+        //    miente, y la limpieza es otra tarea (T14b).
+        assert!(
+            !screen.to_lowercase().contains("delete"),
+            "ckan no borra el worktree, asi que el cuadro no puede decirlo:\n{}",
+            screen
+        );
+        // 5. NADA DEL CUADRO SE SALE POR SU BORDE. Se miden SOLO las filas del
+        //    cuadro —las que llevan su marco doble `║`— y no la pantalla entera:
+        //    el tablero de detras tiene emoji en sus cabeceras, y `columns()` los
+        //    cuenta como una columna mientras el terminal les da dos, asi que medir
+        //    esas filas seria medir un desajuste que no tiene nada que ver con este
+        //    cuadro. Un rojo que miente sobre su causa es peor que un rojo.
+        //
+        //    El borde derecho tiene que estar EN la fila: si el contenido se
+        //    hubiera salido, ratatui lo habria pisado.
+        let box_rows: Vec<&str> = screen.lines().filter(|l| l.contains('║')).collect();
+        assert!(
+            box_rows.len() >= 5,
+            "el cuadro tiene que estar dibujado:\n{}",
+            screen
+        );
+        for line in &box_rows {
+            assert!(
+                line.matches('║').count() >= 2,
+                "una fila del cuadro perdio su borde derecho, o sea que el \
+                 contenido se salio:\n[{}]",
+                line
+            );
+        }
+        // 6. Y NO SE PIERDE NADA POR ABAJO: el aviso del sobrante NO aparece,
+        //    porque el cuadro cabe. Si apareciera, algo se estaria cayendo.
+        assert!(
+            !screen.contains("cut off"),
+            "a 80x24 el cuadro del merge tiene que caber entero:\n{}",
+            screen
+        );
+        // 7. Y LA BARRA NO CONTRADICE AL CUADRO. Los dos hablan del mismo momento,
+        //    asi que no pueden ofrecer teclas distintas: la barra llevaba el
+        //    `[esc] cancel` generico, o sea que ESCONDIA la tecla que acepta —la
+        //    unica que importa aqui— y presentaba como unica salida una de las
+        //    muchas que cancelan. MEDIDO en la pantalla de verdad.
+        let bar = screen
+            .lines()
+            .nth(22)
+            .expect("la barra es la penultima fila a 24 de alto");
+        assert!(
+            bar.contains("[m] merge"),
+            "la barra tiene que ofrecer la MISMA tecla que el cuadro:\n[{}]",
+            bar
+        );
+        assert!(
+            !bar.contains("[esc] cancel"),
+            "la barra generica esconde la tecla que acepta:\n[{}]",
+            bar
+        );
+    }
+
+    #[test]
+    fn the_merge_confirmation_announces_the_cut_when_it_does_not_fit() {
+        // LA SONDA INVERTIDA del punto 6 de arriba: demuestra que el aviso del
+        // sobrante PUEDE aparecer, o sea que aquel test mide algo. Sin ella, un
+        // cuadro que nunca avisara del recorte pasaria aquel — y por debajo del
+        // minimo declarado se caeria en silencio justo la frase que dice que esto
+        // no se deshace.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::MergeConfirm(Merge {
+            story_key: "PROJECT-1234".into(),
+            summary: "Arreglar el reproductor".into(),
+            worktree_path: std::path::PathBuf::from("/home/me/x"),
+            branch: "feat/project-1234".into(),
+            target: crate::orchestrator::done_state_label(),
+        });
+        // Una terminal MAS BAJA del minimo que soportamos.
+        let screen = render_board(&a, 80, 12);
+        assert!(
+            screen.contains("cut off"),
+            "un recorte silencioso es peor que no hacer nada:\n{}",
+            screen
+        );
+        // Y el aviso RECUERDA que esto no se deshace, que es lo que se ha caido.
+        assert!(
+            screen.contains("cannot be undone"),
+            "el aviso del sobrante tiene que conservar lo irreversible:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn every_merge_message_is_visible_in_the_drawn_status_bar() {
+        // EL MISMO CRITERIO QUE `what_ckan_did_is_visible_in_the_drawn_status_bar`,
+        // aplicado a los mensajes del merge: se mide la barra DIBUJADA a 80x24 —77
+        // columnas MEDIDAS— y no la cadena. Un `contains` sobre el mensaje pasaria
+        // con el veredicto en la columna 200.
+        use crate::github::{GhError, NotMergeable};
+        use crate::orchestrator::MergeError;
+
+        const LONG_KEY: &str = "PROJECT-1234";
+        let cases: Vec<(MergeError, &[&str])> = vec![
+            (
+                MergeError::Closed,
+                &["PR closed without merging", "card NOT moved", "reopen it, then m"],
+            ),
+            (
+                MergeError::NotReady {
+                    why: NotMergeable::Conflicting,
+                },
+                &["not merged", "conflicts with the base branch"],
+            ),
+            (
+                MergeError::NotReady {
+                    why: NotMergeable::ChecksPending,
+                },
+                &["not merged", "checks still running"],
+            ),
+            (
+                MergeError::NotReady {
+                    why: NotMergeable::BranchProtected,
+                },
+                &["not merged", "the base branch blocks it"],
+            ),
+            (
+                MergeError::Unreadable {
+                    source: GhError::ReviewsFailed {
+                        detail: "could not resolve to a PullRequest with the branch".into(),
+                    },
+                },
+                &["could not read the PR state", "press m again"],
+            ),
+            (
+                MergeError::Failed {
+                    source: GhError::MergeFailed {
+                        detail: "GraphQL: Base branch was modified. Review and try again".into(),
+                    },
+                },
+                &["NOT merged", "press m to try again"],
+            ),
+            // EL DESENLACE AMBIGUO, que es el que no puede ofrecer reintentar.
+            (
+                MergeError::Failed {
+                    source: GhError::TimedOut {
+                        what: "pr merge feat/project-1234".into(),
+                        secs: 60,
+                    },
+                },
+                &["MERGE UNCONFIRMED", "check GitHub before retrying"],
+            ),
+            (
+                MergeError::Failed {
+                    source: GhError::LostChild {
+                        what: "pr merge feat/project-1234".into(),
+                        source: "No child processes (os error 10)".into(),
+                    },
+                },
+                &["MERGE UNCONFIRMED", "check GitHub before retrying"],
+            ),
+        ];
+
+        let mut app = board_with_assigned_pane("%260", false);
+        for (e, must_show) in cases {
+            let msg = format!("{} · {}", LONG_KEY, e);
+            app.status = msg.clone();
+            let bar = drawn_status_bar(&app);
+            assert!(
+                columns(bar.trim_end()) <= DRAWN_STATUS_COLS,
+                "la barra dibujada mide {} columnas, mas de las {} que hay:\n[{}]",
+                columns(bar.trim_end()),
+                DRAWN_STATUS_COLS,
+                bar
+            );
+            for needle in must_show {
+                assert!(
+                    bar.contains(needle),
+                    "«{}» no se VE en la barra: el mensaje entero mide {} columnas \
+                     y solo se dibujan {}.\nmensaje: {}\nbarra:   [{}]",
+                    needle,
+                    columns(&msg),
+                    DRAWN_STATUS_COLS,
+                    msg,
+                    bar
+                );
+            }
+            // Y NINGUNA instruccion que contradiga al veredicto: es la misma
+            // comprobacion que en el test de la publicacion, y aqui vale MAS
+            // —seguirla pediria un SEGUNDO merge sobre el mismo Pull Request—.
+            if bar.contains("check GitHub before retrying") {
+                let lower = msg.to_lowercase();
+                assert!(
+                    !lower.contains("try again"),
+                    "el veredicto manda comprobar y el texto manda reintentar: {}",
+                    msg
+                );
+                assert!(
+                    !lower.contains("press "),
+                    "un desenlace ambiguo no nombra ninguna tecla de reintento: {}",
+                    msg
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_key_the_jira_board_names_really_exists() {
+        // LA TECLA QUE SE NOMBRA TIENE QUE EXISTIR, y esto lo comprueba contra la
+        // FUENTE —`main.rs`— y no contra una lista escrita a mano, que seria un
+        // literal copiado que no ata nada.
+        //
+        // El defecto que cierra es el `Press p` de T12b, que costo un ciclo entero:
+        // un mensaje mandaba pulsar una tecla que no estaba atada. `m` es la tecla
+        // nueva de esta ronda y la nombran el cuadro de confirmacion, la barra, la
+        // ayuda y CUATRO mensajes de error.
+        let main = include_str!("main.rs");
+        // El mapeo del tablero de Jira, que es donde `m` tiene que estar: buscarlo
+        // en el fichero entero lo daria por bueno con la tecla atada SOLO en el
+        // tablero de tmux, que es otro juego.
+        let jira_keys = main
+            .split("fn on_jira_board_key")
+            .nth(1)
+            .and_then(|s| s.split("\nfn ").next())
+            .expect("`on_jira_board_key` tiene que existir en main.rs");
+        for key in ['m', 's', 'c', 'r', 'q', '?'] {
+            assert!(
+                jira_keys.contains(&format!("KeyCode::Char('{}')", key)),
+                "el tablero de Jira nombra la tecla `{}` y no esta atada en \
+                 `on_jira_board_key`",
+                key
+            );
+        }
+        // Y la barra las nombra: si alguien quita `m` del mapeo, esto sigue en
+        // verde pero el assert de arriba no — que es donde tiene que fallar.
+        let mut app = board_with_assigned_pane("%260", false);
+        app.status = "ready".into();
+        let bar = drawn_status_bar(&app);
+        assert!(bar.contains("[m] merge"), "la barra tiene que ofrecer `m`: {}", bar);
+        // SONDA DE CONTROL: una tecla que NO existe tiene que hacer fallar la
+        // comprobacion de arriba. Sin esto, un `jira_keys` vacio la pasaria toda.
+        assert!(
+            !jira_keys.contains("KeyCode::Char('p')"),
+            "`p` no esta atada, y esta sonda existe para demostrar que la \
+             comprobacion de arriba puede fallar"
         );
     }
 }

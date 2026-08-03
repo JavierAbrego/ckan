@@ -153,6 +153,29 @@ const BLOCKED_STATES: &[&str] = &["Blocked", "Impediment", "On Hold"];
 /// ya estaba se leeria como que no paso nada.
 const REVIEW_STATES: &[&str] = &["In Review", "Review", "Code Review"];
 
+/// Estados que valen como "esto ya esta entregado", en orden de preferencia.
+///
+/// SUPUESTO FRAGIL por el mismo motivo que las tres listas de arriba: el nombre lo
+/// configura cada proyecto. `Done` va PRIMERO y no por costumbre — esta MEDIDO
+/// contra los proyectos reales del usuario: RM y VT lo tienen los dos. `Closed` y
+/// `Resolved` van detras porque son los otros dos nombres dominantes en Jira, y el
+/// ORDEN ES LA PREFERENCIA: si un workflow ofreciera varios, el que gana es el
+/// primero de esta lista. Invertirla no es un cambio cosmetico y mata un test
+/// (`the_three_state_lists_prefer_their_first_name`, que ahora son cuatro).
+///
+/// NO SE INVENTA ESTADO si el proyecto no ofrece ninguno de los tres. Es la misma
+/// decision que en `DEV_STATES` —el caso MEDIDO de RM, cuyo workflow no tiene "In
+/// Dev"— y aqui pesa mas: el merge YA OCURRIO y no se deshace, asi que lo que hay
+/// que hacer es contarlo y avisar de que la tarjeta la mueve el usuario, no
+/// elegirle un estado terminal que su equipo no usa.
+///
+/// A diferencia de las otras tres, estos estados NO tienen columna en el tablero:
+/// `jira_board` descarta lo que trae `statusCategory: done`. Es lo correcto y es
+/// justo lo que se espera aqui —una story mergeada deja de ser trabajo vivo— pero
+/// obliga a que la tarjeta desaparezca del tablero al aterrizar, no a que se
+/// recoloque. Ver `app::set_story_status`.
+const DONE_STATES: &[&str] = &["Done", "Closed", "Resolved"];
+
 /// Lo que paso con los adjuntos de una story, para poder contarlo entero.
 ///
 /// Lleva los descartes y no solo los aciertos porque un descarte silencioso es
@@ -1936,6 +1959,331 @@ pub fn dev_state_label() -> String {
     DEV_STATES.join(" / ")
 }
 
+/// Como se nombra el destino del MERGE antes de aceptarlo.
+///
+/// Se nombran TODOS los candidatos y no solo el preferido, por lo mismo que en
+/// `dev_state_label`: cual se aplica depende del workflow del proyecto, y prometer
+/// `Done` a uno que solo tenga `Resolved` seria ensenar en la confirmacion un
+/// estado al que la tarjeta no va a ir. La confirmacion existe justo para que lo
+/// que se acepta sea lo que ocurre.
+pub fn done_state_label() -> String {
+    DONE_STATES.join(" / ")
+}
+
+/// Lo que hay que saber de una story para mergear su Pull Request.
+///
+/// Se pasa junta por el mismo motivo que `PublishRef` y `ReviewRef`: una fila de
+/// `&str` se puede intercambiar sin que el compilador diga nada, y aqui uno de
+/// ellos es la rama QUE SE VA A MERGEAR.
+pub struct MergeRef<'a> {
+    /// La clave de la story, que es lo que se mueve y se comenta en Jira. SI va,
+    /// al reves que en `ReviewRef`: esta operacion no acaba en GitHub.
+    pub key: &'a str,
+    /// El worktree desde el que se invoca a `gh`. Sale del REGISTRO de publicadas,
+    /// igual que al leer los reviews: es el que la story tiene de verdad.
+    pub worktree_path: &'a Path,
+    /// La rama cuyo Pull Request se mergea.
+    pub branch: &'a str,
+}
+
+/// EN QUE ACABO el merge de una story.
+///
+/// Es un enum y no un struct con banderas porque los desenlaces piden cosas
+/// DISTINTAS de quien llama —mover la tarjeta y comentar, avisar y no tocar nada,
+/// o contar un desenlace que no consta— y con un tipo abierto olvidarse de uno
+/// compilaria.
+///
+/// LOS TRES `state` DE GITHUB SE CONSERVAN SEPARADOS hasta aqui, y ese es el
+/// punto: `Merged` y `AlreadyMerged` acaban los dos con la tarjeta en el estado
+/// terminal, pero NO DICEN LO MISMO. Un mensaje que dijera "merged" cuando lo
+/// mergeo otro afirmaria algo que no ocurrio.
+#[derive(Debug)]
+pub enum Merged {
+    /// LO MERGEO CKAN, ahora. Lleva lo que paso con la tarjeta.
+    Done(Landed),
+    /// YA ESTABA MERGEADO cuando se miro: no se invoco `pr merge`. La tarjeta va
+    /// al estado terminal IGUAL —el trabajo esta entregado, lo mergeara quien lo
+    /// mergeara— pero se dice que ckan no lo hizo.
+    AlreadyMerged(Landed),
+}
+
+/// Por que NO se mergeo, con lo que se sabe.
+///
+/// Cada variante es una CAUSA distinta con su arreglo distinto, que es el criterio
+/// de `PublishError` y de `GhError`. Todas comparten una propiedad y esta en el
+/// contrato del tipo: LA TARJETA NO SE HA MOVIDO Y EN JIRA NO HAY NADA ESCRITO.
+#[derive(Debug)]
+pub enum MergeError {
+    /// El Pull Request se CERRO SIN MERGEAR. Ni se mergea ni se mueve la tarjeta:
+    /// el trabajo se descarto, y llevarla a un estado terminal afirmaria que se
+    /// entrego.
+    ///
+    /// Variante propia y no un `NotReady`: aquel dice "todavia no" y este dice
+    /// "esto ya no va a pasar". Confundirlos mandaria al usuario a esperar unos
+    /// checks que nadie va a lanzar.
+    Closed,
+    /// El PR sigue abierto pero NO SE PUEDE MERGEAR AHORA, y aqui esta por que.
+    NotReady { why: crate::github::NotMergeable },
+    /// No se pudo LEER el estado del Pull Request. No se ha invocado `pr merge`:
+    /// sin saber en que esta, mergear seria decidir la operacion irreversible con
+    /// una ignorancia disfrazada de dato.
+    Unreadable { source: GhError },
+    /// FALLO EL MERGE. Lo que se puede afirmar depende del error, y por eso el
+    /// error viaja entero: con `MergeFailed` consta que no ocurrio, y con un
+    /// desenlace ambiguo (`pr_is_unconfirmed`) NO CONSTA. Ver `Display`.
+    Failed { source: GhError },
+}
+
+/// LO QUE PASO VA DELANTE Y LO DE LONGITUD LIBRE DETRAS, en las cuatro variantes,
+/// igual que en `PublishError` y por la misma razon: la barra son 78 columnas de
+/// UNA linea sin wrap.
+///
+/// # NINGUNA DICE "try again" CUANDO NO SE PUEDE
+///
+/// `Failed` con un desenlace ambiguo es el caso extremo y el que fija la regla:
+/// ahi el merge PUEDE HABER OCURRIDO, asi que la instruccion es mirar GitHub y no
+/// volver a pulsar `m`. Un "press m to try again" detras de un veredicto que dice
+/// "no consta" contradice al veredicto que lo precede —y si alguien lo siguiera,
+/// pediria un SEGUNDO merge sobre el mismo PR—. Es exactamente lo que
+/// `pr_is_unconfirmed` existe para evitar, y el defecto que el `Press p` de T12b
+/// costo un ciclo entero.
+///
+/// Donde SI se puede reintentar, la tecla que se nombra es `m`, que EXISTE en
+/// `main.rs`.
+impl std::fmt::Display for MergeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // Es de TAMANO FIJO: no hay campo libre que recortar, asi que tiene
+            // que caber ENTERO. MEDIDO con la clave larga: con `nothing merged`
+            // delante median 96 columnas para 78 y se caia la instruccion, o sea
+            // lo unico accionable — y `nothing merged` es ademas redundante, que
+            // no se mergeo lo dice el veredicto que abre la linea.
+            //
+            //   77 · `PROJECT-1234 · PR closed without merging · card NOT moved · reopen it, then m`
+            //
+            // `card NOT moved` SI se dice, al reves que en `PublishError`: alli lo
+            // garantizan TODAS las variantes y por eso se omite, y aqui es lo que
+            // distingue este desenlace de los que SI mueven la tarjeta —un PR
+            // mergeado, o uno que ya lo estaba—. Sin ello el usuario esperaria una
+            // tarjeta que nadie va a mover.
+            //
+            // La instruccion nombra `m`, que EXISTE, y en el orden que funciona:
+            // reabrir es lo primero, porque sobre un PR cerrado la tecla vuelve a
+            // dar este mismo mensaje.
+            MergeError::Closed => write!(
+                f,
+                "PR closed without merging · card NOT moved · reopen it, then m"
+            ),
+            // La causa la trae `NotMergeable`, que ya es de tamano fijo y trae SU
+            // instruccion: aqui no se recorta nada porque no hay campo libre.
+            MergeError::NotReady { why } => {
+                write!(f, "not merged · {}", why)
+            }
+            // El error de `gh` es el campo de longitud libre y va al final. La
+            // instruccion va delante de el: sin haber leido el estado no se
+            // invoco `pr merge`, asi que volver a pulsar `m` es seguro y ademas
+            // es lo unico que hay que hacer.
+            //
+            // "press m again" y no "press m to try again": MEDIDO dibujando la
+            // barra con la clave larga, la version larga dejaba la cabecera en 78
+            // columnas para las 77 QUE SE PINTAN y perdia la `n` final de "again"
+            // — o sea que el mensaje cortaba su propia instruccion por una
+            // columna. Con "press m again" mide 71. Ver
+            // `ui::every_merge_message_is_visible_in_the_drawn_status_bar`, que lo
+            // mide LEYENDO LA PANTALLA y no la cadena.
+            MergeError::Unreadable { source } => write!(
+                f,
+                "not merged · could not read the PR state · press m again · {}",
+                source
+            ),
+            MergeError::Failed { source } => write!(
+                f,
+                "{} · {}",
+                if source.pr_is_unconfirmed() {
+                    // NO CONSTA si el merge ocurrio, asi que no se afirma
+                    // ninguna de las dos cosas y NO se ofrece reintentar: un
+                    // segundo `m` a ciegas sobre un merge que quiza ya paso es
+                    // justo lo que no se puede hacer con una operacion
+                    // irreversible.
+                    //
+                    // Se dice UNA vez y no dos. MEDIDO con la clave larga, la
+                    // version que anadia "it may have gone through" delante de la
+                    // instruccion dejaba la cabecera en 90 columnas para 78: se
+                    // caia `check GitHub before retrying`, o sea LO UNICO que este
+                    // mensaje aporta. Y esa clausula ya la trae el error de `gh`
+                    // que va detras ("the merge may have gone through anyway"),
+                    // asi que lo unico que compraba era repetirse. Mismo
+                    // vocabulario que `PublishError::Pr`, que es su gemelo.
+                    "MERGE UNCONFIRMED · check GitHub before retrying"
+                } else {
+                    // Aqui `gh` fallo y lo explico: consta que no se mergeo, y
+                    // reintentar es seguro porque no hay nada que duplicar.
+                    "NOT merged · card NOT moved · press m to try again"
+                },
+                source
+            ),
+        }
+    }
+}
+
+/// Lo que le paso a la TARJETA al aterrizar un merge: donde acabo y si se
+/// comento.
+///
+/// Las dos mitades se cuentan por separado —y con su motivo cuando fallan— por lo
+/// MISMO que en `BlockedStory` y `ChangesRequested`, que son sus gemelas: son
+/// independientes, y la tarjeta puede quedarse donde estaba mientras el comentario
+/// se escribe igual. Es el caso de un proyecto cuyo workflow no ofrece ningun
+/// estado terminal desde donde esta la tarjeta.
+#[derive(Debug, Clone, Default)]
+pub struct Landed {
+    /// Estado terminal al que fue la tarjeta, si fue.
+    pub moved_to: Option<String>,
+    /// Por que no se movio. `None` con `moved_to` a `Some` es el caso bueno.
+    pub move_failed: Option<String>,
+    /// Si el fallo al mover fue "este proyecto no ofrece ningun estado terminal
+    /// desde donde esta la tarjeta" y no una averia.
+    ///
+    /// Se guarda APARTE del texto y se decide AQUI, con el error aun TIPADO, por
+    /// el mismo motivo que `ChangesRequested::no_dev_state`: el texto de
+    /// `TransitionUnavailable` mide 199 columnas para las 78 de la barra, asi que
+    /// la frase corta que si cabe tiene que afirmar la causa correcta —y culpar al
+    /// workflow de un corte de red seria un aviso que miente.
+    pub no_done_state: bool,
+    /// Por que no se pudo comentar. `None` es que quedo escrito.
+    pub comment_failed: Option<String>,
+    /// Si el fallo al comentar fue "el servidor contesto 2xx con algo que no es el
+    /// comentario". Aparte por el mismo motivo, y decidido igual.
+    pub comment_rejected: bool,
+}
+
+/// MERGEA el Pull Request de una story y lleva su tarjeta al estado terminal.
+///
+/// # EL ORDEN, y por que es este
+///
+/// **leer el estado -> mergear -> comentar -> mover.**
+///
+/// Lo primero es LEER, y con `state` por delante de `mergeable` (ver
+/// `github::PrState`): decidir con `mergeable` seria decidir con el sintoma, y no
+/// distinguiria un PR ya mergeado de uno cerrado sin mergear.
+///
+/// El merge va ANTES de tocar Jira por la regla de siempre, que aqui es mas fuerte
+/// que nunca: si el merge no ocurre, LA TARJETA NO SE MUEVE. Una story en `Done`
+/// sin merge le dice al equipo que el trabajo esta entregado cuando sigue en una
+/// rama.
+///
+/// Y el COMENTARIO va antes del MOVIMIENTO, igual que en `apply_changes_requested`
+/// y por lo mismo: contar que el PR se mergeo es lo IRREEMPLAZABLE —es la unica
+/// linea que queda en el historial de la tarjeta— y mover es lo opcional, porque
+/// hay workflows que no ofrecen el salto. Cuando algo tiene que perderse, se
+/// pierde lo prescindible.
+///
+/// # LA MARCA LOCAL NO SE ESCRIBE AQUI
+///
+/// El orden LOCAL-PRIMERO lo cumple quien llama: la marca del merge se anota en
+/// disco ANTES de entrar aqui a hablar con Jira. Este modulo secuencia y no tiene
+/// estado propio; ver `app::merge_selected`.
+///
+/// # EL MERGE NO SE REINTENTA
+///
+/// Ni aqui ni en `github::merge_pr`. Un fallo se propaga con su causa y el que
+/// decide si vuelve a intentarlo es el usuario, pulsando `m` — y solo cuando el
+/// mensaje se lo dice, que no es en el desenlace ambiguo.
+pub fn merge_story(
+    client: &JiraClient,
+    gh: &Gh,
+    story: &MergeRef,
+    mark: &mut dyn FnMut(),
+) -> Result<Merged, MergeError> {
+    // 1. EN QUE ESTA el Pull Request. Sin esto no se mergea: `state` decide, y no
+    // se puede decidir sobre lo que no se ha leido.
+    let state = gh
+        .pr_state(story.worktree_path, story.branch)
+        .map_err(|e| MergeError::Unreadable { source: e })?;
+    let already = match state {
+        // Cerrado sin mergear: se aborta ENTERO. Ni `pr merge` ni tarjeta.
+        crate::github::PrState::Closed => return Err(MergeError::Closed),
+        // Ya mergeado: NO se invoca `pr merge` —lo que ya ocurrio no se repite— y
+        // se sigue con la tarjeta, recordando que ckan no lo hizo.
+        crate::github::PrState::Merged => true,
+        crate::github::PrState::Open { ready: Some(why) } => {
+            return Err(MergeError::NotReady { why })
+        }
+        crate::github::PrState::Open { ready: None } => false,
+    };
+    if !already {
+        // 2. EL MERGE. La primera escritura irreversible del proyecto, sin
+        // reintentos y sin estrategia (ver `github::merge_pr`).
+        gh.merge_pr(story.worktree_path, story.branch)
+            .map_err(|e| MergeError::Failed { source: e })?;
+    }
+    // 3. LA MARCA LOCAL, antes de hablar con Jira. Es el orden LOCAL-PRIMERO: si
+    // Jira no contesta, el usuario ve igual en su tablero que el PR se mergeo, y
+    // ademas es lo que impide que un segundo `m` vuelva a mergear.
+    //
+    // Se recibe como callback y no se escribe aqui porque este modulo NO TIENE
+    // ESTADO PROPIO ni conoce el store; lo que si le corresponde es decidir EN QUE
+    // PUNTO de la secuencia ocurre, que es justo lo que un `store.set_merged()`
+    // suelto en `app.rs` no podria garantizar.
+    mark();
+    let mut out = Landed::default();
+    // 4. EL COMENTARIO, con la url... NO: con lo que consta. Es UN solo comentario
+    // —el hito es el merge y solo hay uno— y su texto distingue quien lo mergeo,
+    // porque decir "merged by ckan" de un merge ajeno seria afirmar lo que no
+    // ocurrio. El prefijo `ckan · ` lo pone `add_comment`.
+    let text = if already {
+        "pull request was already merged"
+    } else {
+        "pull request merged"
+    };
+    if let Err(e) = client.add_comment(story.key, text) {
+        out.comment_rejected = matches!(e, JiraError::BadResponse { .. });
+        out.comment_failed = Some(e.to_string());
+    }
+    // 5. LA TARJETA, al estado terminal. NO se inventa estado si el workflow no
+    // ofrece ninguno: se avisa con el error TIPADO, igual que `move_to_dev`.
+    match move_to_done(client, story.key) {
+        Ok(to) => out.moved_to = Some(to),
+        Err(e) => {
+            out.no_done_state = matches!(e, JiraError::TransitionUnavailable { .. });
+            out.move_failed = Some(e.to_string());
+        }
+    }
+    Ok(if already {
+        Merged::AlreadyMerged(out)
+    } else {
+        Merged::Done(out)
+    })
+}
+
+/// Mueve la story al primer estado terminal que su workflow acepte.
+///
+/// Misma mecanica que `move_to_dev`, `move_to_blocked` y `move_to_review`, y por
+/// las mismas razones, INCLUIDA la lectura unica: el nombre lo configura cada
+/// proyecto, los candidatos se buscan en la lista de un solo GET, y un fallo que
+/// NO sea "ese estado no esta disponible" se propaga en vez de reintentar una
+/// escritura que puede haberse aplicado ya.
+fn move_to_done(client: &JiraClient, key: &str) -> Result<String, JiraError> {
+    client.transition_to_first_of(key, DONE_STATES).map(|t| t.to)
+}
+
+/// Si un nombre de estado es TERMINAL: uno de los que `DONE_STATES` ofrece.
+///
+/// Existe porque el tablero descarta lo terminal por `statusCategory` y no por el
+/// nombre (`jira_board::column_for`), asi que quien recoloca una tarjeta MOVIDA
+/// POR CKAN tiene que poder decidir que categoria ponerle sin volver a la API.
+/// Cablear `"indeterminate"` para todo destino era cierto mientras los destinos
+/// eran de trabajo vivo, y con el merge deja de serlo: una story mergeada seguiria
+/// pintandose en TODO. Ver `app::set_story_status`.
+///
+/// Compara con el mismo plegado que el resto de la aplicacion, igual que
+/// `is_dev_state`, para que `DONE` y `done` sean el mismo estado.
+pub fn is_done_state(status: &str) -> bool {
+    let s = crate::jira::normalize_status(status);
+    DONE_STATES
+        .iter()
+        .any(|d| crate::jira::normalize_status(d) == s)
+}
+
 /// Si un nombre de estado ya es de desarrollo. Compara con el mismo plegado que
 /// usa el resto de la aplicacion, para que `IN PROGRESS` y `in  progress` sean
 /// el mismo estado.
@@ -2789,8 +3137,8 @@ mod tests {
     }
 
     #[test]
-    fn the_three_state_lists_are_read_in_the_order_they_are_written() {
-        // LAS TRES DOCS DICEN "en orden de preferencia" Y NADIE LO COMPROBABA:
+    fn the_four_state_lists_are_read_in_the_order_they_are_written() {
+        // LAS DOCS DICEN "en orden de preferencia" Y NADIE LO COMPROBABA:
         // invertir `DEV_STATES`, `BLOCKED_STATES` y `REVIEW_STATES` a la vez
         // dejaba las 511 pruebas en verde. El test que existia vivia en
         // `jira.rs` y ataba el MECANISMO con un literal copiado a mano, asi que
@@ -2800,6 +3148,10 @@ mod tests {
         // hay test en `jira.rs`— sino la TABLA: cual de los nombres manda cuando
         // el proyecto ofrece TODOS. Que mande otro no es un detalle de estilo,
         // porque la tarjeta acaba en una columna distinta del tablero.
+        //
+        // `DONE_STATES` entra aqui EL DIA QUE NACE, y no despues: es la lista que
+        // decide donde acaba una story MERGEADA, o sea la que se aplica detras de
+        // la unica operacion que no se deshace.
         assert_eq!(
             first_offered(DEV_STATES),
             "In Dev",
@@ -2815,6 +3167,12 @@ mod tests {
             "In Review",
             "el preferido para revision es el PRIMERO de REVIEW_STATES"
         );
+        assert_eq!(
+            first_offered(DONE_STATES),
+            "Done",
+            "el preferido para lo entregado es el PRIMERO de DONE_STATES, y `Done` \
+             esta MEDIDO en RM y VT"
+        );
 
         // Y el orden ENTERO, no solo la cabeza: con solo la primera atada,
         // intercambiar las dos ultimas de cada lista seguiria pasando. Los
@@ -2823,6 +3181,39 @@ mod tests {
         assert_eq!(DEV_STATES, &["In Dev", "In Development", "In Progress"]);
         assert_eq!(BLOCKED_STATES, &["Blocked", "Impediment", "On Hold"]);
         assert_eq!(REVIEW_STATES, &["In Review", "Review", "Code Review"]);
+        assert_eq!(DONE_STATES, &["Done", "Closed", "Resolved"]);
+    }
+
+    #[test]
+    fn a_done_state_is_never_also_one_of_the_live_states() {
+        // Si un nombre estuviera en dos listas, mergear una story podria moverla a
+        // un estado de trabajo vivo —o arrancarla podria darla por entregada— y
+        // las columnas dejarian de significar algo. Es el gemelo de
+        // `a_review_state_is_never_also_a_dev_or_blocked_state`, y hace falta
+        // porque el destino del merge es el UNICO que ademas hace desaparecer la
+        // tarjeta del tablero.
+        for d in DONE_STATES {
+            assert!(!is_dev_state(d), "{} esta tambien en DEV_STATES", d);
+            assert!(!is_blocked_state(d), "{} esta tambien en BLOCKED_STATES", d);
+            assert!(
+                !REVIEW_STATES
+                    .iter()
+                    .any(|r| crate::jira::normalize_status(r) == crate::jira::normalize_status(d)),
+                "{} esta tambien en REVIEW_STATES",
+                d
+            );
+        }
+        // Y LA SONDA DE CONTROL POR EL OTRO LADO: `is_done_state` tiene que
+        // reconocer a los suyos. Sin ella, un `is_done_state` que devolviera
+        // siempre `false` pasaria todo lo de arriba — y con el, una story mergeada
+        // se quedaria con categoria de trabajo vivo y volveria a TODO.
+        for d in DONE_STATES {
+            assert!(is_done_state(d), "{} tiene que ser terminal", d);
+        }
+        // Con el mismo plegado que el resto de la aplicacion.
+        assert!(is_done_state("DONE"), "el plegado tiene que ser el de siempre");
+        assert!(is_done_state(" done "), "y tolerante a espacios");
+        assert!(!is_done_state("In Progress"));
     }
 
     #[test]
@@ -3806,4 +4197,361 @@ mod tests {
         assert!(matches!(e, GhError::Missing { .. }), "{:?}", e);
     }
 
+    // ---- EL MERGE (T14) --------------------------------------------------
+
+    #[test]
+    fn every_merge_error_says_its_cause_and_fits_the_status_bar() {
+        // EL ROJO DICE LA CAUSA, y CABE. Los cuatro desenlaces de `MergeError` mas
+        // las cuatro causas de `NotMergeable`, con la clave larga: son mensajes que
+        // acaban en 78 columnas de una linea sin wrap, asi que lo que no quepa NO
+        // SE VE — y lo que se caeria es la instruccion, que va detras del
+        // veredicto.
+        //
+        // Cada caso declara lo que TIENE QUE DECIR, y lo que NO PUEDE decir. Lo
+        // segundo es lo que ata la regla de la operacion irreversible: el desenlace
+        // ambiguo no puede ofrecer reintentar.
+        let cases: Vec<(MergeError, &str, Option<&str>)> = vec![
+            (
+                MergeError::Closed,
+                "card NOT moved",
+                // Un PR cerrado no se reabre pulsando nada, asi que no se ofrece
+                // ninguna tecla: una instruccion que no funciona es peor que
+                // ninguna.
+                Some("press m"),
+            ),
+            (
+                MergeError::NotReady {
+                    why: crate::github::NotMergeable::Conflicting,
+                },
+                "conflicts with the base branch",
+                None,
+            ),
+            (
+                MergeError::NotReady {
+                    why: crate::github::NotMergeable::ChecksPending,
+                },
+                "checks still running",
+                None,
+            ),
+            (
+                MergeError::NotReady {
+                    why: crate::github::NotMergeable::BranchProtected,
+                },
+                "the base branch blocks it",
+                None,
+            ),
+            (
+                MergeError::NotReady {
+                    why: crate::github::NotMergeable::StillComputing,
+                },
+                "GitHub is still checking it",
+                None,
+            ),
+            (
+                MergeError::Unreadable {
+                    source: GhError::ReviewsFailed {
+                        detail: "could not resolve to a PullRequest with the branch".into(),
+                    },
+                },
+                // Aqui NO se invoco `pr merge`, asi que reintentar es seguro y la
+                // tecla que se nombra existe.
+                "press m again",
+                None,
+            ),
+            (
+                MergeError::Failed {
+                    source: GhError::MergeFailed {
+                        detail: "GraphQL: Base branch was modified. Review and try again".into(),
+                    },
+                },
+                "NOT merged · card NOT moved · press m to try again",
+                None,
+            ),
+            // EL DESENLACE AMBIGUO. El merge PUEDE haber ocurrido, asi que no se
+            // afirma que no y NO se ofrece reintentar: un segundo `m` a ciegas
+            // sobre un merge que quiza ya paso es justo lo que no se puede hacer.
+            (
+                MergeError::Failed {
+                    source: GhError::TimedOut {
+                        what: "pr merge feat/project-1234".into(),
+                        secs: 60,
+                    },
+                },
+                "MERGE UNCONFIRMED · check GitHub before retrying",
+                Some("try again"),
+            ),
+            (
+                MergeError::Failed {
+                    source: GhError::LostChild {
+                        what: "pr merge feat/project-1234".into(),
+                        source: "No child processes (os error 10)".into(),
+                    },
+                },
+                "MERGE UNCONFIRMED · check GitHub before retrying",
+                Some("try again"),
+            ),
+        ];
+        for (e, must_say, must_not_say) in cases {
+            // La clave delante, que es como lo compone `app::run_merge`.
+            let msg = format!("{} · {}", LONG_KEY, e);
+            assert!(msg.contains(must_say), "falta lo accionable: {}", msg);
+            if let Some(banned) = must_not_say {
+                assert!(
+                    !msg.contains(banned),
+                    "este desenlace no puede decir {:?}: {}",
+                    banned,
+                    msg
+                );
+            }
+            // La cabecera es todo menos el ultimo campo libre, igual que en
+            // `every_publish_error_fits_the_status_bar_with_a_long_key`.
+            let head = msg.rsplit_once(" · ").map(|(h, _)| h).unwrap_or(&msg);
+            assert!(
+                head.chars().count() <= BAR_COLS,
+                "{} columnas para {} de barra, se corta lo accionable: {}",
+                head.chars().count(),
+                BAR_COLS,
+                msg
+            );
+            // Y lo accionable tiene que VERSE dentro de esas 78 columnas, no solo
+            // estar en la cadena: un `contains` sobre el mensaje entero pasaria
+            // aunque cayera en la columna 90.
+            let visible: String = msg.chars().take(BAR_COLS).collect();
+            assert!(
+                visible.contains(must_say),
+                "lo accionable no se VE en las primeras {} columnas: {}",
+                BAR_COLS,
+                msg
+            );
+        }
+    }
+
+    #[test]
+    fn the_ambiguous_merge_never_offers_to_retry_and_the_certain_one_does() {
+        // LA SONDA INVERTIDA de la regla de arriba, y por eso va aparte: el test
+        // anterior comprueba que el ambiguo NO dice "try again", y esto comprueba
+        // que el MISMO codigo SI lo dice cuando consta que no ocurrio. Sin esta
+        // mitad, un `Display` que nunca ofreciera reintentar pasaria aquel — y
+        // dejaria sin instruccion el unico caso en que reintentar es correcto.
+        let certain = MergeError::Failed {
+            source: GhError::MergeFailed {
+                detail: "GraphQL: Base branch was modified".into(),
+            },
+        };
+        let ambiguous = MergeError::Failed {
+            source: GhError::TimedOut {
+                what: "pr merge feat/rm-9".into(),
+                secs: 60,
+            },
+        };
+        assert!(
+            certain.to_string().contains("press m to try again"),
+            "cuando consta que no ocurrio, reintentar es seguro: {}",
+            certain
+        );
+        assert!(
+            !ambiguous.to_string().contains("try again"),
+            "cuando NO consta, reintentar podria mergear dos veces: {}",
+            ambiguous
+        );
+        // Y LA CLAUSULA DE QUE EL MERGE PUDO OCURRIR SIGUE LLEGANDO, aunque ya no
+        // este en el veredicto: la trae el error de `gh` que va detras. Se
+        // comprueba aqui y no en el test de anchos porque alli lo que se mide es la
+        // CABECERA —lo que no se puede recortar— y esta clausula vive en el campo
+        // libre. Sin esta asercion, el recorte que hizo caber la cabecera podria
+        // haberse llevado por delante lo unico que dice que hay algo que mirar.
+        assert!(
+            ambiguous
+                .to_string()
+                .contains("the merge may have gone through anyway"),
+            "el usuario tiene que enterarse de que el merge PUDO ocurrir: {}",
+            ambiguous
+        );
+        // Y la clasificacion es la MISMA que decide la creacion del PR, no otra
+        // inventada: `pr_is_unconfirmed` es el eje del que esto depende.
+        let MergeError::Failed { source: c } = &certain else {
+            unreachable!("el caso se acaba de construir")
+        };
+        let MergeError::Failed { source: a } = &ambiguous else {
+            unreachable!("el caso se acaba de construir")
+        };
+        assert!(!c.pr_is_unconfirmed(), "{}", c);
+        assert!(a.pr_is_unconfirmed(), "{}", a);
+    }
+
+    #[test]
+    fn the_local_mark_happens_before_the_first_request_to_jira() {
+        // EL ORDEN LOCAL-PRIMERO, OBSERVADO Y NO LEIDO.
+        //
+        // "La marca en disco ANTES de hablar con Jira" es una afirmacion sobre el
+        // ORDEN de dos efectos, y el test que solo mira el estado FINAL no la ata:
+        // MEDIDO, moviendo el `mark()` detras de las dos peticiones la suite
+        // seguia verde, porque el estado final es el mismo. Un test que no puede
+        // fallar con la mutacion puesta no ata nada.
+        //
+        // Lo que si la ata es OBSERVAR EL MOMENTO: el callback apunta cuantas
+        // peticiones habia recibido el servidor cuando le tocó. Con el orden bueno
+        // son CERO; con el `mark()` detras del comentario y la transicion serian
+        // tres.
+        //
+        // Importa porque lo que hay entre el merge y la marca es la ventana en la
+        // que un corte deja el Pull Request MERGEADO y sin ningun rastro local, o
+        // sea la story a un `m` de que alguien pida un SEGUNDO merge.
+        let scratch = crate::testtmp::Scratch::new("orch-merge-order");
+        let cwd = scratch.join("wt");
+        std::fs::create_dir_all(&cwd).expect("el test necesita su directorio");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let base = counting_jira(seen.clone());
+        let client = crate::jira::JiraClient::new(&crate::config::JiraConfig {
+            url: base,
+            email: "x@example.com".into(),
+            token: crate::config::Secret::new("t"),
+        });
+        let gh = Gh::at(crate::github::fake_gh_for_tests("gh-merge-ok"));
+        // Lo que el callback VE en el momento en que se le llama.
+        let at_mark = std::sync::Arc::new(std::sync::Mutex::new(None::<usize>));
+        let probe = at_mark.clone();
+        let seen_for_cb = seen.clone();
+        let out = merge_story(
+            &client,
+            &gh,
+            &MergeRef {
+                key: "RM-9",
+                worktree_path: &cwd,
+                branch: "feat/rm-9",
+            },
+            &mut || {
+                let n = *seen_for_cb.lock().expect("el contador del servidor");
+                *probe.lock().expect("la sonda") = Some(n);
+            },
+        );
+        assert!(out.is_ok(), "el merge tiene que salir bien: {:?}", out.err());
+        let at = at_mark
+            .lock()
+            .expect("la sonda")
+            .expect("el callback tiene que haberse llamado");
+        assert_eq!(
+            at, 0,
+            "cuando se escribe la marca, Jira todavia no ha recibido NADA. Vio {} \
+             peticiones, o sea que la marca va detras de la parte remota: un corte \
+             ahi deja el PR mergeado sin rastro local",
+            at
+        );
+        // SONDA DE CONTROL: el servidor SI recibio peticiones despues, o sea que el
+        // cero de arriba es un orden y no un servidor mudo. Sin esto, un montaje en
+        // el que Jira nunca se llamara pasaria la asercion anterior.
+        let total = *seen.lock().expect("el contador del servidor");
+        assert!(
+            total > 0,
+            "el montaje tiene que llegar a hablar con Jira: si no, el 0 de arriba \
+             no significa nada"
+        );
+    }
+
+    /// Un Jira que CUENTA las peticiones que recibe y contesta a todas.
+    ///
+    /// Existe para poder observar el ORDEN de los efectos y no solo su resultado:
+    /// el contador se lee DESDE DENTRO de la secuencia. Es la costura minima que
+    /// hace falta, y vive aqui —en el modulo que secuencia— porque es aqui donde
+    /// el orden se decide.
+    fn counting_jira(seen: std::sync::Arc<std::sync::Mutex<usize>>) -> String {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("el test necesita un puerto local");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("el socket tiene direccion")
+        );
+        std::thread::spawn(move || {
+            use std::io::Write;
+            while let Ok((mut sock, _)) = listener.accept() {
+                // Se lee hasta tener el cuerpo entero, por lo mismo que en
+                // `app::recording_server`: ureq manda cabeceras y cuerpo en
+                // escrituras distintas.
+                let mut req = String::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = crate::testtmp::read_uninterrupted(&mut sock, &mut buf);
+                    if n == 0 {
+                        break;
+                    }
+                    req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    let want: usize = req
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    match req.split_once("\r\n\r\n") {
+                        Some((_, body)) if body.len() >= want => break,
+                        _ => continue,
+                    }
+                }
+                // SE CUENTA AL RECIBIR, antes de contestar: lo que se quiere saber
+                // es cuando LLEGO la peticion, no cuando se resolvio.
+                if let Ok(mut n) = seen.lock() {
+                    *n += 1;
+                }
+                let head = req.lines().next().unwrap_or("").to_string();
+                let body = if head.contains("/transitions") && head.starts_with("GET") {
+                    r#"{"transitions":[{"id":"31","name":"Finish","to":{"name":"Done"}}]}"#
+                } else {
+                    r#"{"id":"1","self":"http://x/1"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn a_pull_request_that_is_not_open_is_never_merged() {
+        // LA SONDA DE CONTROL DE LA SECUENCIA, medida CONTANDO invocaciones con un
+        // `gh` de mentira que REGISTRA: sin ella, un test que solo mira el
+        // desenlace no distingue "no mergeo por conflicto" de "no mergea nunca".
+        //
+        // Los tres casos que NO pueden invocar `pr merge`: cerrado, con
+        // conflictos, y ya mergeado. Y el CUARTO —el que si mergea— es la sonda
+        // que demuestra que este test puede fallar.
+        let scratch = crate::testtmp::Scratch::new("orch-merge-guard");
+        let cases: [(&str, bool); 4] = [
+            ("gh-merge-closed", false),
+            ("gh-merge-conflict", false),
+            ("gh-merge-already", false),
+            // LA SONDA: con este `gh`, `pr merge` SI tiene que invocarse.
+            ("gh-merge-ok", true),
+        ];
+        for (name, wants_merge) in cases {
+            let cwd = scratch.join(name).join("wt");
+            std::fs::create_dir_all(&cwd).expect("el test necesita su directorio");
+            let gh = Gh::at(crate::github::fake_gh_for_tests(name));
+            // La lectura del estado, que es lo que decide. Se llama a `pr_state` y
+            // NO a `merge_story` porque aqui no hay Jira: lo que se mide es el
+            // guarda, y montar un servidor solo para eso mediria otra cosa.
+            let state = gh.pr_state(&cwd, "feat/rm-9").expect("el estado se lee");
+            let mergeable = matches!(state, crate::github::PrState::Open { ready: None });
+            if mergeable {
+                gh.merge_pr(&cwd, "feat/rm-9").expect("el merge sale bien");
+            }
+            let log = std::fs::read_to_string(cwd.parent().unwrap_or(&cwd).join(".gh-log"))
+                .unwrap_or_default();
+            let merges = log.lines().filter(|l| l.starts_with("pr merge")).count();
+            assert_eq!(
+                merges,
+                usize::from(wants_merge),
+                "{}: se esperaban {} invocaciones de `pr merge` y hubo {}. Log: {:?}",
+                name,
+                usize::from(wants_merge),
+                merges,
+                log
+            );
+        }
+    }
 }

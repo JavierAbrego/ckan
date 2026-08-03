@@ -38,6 +38,18 @@ use crate::jira::{normalize_status, Story};
 /// y seguiria siendo terminal.
 const CAT_DONE: &str = "done";
 
+/// La categoria terminal, para quien MUEVE una tarjeta a un estado terminal sin
+/// volver a preguntarle a la API.
+///
+/// Existe porque `column_for` decide con este campo y no con el nombre del estado,
+/// asi que quien recoloca una story movida por ckan tiene que poder ponerle la
+/// categoria correcta. Devolver LA CONSTANTE y no una copia es lo que hace que un
+/// cambio aqui llegue a los dos sitios: un literal `"done"` escrito en `app.rs`
+/// seria un literal copiado que no ata la constante. Ver `app::set_story_status`.
+pub fn done_category() -> &'static str {
+    CAT_DONE
+}
+
 /// SUPUESTO FRAGIL: los nombres de estado son texto libre que cada proyecto
 /// configura a su gusto, asi que este mapa es una convencion, no una garantia.
 /// Esta aislado aqui arriba para que anadir el estado de un flujo nuevo sea una

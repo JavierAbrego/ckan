@@ -101,6 +101,35 @@ const COMMENTED: &str = "COMMENTED";
 /// nuevo.
 const DISMISSED: &str = "DISMISSED";
 
+/// El `state` de un Pull Request YA MERGEADO. Es lo que `gh pr view --json state`
+/// devuelve, y vive aqui con los estados de review por la misma razon: es parte
+/// del formato de `gh`, y quien decide QUE HACER con un PR no tiene por que saber
+/// como los deletrea GitHub.
+const PR_MERGED: &str = "MERGED";
+/// El de un Pull Request CERRADO SIN MERGEAR.
+const PR_CLOSED: &str = "CLOSED";
+/// El de un Pull Request todavia abierto.
+const PR_OPEN: &str = "OPEN";
+
+/// El `mergeStateStatus` de un PR con conflictos con la rama base.
+const MSS_CONFLICTING: &str = "CONFLICTING";
+/// El de un PR bloqueado por la PROTECCION de la rama base: checks obligatorios
+/// que no pasan, revisiones que faltan, o permisos que no se tienen. GitHub no
+/// distingue cual de las tres con este campo.
+const MSS_BLOCKED: &str = "BLOCKED";
+/// Los de un PR cuyos checks AUN ESTAN CORRIENDO. Son dos nombres del mismo
+/// hecho: `PENDING` es "en marcha" y `EXPECTED` es "declarado y todavia sin
+/// empezar". Los dos son transitorios y su instruccion es la misma —esperar—, asi
+/// que comparten causa.
+const MSS_PENDING: &[&str] = &["PENDING", "EXPECTED"];
+/// El de un PR que GitHub aun esta calculando. `mergeable` viene `UNKNOWN` con el.
+const MSS_UNKNOWN: &str = "UNKNOWN";
+
+/// El `mergeable` de un PR que GitHub dice que NO se puede mergear.
+const MERGEABLE_CONFLICTING: &str = "CONFLICTING";
+/// El de un PR cuyo calculo aun no ha terminado.
+const MERGEABLE_UNKNOWN: &str = "UNKNOWN";
+
 /// El veredicto de un review YA ENVIADO.
 ///
 /// Es un enum y no el `&str` que da `gh` porque quien decide que hacer con un
@@ -169,6 +198,78 @@ pub struct PrReviews {
     pub reviews: Vec<Review>,
 }
 
+/// POR QUE un Pull Request abierto no se puede mergear AHORA.
+///
+/// Es un enum y no una cadena porque cada motivo se arregla de una forma distinta
+/// —resolver conflictos, esperar a los checks, pedir permisos— y un "not
+/// mergeable" a secas no le dice al usuario cual de ellas le toca. Es el criterio
+/// de `GhError`: uno por CAUSA.
+///
+/// Se construye desde `parse_pr_state` y SOLO se mira cuando el `state` es `OPEN`:
+/// un PR ya mergeado o ya cerrado no tiene "razon para no poder mergearse", tiene
+/// un desenlace. Ver `PrState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotMergeable {
+    /// La rama tiene conflictos con la base. Los resuelve el usuario en su
+    /// worktree; ckan no los toca.
+    Conflicting,
+    /// Los checks todavia estan corriendo. Es TRANSITORIO y por eso se distingue
+    /// del resto: no hay nada que arreglar, solo que esperar.
+    ChecksPending,
+    /// La rama base esta protegida y sus condiciones no se cumplen: checks
+    /// obligatorios en rojo, revisiones que faltan, o permisos que el usuario no
+    /// tiene. `gh` no distingue cual de las tres —todas dan el mismo
+    /// `mergeStateStatus`— asi que el mensaje manda mirar el PR.
+    BranchProtected,
+    /// GitHub aun no ha terminado de calcular si se puede mergear. Es
+    /// TRANSITORIO como `ChecksPending` y su instruccion es la misma —esperar—
+    /// pero se separa porque la causa es otra: aqui no hay checks corriendo, hay
+    /// una respuesta que todavia no existe.
+    StillComputing,
+}
+
+impl std::fmt::Display for NotMergeable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Cada causa con SU instruccion, y todas de tamano fijo: esto acaba en la
+        // barra de estado detras de la clave, que son 78 columnas sin wrap. Un
+        // texto libre aqui se comeria el veredicto que lo precede.
+        match self {
+            NotMergeable::Conflicting => write!(f, "conflicts with the base branch · resolve them and push"),
+            NotMergeable::ChecksPending => write!(f, "checks still running · try again when they finish"),
+            NotMergeable::BranchProtected => write!(f, "the base branch blocks it · check the PR on GitHub"),
+            NotMergeable::StillComputing => write!(f, "GitHub is still checking it · try again in a moment"),
+        }
+    }
+}
+
+/// EN QUE ESTA un Pull Request: que le paso, y —solo si sigue abierto— si se
+/// puede mergear ahora.
+///
+/// # `state` PRIMERO, y `mergeable` DESPUES
+///
+/// Son preguntas DISTINTAS y el orden no es un detalle de estilo: `state` dice QUE
+/// LE PASO al PR y `mergeable` dice SI SE PUEDE MERGEAR AHORA. Decidir con
+/// `mergeable` seria decidir con el SINTOMA —un PR ya mergeado tambien deja de ser
+/// mergeable, y uno CERRADO SIN MERGEAR tambien— asi que los tres desenlaces se
+/// confundirian en uno. Y el mensaje seria el peor de los tres: decir "merged"
+/// cuando lo mergeo otro AFIRMA ALGO QUE NO OCURRIO.
+///
+/// Por eso este tipo tiene el `state` en la RAIZ del enum y el `mergeable` DENTRO
+/// de la variante `Open`: el compilador no deja mirar lo segundo sin haber
+/// resuelto lo primero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrState {
+    /// YA ESTABA MERGEADO. No lo mergeo ckan y no hay que invocar `pr merge`.
+    Merged,
+    /// CERRADO SIN MERGEAR. Ni se mergea ni se mueve la tarjeta: el trabajo se
+    /// descarto, y llevar la story a un estado terminal afirmaria que se
+    /// entrego.
+    Closed,
+    /// Abierto. `ready` dice si ademas se puede mergear ahora, y `None` es que
+    /// SI.
+    Open { ready: Option<NotMergeable> },
+}
+
 /// Lo que puede salir mal al hablar con GitHub. Uno por CAUSA, porque cada uno
 /// se arregla de una forma distinta y un "gh failed" a secas no le dice al
 /// usuario cual de ellas le toca.
@@ -224,6 +325,32 @@ pub enum GhError {
     /// como "no hay reviews" seria dar por bueno lo que no consta, y el efecto
     /// seria callar un `CHANGES_REQUESTED` para siempre.
     BadReviews { detail: String },
+    /// `gh pr merge` fallo, y GitHub explico por que.
+    ///
+    /// Variante APARTE de `PrFailed`, y por el criterio de siempre —el arreglo es
+    /// otro— pero aqui pesa ademas el DESENLACE: `PrFailed` habla de un PR que no
+    /// se pudo crear y su instruccion es reintentar, mientras que un merge NO SE
+    /// REINTENTA A CIEGAS. Compartir variante con la creacion habria hecho que el
+    /// mensaje de la operacion irreversible heredara la instruccion de la
+    /// reversible.
+    ///
+    /// Aqui SI consta que el merge no ocurrio: `gh` fallo y lo explico. Lo que no
+    /// consta es en `TimedOut` y `LostChild`, que estan en `pr_is_unconfirmed`.
+    MergeFailed { detail: String },
+    /// `gh` contesto al preguntar por el estado del PR, pero su JSON no se pudo
+    /// leer.
+    ///
+    /// Es la misma clase que `BadReviews` —"un codigo de salida no prueba un
+    /// efecto", aplicada a esta lectura— y variante propia por la misma razon que
+    /// aquella lo es de `ReviewsFailed`: lo que hay roto es el FORMATO de la
+    /// salida, no la sesion ni la red, asi que mirar `gh auth status` no arregla
+    /// nada.
+    ///
+    /// Y no se puede compartir con `BadReviews` aunque el arreglo se parezca: esta
+    /// lectura decide si se MERGEA, y tratar una salida ilegible como "no
+    /// mergeable" —o peor, como "mergeable"— seria decidir sobre la operacion
+    /// irreversible con una ignorancia disfrazada de dato.
+    BadPrState { detail: String },
     /// Se perdio la pista de un `gh` que YA ESTABA CORRIENDO: el sondeo que
     /// pregunta si termino fallo.
     ///
@@ -261,6 +388,19 @@ impl GhError {
     /// faltaba: el proceso ARRANCO, asi que su peticion pudo llegar a GitHub
     /// antes de que dejaramos de poder preguntarle. Mientras caia en `Missing`
     /// —que NO esta aqui— ese caso se reportaba como un PR que seguro no existe.
+    ///
+    /// # LA MISMA FUNCION DECIDE EL DESENLACE DEL MERGE, y no otra
+    ///
+    /// Un `gh pr merge` cortado deja EXACTAMENTE el mismo desenlace que un `gh pr
+    /// create` cortado: la peticion pudo llegar al servidor despues de que
+    /// dejaramos de esperar. Inventar una segunda clasificacion para el merge
+    /// habria sido duplicar esta regla —y arreglarla luego en un sitio y no en el
+    /// otro—, que es el defecto de la instancia en vez de la clase. Lo que cambia
+    /// es QUE se afirma con ella (ahi puede haber un PR huerfano, aqui un merge
+    /// que ya ocurrio), y eso lo redacta quien escribe el mensaje.
+    ///
+    /// `MergeFailed` NO entra, igual que `PrFailed`: ahi `gh` fallo y lo explico,
+    /// asi que consta que el merge no se hizo.
     pub fn pr_is_unconfirmed(&self) -> bool {
         matches!(
             self,
@@ -352,31 +492,64 @@ impl std::fmt::Display for GhError {
             // operacion PUDO completarse en el servidor es lo que distingue este
             // caso de un fallo normal, y es lo que decide que hacer (mirarlo, no
             // reintentar a ciegas).
+            //
+            // LA CLAUSULA AMBIGUA LA NOMBRA `maybe_did`, y no es un literal:
+            // este mismo error lo produce ahora tambien `merge_pr`, y decir "it
+            // may have opened the PR anyway" de un `pr merge` cortado seria
+            // afirmar algo que no tiene nada que ver con lo que se pidio. Ver
+            // `maybe_did`.
             GhError::TimedOut { what, secs } => write!(
                 f,
-                "gh {} did not answer in {}s and was stopped; it may have opened the PR anyway",
-                what, secs
+                "gh {} did not answer in {}s and was stopped; {}",
+                what,
+                secs,
+                maybe_did(what)
             ),
             // Ni una palabra sobre instalar nada: `gh` ESTABA corriendo. Lo que
             // paso —se perdio la pista y por eso se le paro— va delante; el error
             // del sistema, que es el campo de longitud libre, detras. Y se dice
-            // que PUDO abrirse el PR con las mismas palabras que `TimedOut`,
-            // porque el desenlace es el mismo de ambiguo.
+            // que PUDO COMPLETARSE con las mismas palabras que `TimedOut`, porque
+            // el desenlace es el mismo de ambiguo.
             //
             // AQUI NO VA INSTRUCCION, y es deliberado, igual que en `TimedOut`.
             // Llevaba "Press p to try again" y era un defecto doble: `p` NO
-            // EXISTE entre las teclas de `main.rs` —`? J K R Y c d e h j k l n q
-            // r s y`— asi que mandaba pulsar una tecla muerta; y `LostChild`
+            // EXISTE entre las teclas de `main.rs` —`? J K R Y c d e h j k l m n
+            // q r s y`— asi que mandaba pulsar una tecla muerta; y `LostChild`
             // entra en `pr_is_unconfirmed`, o sea que el veredicto que precede a
             // este texto es "PR UNCONFIRMED · check GitHub before retrying". Un
             // "try again" detras de eso CONTRADICE al veredicto, y si alguien lo
-            // siguiera de verdad abriria un SEGUNDO PR sobre la misma rama, que
-            // es justo lo que `pr_is_unconfirmed` existe para evitar. La
-            // instruccion correcta —mirar GitHub— ya la pone el orchestrator.
+            // siguiera de verdad abriria un SEGUNDO PR sobre la misma rama —o
+            // pediria un SEGUNDO merge—, que es justo lo que `pr_is_unconfirmed`
+            // existe para evitar. La instruccion correcta —mirar GitHub— ya la
+            // pone el orchestrator.
             GhError::LostChild { what, source } => write!(
                 f,
-                "lost track of gh {} and stopped it; it may have opened the PR anyway: {}",
-                what, source
+                "lost track of gh {} and stopped it; {}: {}",
+                what,
+                maybe_did(what),
+                source
+            ),
+            // El merge que GitHub RECHAZO explicando por que. NO lleva "try
+            // again", y es la regla de la operacion irreversible: un merge no se
+            // reintenta a ciegas. Aqui ademas consta que no ocurrio —`gh` fallo y
+            // lo explico—, asi que lo que el usuario tiene que hacer es mirar el
+            // motivo, que es el campo de longitud libre y por eso va al final.
+            GhError::MergeFailed { detail } => {
+                write!(f, "gh could not merge the pull request: {}", detail)
+            }
+            // Variante propia y con SU instruccion, igual que `BadReviews` la
+            // tiene frente a `ReviewsFailed`: aqui `gh` contesto, o sea que la
+            // sesion vale y mirar `gh auth status` no arreglaria nada. Lo que no
+            // cuadra es el formato de su salida.
+            //
+            // Y NO se dice "ckan retries next cycle", que es lo que si dice
+            // `BadReviews`: esta lectura la dispara el usuario con `m`, no el
+            // polling, asi que prometer un reintento automatico seria prometer
+            // algo que no va a pasar. Lo que reintenta es la tecla, y se nombra.
+            GhError::BadPrState { detail } => write!(
+                f,
+                "gh answered with no readable PR state; press m to try again, check gh --version: {}",
+                detail
             ),
             // Mismo reparto que en las demas: lo que paso y QUE HACER delante, la
             // salida de `gh` —el campo de longitud libre— detras.
@@ -680,6 +853,91 @@ impl Gh {
         parse_reviews(&out.stdout)
     }
 
+    /// EN QUE ESTA el Pull Request de una rama: que le paso, y —solo si sigue
+    /// abierto— si se puede mergear ahora.
+    ///
+    /// Se piden LOS TRES CAMPOS EN UNA SOLA INVOCACION (`state`, `mergeable`,
+    /// `mergeStateStatus`) y no uno por pregunta: es un proceso por consulta, y
+    /// separarlas ademas abriria una ventana en la que el PR puede cambiar entre
+    /// las dos —o sea decidir el merge con un estado y comprobarlo con otro—.
+    ///
+    /// Con el tope de las ESCRITURAS (`GH_TIMEOUT`) y no el corto de los reviews,
+    /// y es deliberado: esta lectura NO se reintenta sola. La dispara el usuario
+    /// con `m` y es el paso previo de una operacion irreversible, asi que cortarla
+    /// pronto no ahorra nada —no corre en ningun bucle— y cuesta que el usuario
+    /// tenga que volver a pulsar. El tope corto existe porque el polling multiplica
+    /// su espera por el numero de stories; aqui no hay bucle que multiplicar.
+    ///
+    /// Salir != 0 SI es un error, igual que en `list_reviews` y por lo mismo: se
+    /// pregunta por una story YA PUBLICADA, o sea que su PR existe, y tratar el
+    /// fallo como "no se puede mergear" seria decidir la operacion mas cara del
+    /// proyecto con una ignorancia disfrazada de dato.
+    pub fn pr_state(&self, worktree: &Path, branch: &str) -> Result<PrState, GhError> {
+        let out = self.run(
+            worktree,
+            &[
+                "pr",
+                "view",
+                branch,
+                "--json",
+                "state,mergeable,mergeStateStatus",
+            ],
+            GH_TIMEOUT,
+        )?;
+        if !out.ok {
+            // Se reutiliza `ReviewsFailed` y NO se inventa variante: es
+            // literalmente el mismo hecho —una LECTURA de `gh pr view` que fallo,
+            // que no deja nada a medias— y su instruccion (mirar `gh auth status`)
+            // es la que toca. La regla es que una variante nueva sea para lo que
+            // hoy NO se distingue, y aqui no hay nada nuevo que distinguir.
+            return Err(GhError::ReviewsFailed {
+                detail: first_line(&out.combined()),
+            });
+        }
+        parse_pr_state(&out.stdout)
+    }
+
+    /// MERGEA el Pull Request de una rama.
+    ///
+    /// # LA PRIMERA ESCRITURA IRREVERSIBLE DEL PROYECTO
+    ///
+    /// Todo lo demas que ckan hace se deshace: una tarjeta vuelve, un comentario se
+    /// borra, un worktree se recrea. Un merge no. De ahi las dos reglas que rigen
+    /// esta funcion y que no son negociables:
+    ///
+    /// - **NO SE REINTENTA NUNCA.** Es la regla del POST de la transicion de Jira
+    ///   —"la peticion pudo haberse aplicado ya en el servidor"— aplicada a la
+    ///   operacion mas cara que hay. Quien llama recibe el error y lo cuenta; nadie
+    ///   vuelve a llamar solo.
+    /// - **NO SE PASA ESTRATEGIA** (`--squash`, `--rebase`, `--merge`). El metodo
+    ///   es POLITICA DEL REPO y GitHub ya la tiene configurada: elegirla aqui seria
+    ///   que ckan decidiera por el equipo como queda su historia, y ademas fallaria
+    ///   en los repos que no permiten el metodo elegido.
+    ///
+    /// Y no se comprueba nada aqui: quien llama ya resolvio con `pr_state` que el
+    /// PR esta `OPEN` y mergeable. Repetir la lectura dentro abriria una segunda
+    /// ventana entre la comprobacion y el uso sin cerrar la primera.
+    ///
+    /// El desenlace AMBIGUO —`TimedOut`, `LostChild`— se reconoce con la misma
+    /// `pr_is_unconfirmed` que ya usa la creacion del PR: un `gh pr merge` cortado
+    /// deja el mismo "puede haber ocurrido" que un `gh pr create` cortado.
+    pub fn merge_pr(&self, worktree: &Path, branch: &str) -> Result<(), GhError> {
+        let out = self.run(worktree, &["pr", "merge", branch], GH_TIMEOUT)?;
+        if !out.ok {
+            return Err(GhError::MergeFailed {
+                detail: first_line(&out.combined()),
+            });
+        }
+        // Y AQUI NO SE EXIGE SALIDA, al reves que en `create_pr`. No es una
+        // relajacion de "un codigo de salida no prueba un efecto": alli lo que se
+        // exige es la URL, que es un VALOR que el llamante necesita y sin el cual
+        // no hay nada que escribir en Jira. Aqui `gh pr merge` no devuelve ningun
+        // valor —solo hace o no hace— asi que no hay nada que leer que pudiera
+        // faltar. Lo que prueba el efecto en este camino es la lectura de `state`
+        // que ya se hizo antes, y la que el usuario puede repetir con `m`.
+        Ok(())
+    }
+
     /// Ejecuta `gh` dentro de un directorio y devuelve su salida SIN juzgarla.
     ///
     /// Un codigo distinto de cero NO se convierte aqui en error: para `gh pr
@@ -888,6 +1146,38 @@ fn lost_child(args: &[&str], e: &std::io::Error) -> GhError {
     }
 }
 
+/// El subcomando de `gh` cuya invocacion se corta a mitad, para poder nombrar QUE
+/// pudo ocurrir de todas formas.
+const MERGE_ARGS: &str = "pr merge";
+
+/// QUE PUDO HABER OCURRIDO cuando la invocacion se corto sin respuesta.
+///
+/// Existe porque `TimedOut` y `LostChild` los producen DOS operaciones con
+/// desenlaces ambiguos DISTINTOS —`pr create` puede haber dejado un PR huerfano,
+/// `pr merge` puede haber mergeado— y la frase llevaba cableado el primero. Con
+/// `merge_pr` usando los mismos dos errores, ese literal habria dicho "it may have
+/// opened the PR anyway" de un merge cortado: afirmar algo que no tiene nada que
+/// ver con lo que se pidio, que es el defecto que este proyecto persigue desde el
+/// principio.
+///
+/// Se mira `what` —la argv QUE NOSOTROS construimos— y no un error por dentro:
+/// esto no es "decidir con la cadena de un error", que es lo que la regla prohibe.
+/// El dato es nuestro, se escribe en `Gh::run` a partir del `&[&str]` de `merge_pr`
+/// y `create_pr`, y aqui solo se lee para redactar. La alternativa —un campo mas en
+/// las dos variantes— obligaria a cada llamante a decir dos veces lo mismo.
+///
+/// El caso que NO es un merge sale con la frase de siempre, y es correcto: las
+/// otras invocaciones que pueden cortarse son las que crean el Pull Request.
+fn maybe_did(what: &str) -> &'static str {
+    if what.starts_with(MERGE_ARGS) {
+        // NO dice "it may have merged it": lo que hay que transmitir es que el
+        // estado NO CONSTA, porque es lo que decide que hacer (mirarlo, y no
+        // volver a pulsar `m` a ciegas).
+        return "the merge may have gone through anyway";
+    }
+    "it may have opened the PR anyway"
+}
+
 /// Por que no se pudo LANZAR `gh`: porque no esta, o porque el directorio desde
 /// el que habia que lanzarlo ya no existe.
 ///
@@ -1079,6 +1369,121 @@ fn parse_reviews(raw: &str) -> Result<PrReviews, GhError> {
     Ok(PrReviews { url, reviews })
 }
 
+/// EN QUE ESTA el Pull Request, leido del JSON de
+/// `gh pr view --json state,mergeable,mergeStateStatus`.
+///
+/// Va aparte de `pr_state` por el mismo motivo que `parse_reviews` va aparte de
+/// `list_reviews`: es toda la logica que puede equivocarse, y asi se prueba entera
+/// SIN lanzar procesos.
+///
+/// # EL `state` SE MIRA PRIMERO, Y ESO ES TODA LA FUNCION
+///
+/// `state` dice QUE LE PASO al PR; `mergeable` dice SI SE PUEDE MERGEAR AHORA. No
+/// son la misma pregunta, y decidir con la segunda seria decidir con el SINTOMA:
+///
+///   - un PR YA MERGEADO deja de ser mergeable, y confundirlo con "no se puede"
+///     dejaria la tarjeta sin llegar nunca al estado terminal aunque el trabajo
+///     este entregado;
+///   - un PR CERRADO SIN MERGEAR tampoco es mergeable, y ese NO puede mover la
+///     tarjeta: el trabajo se descarto.
+///
+/// Por eso `mergeable` y `mergeStateStatus` solo se leen dentro del brazo `OPEN`.
+///
+/// # Por que se mira `mergeStateStatus` ADEMAS de `mergeable`
+///
+/// Porque `mergeable` solo sabe de CONFLICTOS: un PR con los checks a medias, o
+/// con la rama base protegida, viene `MERGEABLE` y `gh pr merge` falla igual. Los
+/// dos campos responden a cosas distintas, y quedarse con uno haria que el
+/// mensaje culpara a la causa equivocada — un rojo que miente sobre su causa es
+/// peor que un rojo.
+///
+/// El orden entre ellos SI es una preferencia: un conflicto se mira antes que los
+/// checks porque es lo que el usuario tiene que arreglar de todas formas, mientras
+/// que unos checks pendientes con un conflicto debajo se resolverian solos... para
+/// volver a fallar por el conflicto.
+///
+/// # Un estado que no reconocemos NO se da por mergeable
+///
+/// Ni `state` ni `mergeable` desconocidos abren el camino al merge. Es la misma
+/// regla que en `parse_reviews` —un estado nuevo de GitHub no dispara trabajo—
+/// pero aqui la consecuencia es mayor: dar por bueno lo que no consta seria
+/// mergear a ciegas. Un `state` que no es ninguno de los tres se reporta como
+/// `BadPrState`, porque no hay nada que se pueda afirmar de el.
+fn parse_pr_state(raw: &str) -> Result<PrState, GhError> {
+    let Some(start) = raw.find('{') else {
+        let seen = first_line(raw);
+        return Err(GhError::BadPrState {
+            detail: if seen.is_empty() {
+                "no output at all".to_string()
+            } else {
+                seen
+            },
+        });
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(&raw[start..]).map_err(|e| GhError::BadPrState {
+            detail: e.to_string(),
+        })?;
+    // `state` tiene que ESTAR: es el campo con el que se decide, y que falte no es
+    // "sigue abierto" — es que esto no es la respuesta que pedimos.
+    let state = v
+        .get("state")
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| GhError::BadPrState {
+            detail: "no state field in the JSON".to_string(),
+        })?;
+    match state {
+        PR_MERGED => return Ok(PrState::Merged),
+        PR_CLOSED => return Ok(PrState::Closed),
+        PR_OPEN => {}
+        // Ni mergeado, ni cerrado, ni abierto: no hay nada que se pueda afirmar,
+        // asi que no se afirma. Tratarlo como `OPEN` seria mergear sobre un estado
+        // que no entendemos.
+        other => {
+            return Err(GhError::BadPrState {
+                detail: format!("unknown PR state: {}", other),
+            })
+        }
+    }
+    // Y AQUI, solo aqui, las dos preguntas de "se puede mergear ahora".
+    let mergeable = v.get("mergeable").and_then(|m| m.as_str()).unwrap_or_default();
+    let status = v
+        .get("mergeStateStatus")
+        .and_then(|m| m.as_str())
+        .unwrap_or_default();
+    let ready = if mergeable == MERGEABLE_CONFLICTING || status == MSS_CONFLICTING {
+        Some(NotMergeable::Conflicting)
+    } else if MSS_PENDING.contains(&status) {
+        // Checks a medias. Se distingue de `BLOCKED` porque la instruccion es otra
+        // —esperar, no arreglar nada— y un rojo que miente sobre su causa es peor
+        // que un rojo.
+        Some(NotMergeable::ChecksPending)
+    } else if status == MSS_BLOCKED {
+        Some(NotMergeable::BranchProtected)
+    } else if mergeable == MERGEABLE_UNKNOWN || status == MSS_UNKNOWN {
+        // GitHub aun no ha terminado de calcularlo. NO se da por mergeable: eso
+        // seria dar por bueno lo que no consta, delante de la operacion
+        // irreversible.
+        Some(NotMergeable::StillComputing)
+    } else {
+        None
+    };
+    Ok(PrState::Open { ready })
+}
+
+/// La ruta de uno de los `gh` de mentira de este modulo, para que OTRO modulo
+/// pueda ejercitar el guarda del merge sin duplicar los scripts.
+///
+/// SOLO TESTS, y se comparten a proposito: escribirlos otra vez en
+/// `orchestrator.rs` seria una segunda copia de un fixture que ya existe —y de la
+/// que ya se sabe que un fixture mal escrito parece un fallo del codigo, diez veces
+/// pagado en este proyecto—. Ademas comparten el `OnceLock` que evita el ETXTBSY
+/// MEDIDO: escribirlos desde otro modulo reabriria esa ventana.
+#[cfg(test)]
+pub fn fake_gh_for_tests(name: &str) -> std::path::PathBuf {
+    tests::fake_gh(name)
+}
+
 /// Lo que dice `gh` cuando el worktree no tiene un remoto de GitHub.
 ///
 /// SUPUESTO FRAGIL, aislado aqui a proposito: `gh` no da codigos de salida
@@ -1135,7 +1540,7 @@ mod tests {
     /// atras. La funcion entra en panico ante un nombre no registrado en vez de
     /// devolver una ruta que no existe, que se leeria como `Missing` y volveria
     /// a disfrazar el fallo.
-    fn fake_gh(name: &str) -> PathBuf {
+    pub(super) fn fake_gh(name: &str) -> PathBuf {
         static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let dir = DIR.get_or_init(|| {
             // Los scripts viven mientras dure el proceso —los ejecutan tests que
@@ -1265,6 +1670,79 @@ mod tests {
         (
             "gh-writes-pid-then-hangs",
             "echo $$ > ../.gh-pid\nexec sleep 30",
+        ),
+        // ---- LOS DEL MERGE (T14) --------------------------------------------
+        //
+        // REGISTRAN, como los del ciclo de review y por lo mismo: un binario falso
+        // que solo contesta mide que ckan hablo con alguien, no CON QUIEN ni QUE le
+        // pidio. Y aqui el registro es ademas la unica prueba de que `pr merge` NO
+        // se invoco en los caminos donde no debe.
+        //
+        // Un PR abierto y mergeable, y el `pr merge` que sale bien.
+        (
+            "gh-merge-ok",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *state*) echo '{\"state\":\"OPEN\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\"}'; exit 0;;\n\
+             'pr merge'*) exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Un PR YA MERGEADO. Si algo invocara `pr merge` sobre el, el log lo dice.
+        (
+            "gh-merge-already",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *state*) echo '{\"state\":\"MERGED\",\"mergeable\":\"UNKNOWN\",\"mergeStateStatus\":\"UNKNOWN\"}'; exit 0;;\n\
+             'pr merge'*) exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Un PR CERRADO SIN MERGEAR.
+        (
+            "gh-merge-closed",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *state*) echo '{\"state\":\"CLOSED\",\"mergeable\":\"UNKNOWN\",\"mergeStateStatus\":\"UNKNOWN\"}'; exit 0;;\n\
+             'pr merge'*) exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // Un PR abierto CON CONFLICTOS. La sonda de control: si `pr merge` se
+        // invocara igual, el log lo dice.
+        (
+            "gh-merge-conflict",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *state*) echo '{\"state\":\"OPEN\",\"mergeable\":\"CONFLICTING\",\"mergeStateStatus\":\"CONFLICTING\"}'; exit 0;;\n\
+             'pr merge'*) exit 0;;\n\
+             esac\nexit 0",
+        ),
+        // El `pr merge` que GITHUB RECHAZA, con el estado leido bien antes. Es lo
+        // que EJECUTA el brazo de error de `merge_pr`, no su formato.
+        (
+            "gh-merge-refused",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *state*) echo '{\"state\":\"OPEN\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\"}'; exit 0;;\n\
+             'pr merge'*) echo 'GraphQL: Base branch was modified' >&2; exit 1;;\n\
+             esac\nexit 0",
+        ),
+        // El `pr merge` QUE SE CUELGA, con el estado leido bien antes: el desenlace
+        // AMBIGUO. `exec` para que el proceso que ckan mata SEA el que duerme; sin
+        // el queda un nieto huerfano 30 s (MEDIDO en `gh-hangs`).
+        (
+            "gh-merge-hangs",
+            "echo \"$@\" >> ../.gh-log\n\
+             case \"$*\" in\n\
+             *state*) echo '{\"state\":\"OPEN\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\"}'; exit 0;;\n\
+             'pr merge'*) exec sleep 30;;\n\
+             esac\nexit 0",
+        ),
+        // Contesta con 0 y un JSON QUE NO TRAE `state`. "Un codigo de salida no
+        // prueba un efecto", aplicado a la lectura que decide el merge.
+        ("gh-merge-nostate", "echo '{\"mergeable\":\"MERGEABLE\"}'"),
+        // La LECTURA del estado que falla del todo.
+        (
+            "gh-merge-unreadable",
+            "echo 'could not resolve to a PullRequest' >&2\nexit 1",
         ),
     ];
 
@@ -2024,6 +2502,359 @@ mod tests {
             "el `gh` del brazo del TOPE sigue en /proc con estado {:?}: el tope \
              existe para no esperar, no para dejar el proceso suelto",
             last
+        );
+    }
+
+    // ---- EL MERGE (T14) --------------------------------------------------
+
+    #[test]
+    fn the_state_of_a_pull_request_is_decided_by_state_and_never_by_mergeable() {
+        // LA DECISION CENTRAL DE T14, medida sobre `parse_pr_state` y no leida.
+        //
+        // `state` dice QUE LE PASO al PR; `mergeable` dice SI SE PUEDE MERGEAR
+        // AHORA. Decidir con el segundo seria decidir con el SINTOMA: un PR ya
+        // mergeado y uno cerrado sin mergear tampoco son mergeables, asi que los
+        // tres desenlaces se confundirian en uno — y el mensaje del peor de ellos
+        // diria "merged" de un merge que ckan no hizo.
+        //
+        // Los dos casos llevan A PROPOSITO un `mergeable`/`mergeStateStatus` que
+        // NO permite distinguirlos entre si (`UNKNOWN` los dos): si el codigo
+        // mirase esos campos primero, no habria forma de que este test pasara.
+        let merged = parse_pr_state(
+            r#"{"state":"MERGED","mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN"}"#,
+        )
+        .expect("un MERGED es una respuesta legitima");
+        assert_eq!(merged, PrState::Merged, "MERGED tiene que leerse como mergeado");
+        let closed = parse_pr_state(
+            r#"{"state":"CLOSED","mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN"}"#,
+        )
+        .expect("un CLOSED es una respuesta legitima");
+        assert_eq!(
+            closed,
+            PrState::Closed,
+            "CLOSED tiene que leerse como cerrado y NO como 'no mergeable': son \
+             desenlaces distintos y solo uno de los dos mueve la tarjeta"
+        );
+        // Y LA SONDA DE CONTROL POR EL OTRO LADO: el mismo `mergeable` de los dos
+        // de arriba, pero con `state: OPEN`, NO puede dar ninguno de esos dos
+        // desenlaces. Sin esto, un `parse_pr_state` que devolviera `Merged` para
+        // todo pasaria los dos asserts anteriores.
+        let open = parse_pr_state(
+            r#"{"state":"OPEN","mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN"}"#,
+        )
+        .expect("un OPEN es una respuesta legitima");
+        assert!(
+            matches!(open, PrState::Open { .. }),
+            "un PR abierto no puede leerse como mergeado ni como cerrado: {:?}",
+            open
+        );
+    }
+
+    #[test]
+    fn every_reason_not_to_merge_is_told_apart_from_the_others() {
+        // EL ROJO DICE LA CAUSA. Cuatro motivos distintos con cuatro arreglos
+        // distintos —resolver conflictos, esperar checks, mirar la proteccion de
+        // la rama, esperar a GitHub— y un "not mergeable" a secas no le dice al
+        // usuario cual le toca. Un rojo que MIENTE sobre su causa es peor que un
+        // rojo.
+        //
+        // Se barren los cuatro con el JSON que `gh` da de verdad, y ademas se
+        // comprueba que sus TEXTOS son distintos entre si: dos causas con el mismo
+        // mensaje son una causa.
+        let cases: &[(&str, &str, NotMergeable)] = &[
+            ("CONFLICTING", "CONFLICTING", NotMergeable::Conflicting),
+            ("MERGEABLE", "PENDING", NotMergeable::ChecksPending),
+            ("MERGEABLE", "EXPECTED", NotMergeable::ChecksPending),
+            ("MERGEABLE", "BLOCKED", NotMergeable::BranchProtected),
+            ("UNKNOWN", "UNKNOWN", NotMergeable::StillComputing),
+        ];
+        let mut texts = Vec::new();
+        for (mergeable, status, want) in cases {
+            let raw = format!(
+                r#"{{"state":"OPEN","mergeable":"{}","mergeStateStatus":"{}"}}"#,
+                mergeable, status
+            );
+            let got = parse_pr_state(&raw).unwrap_or_else(|e| {
+                panic!("{}/{} tiene que leerse: {:?}", mergeable, status, e)
+            });
+            assert_eq!(
+                got,
+                PrState::Open { ready: Some(*want) },
+                "{}/{} tiene que dar {:?}",
+                mergeable,
+                status,
+                want
+            );
+            texts.push(want.to_string());
+        }
+        // Los textos DISTINTOS entre si, no solo los enums. Un enum con cuatro
+        // variantes cuyo `Display` dijera lo mismo no distingue nada para el
+        // usuario, que es quien lee.
+        texts.sort();
+        let before = texts.len();
+        texts.dedup();
+        assert_eq!(
+            texts.len(),
+            // `ChecksPending` sale dos veces (PENDING y EXPECTED son el mismo
+            // hecho), asi que los textos unicos son uno menos que los casos.
+            before - 1,
+            "cada causa tiene que decir algo distinto: {:?}",
+            texts
+        );
+        // Y LA SONDA DE CONTROL: un PR limpio NO puede traer motivo. Sin ella,
+        // un `parse_pr_state` que devolviera siempre `Some(...)` pasaria todo lo
+        // de arriba.
+        assert_eq!(
+            parse_pr_state(
+                r#"{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}"#
+            )
+            .expect("un PR limpio es una respuesta legitima"),
+            PrState::Open { ready: None },
+            "un PR limpio no puede traer motivo para no mergearse"
+        );
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_read_never_opens_the_way_to_a_merge() {
+        // UN CODIGO DE SALIDA NO PRUEBA UN EFECTO, aplicado a la lectura que
+        // decide la operacion IRREVERSIBLE. `gh` puede salir con 0 e imprimir algo
+        // que no es el `state` que se pidio —una actualizacion, un aviso, otra
+        // version del esquema— y darlo por "abierto y mergeable" seria mergear a
+        // ciegas.
+        //
+        // Los tres casos que pueden llegar: sin JSON, con JSON sin `state`, y con
+        // un `state` que no reconocemos.
+        for raw in [
+            "A new release of gh is available",
+            r#"{"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}"#,
+            r#"{"state":"DRAFTED","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}"#,
+        ] {
+            let e = parse_pr_state(raw)
+                .expect_err(&format!("esto no se puede leer como un estado: {}", raw));
+            assert!(
+                matches!(e, GhError::BadPrState { .. }),
+                "{:?} sobre {}",
+                e,
+                raw
+            );
+            // Y su instruccion nombra `m`, que EXISTE en `main.rs`: esta lectura
+            // la dispara la tecla, no el polling, asi que no puede prometer un
+            // reintento automatico que nadie va a hacer.
+            let s = e.to_string();
+            assert!(
+                s.contains("press m to try again"),
+                "sin instruccion el usuario no sabe que hacer: {}",
+                s
+            );
+            assert!(
+                !s.contains("next cycle"),
+                "esto no lo reintenta ningun ciclo: {}",
+                s
+            );
+        }
+    }
+
+    #[test]
+    fn a_merge_that_github_refuses_says_so_and_never_claims_it_happened() {
+        // EL BRAZO DE ERROR DE `merge_pr`, EJECUTADO. No su formato: aqui se lanza
+        // un `gh` de mentira que RECHAZA el merge y se mira lo que sale.
+        //
+        // MEDIDO como mutacion: poniendo `unreachable!()` en el `return
+        // Err(GhError::MergeFailed { .. })` de `merge_pr`, este test PANICA. Ver
+        // `the_error_arm_of_merge_pr_is_really_executed`, que lo deja atado.
+        let cwd = scratch_cwd("gh-merge-refused");
+        let gh = Gh::at(fake_gh("gh-merge-refused"));
+        let e = gh
+            .merge_pr(&cwd, "feat/rm-9")
+            .expect_err("un merge rechazado tiene que dar error");
+        assert!(
+            matches!(e, GhError::MergeFailed { .. }),
+            "un merge rechazado no es ningun otro error: {:?}",
+            e
+        );
+        // 1. CONSTA QUE NO OCURRIO: `gh` fallo y lo explico.
+        assert!(
+            !e.pr_is_unconfirmed(),
+            "un merge que GitHub explico por que rechaza SI consta: {}",
+            e
+        );
+        // 2. El motivo de GitHub llega al mensaje: es lo unico accionable.
+        let s = e.to_string();
+        assert!(
+            s.contains("Base branch was modified"),
+            "el motivo de GitHub tiene que llegar: {}",
+            s
+        );
+        // 3. Y SE LLAMO AL NUESTRO, con `pr merge`. Sin el log esto mediria que
+        //    ckan hablo con alguien, no con quien ni que le pidio.
+        let log = gh_log(&cwd);
+        assert!(
+            log.iter().any(|l| l.starts_with("pr merge")),
+            "tiene que haberse invocado `pr merge`: {:?}",
+            log
+        );
+    }
+
+    #[test]
+    fn the_error_arm_of_merge_pr_is_really_executed() {
+        // LA SONDA QUE DEMUESTRA QUE EL TEST DE ARRIBA PUEDE FALLAR.
+        //
+        // "Un test que ata la FUNCION AUXILIAR no ata su USO" es la leccion que
+        // causo la escalada de T12b, y su version en positivo es esta: hay que
+        // poder decir DONDE se rompe si el brazo desaparece. Aqui se compara el
+        // camino de error CONTRA EL DE EXITO con el mismo codigo, o sea que un
+        // `merge_pr` que devolviera `Ok(())` siempre —la mutacion mas probable, y
+        // la mas cara: daria por mergeado lo que GitHub rechazo— tumba ESTE test
+        // ademas del de arriba.
+        let ok_cwd = scratch_cwd("gh-merge-ok-probe");
+        Gh::at(fake_gh("gh-merge-ok"))
+            .merge_pr(&ok_cwd, "feat/rm-9")
+            .expect("un merge aceptado tiene que salir bien");
+        let bad_cwd = scratch_cwd("gh-merge-refused-probe");
+        let e = Gh::at(fake_gh("gh-merge-refused")).merge_pr(&bad_cwd, "feat/rm-9");
+        assert!(
+            e.is_err(),
+            "el mismo codigo tiene que distinguir el merge aceptado del rechazado: \
+             si esto pasa, `merge_pr` esta dando por bueno lo que GitHub rechazo"
+        );
+    }
+
+    #[test]
+    fn a_merge_cut_off_halfway_never_says_it_did_not_happen() {
+        // EL DESENLACE AMBIGUO, EJECUTADO. Un `gh pr merge` que se cuelga y vence
+        // el tope deja el MISMO desenlace que un `gh pr create` cortado: la
+        // peticion pudo llegar al servidor despues de que dejaramos de esperar.
+        //
+        // Se reutiliza `pr_is_unconfirmed` y NO se inventa otra clasificacion, que
+        // es decision tomada: es literalmente la misma pregunta.
+        let cwd = scratch_cwd("gh-merge-hangs");
+        let gh = Gh::at(fake_gh("gh-merge-hangs")).with_timeout(Duration::from_millis(300));
+        let t0 = Instant::now();
+        let e = gh
+            .merge_pr(&cwd, "feat/rm-9")
+            .expect_err("un merge colgado tiene que cortarse por el tope");
+        // El tope corta DE VERDAD: sin esto el test podria estar pasando por
+        // haber esperado los 30 s del `sleep`.
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "el tope no corto: {:?}",
+            t0.elapsed()
+        );
+        assert!(matches!(e, GhError::TimedOut { .. }), "{:?}", e);
+        // 1. NO CONSTA que el merge no ocurriera.
+        assert!(
+            e.pr_is_unconfirmed(),
+            "un merge cortado a mitad deja el desenlace SIN CONFIRMAR: {}",
+            e
+        );
+        // 2. Y EL TEXTO NO HABLA DE ABRIR UN PULL REQUEST. Aqui estaba el defecto
+        //    que este cambio cierra: el mensaje llevaba cableado "it may have
+        //    opened the PR anyway", y decirlo de un `pr merge` seria afirmar algo
+        //    que no tiene nada que ver con lo que se pidio.
+        let s = e.to_string();
+        assert!(
+            s.contains("the merge may have gone through anyway"),
+            "el aviso tiene que hablar del MERGE, que es lo que se pidio: {}",
+            s
+        );
+        assert!(
+            !s.contains("opened the PR"),
+            "el aviso habla de una operacion que nadie pidio: {}",
+            s
+        );
+        // 3. La SONDA DE CONTROL de la clausula: la MISMA condicion sobre un `pr
+        //    create` sigue diciendo lo suyo. Sin esto, un `maybe_did` que
+        //    devolviera siempre la frase del merge pasaria lo de arriba.
+        let cwd2 = scratch_cwd("gh-create-hangs-probe");
+        let create = Gh::at(fake_gh("gh-hangs"))
+            .with_timeout(Duration::from_millis(300))
+            .create_pr(&cwd2, "main", "feat/rm-9", "RM-9: x", "body")
+            .expect_err("un create colgado tiene que cortarse por el tope");
+        let cs = create.to_string();
+        assert!(
+            cs.contains("it may have opened the PR anyway"),
+            "la clausula de la creacion no puede haberse perdido: {}",
+            cs
+        );
+    }
+
+    #[test]
+    fn reading_the_pr_state_asks_for_the_three_fields_in_one_go() {
+        // LOS TRES CAMPOS EN UNA SOLA INVOCACION, y CONTADO por el `gh` de
+        // mentira: cada consulta es un proceso, y separarlas ademas abriria una
+        // ventana en la que el PR puede cambiar entre las dos — o sea decidir el
+        // merge con un estado y comprobarlo con otro.
+        let cwd = scratch_cwd("gh-state-fields");
+        let gh = Gh::at(fake_gh("gh-merge-ok"));
+        let state = gh
+            .pr_state(&cwd, "feat/rm-9")
+            .expect("el estado tiene que leerse");
+        assert_eq!(state, PrState::Open { ready: None });
+        let log = gh_log(&cwd);
+        assert_eq!(
+            log.len(),
+            1,
+            "los tres campos van en UNA invocacion, no en tres: {:?}",
+            log
+        );
+        // Y LOS TRES ESTAN. Un `--json state` a secas dejaria a `mergeable` y
+        // `mergeStateStatus` sin pedir, y el parseo se quedaria sin con que
+        // distinguir un conflicto de unos checks a medias.
+        for field in ["state", "mergeable", "mergeStateStatus"] {
+            assert!(
+                log[0].contains(field),
+                "falta {} en la consulta: {:?}",
+                field,
+                log
+            );
+        }
+    }
+
+    #[test]
+    fn a_state_read_that_fails_is_not_read_as_not_mergeable() {
+        // Salir != 0 SI es un error aqui. Tratarlo como "no se puede mergear"
+        // seria decidir sobre la operacion mas cara del proyecto con una
+        // ignorancia disfrazada de dato — y ademas mandaria al usuario a arreglar
+        // un conflicto que no existe.
+        let cwd = scratch_cwd("gh-state-fails");
+        let e = Gh::at(fake_gh("gh-merge-unreadable"))
+            .pr_state(&cwd, "feat/rm-9")
+            .expect_err("un `pr view` que falla no es una respuesta");
+        assert!(
+            matches!(e, GhError::ReviewsFailed { .. }),
+            "una LECTURA que falla se reporta como tal: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn the_merge_never_picks_a_strategy_for_the_repo() {
+        // EL METODO ES POLITICA DEL REPO, no de ckan: elegirlo aqui decidiria por
+        // el equipo como queda su historia, y ademas fallaria en los repos que no
+        // permiten el metodo elegido. Se mide CONTANDO lo que se le paso a `gh`,
+        // no leyendo el codigo.
+        let cwd = scratch_cwd("gh-merge-strategy");
+        Gh::at(fake_gh("gh-merge-ok"))
+            .merge_pr(&cwd, "feat/rm-9")
+            .expect("el merge tiene que salir bien");
+        let log = gh_log(&cwd);
+        let merge = log
+            .iter()
+            .find(|l| l.starts_with("pr merge"))
+            .unwrap_or_else(|| panic!("tiene que haberse invocado `pr merge`: {:?}", log));
+        for flag in ["--squash", "--rebase", "--merge", "--admin", "--auto"] {
+            assert!(
+                !merge.contains(flag),
+                "ckan no elige la estrategia del repo, y paso {}: {}",
+                flag,
+                merge
+            );
+        }
+        // Y la rama SI va: es lo que decide sobre que PR cae el merge.
+        assert!(
+            merge.contains("feat/rm-9"),
+            "el merge tiene que nombrar su rama: {}",
+            merge
         );
     }
 }
