@@ -5226,18 +5226,15 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn preparing_a_deployment_never_invokes_the_jenkins_skill() {
-        // LA SONDA DEL NO-DISPARO, con un `jenkins.sh` de mentira que REGISTRA.
-        //
-        // Un binario falso que no registra no prueba nada: la unica forma de saber
-        // que el producto no lo llamo es que el fichero de log SIGA VACIO despues de
-        // recorrer el camino entero.
-        //
-        // El camino que se recorre aqui es el que NO necesita tmux: comprobar la
-        // skill, redactar el prompt y escribirlo. El click-path completo —con pane
-        // de verdad— lo mide `app.rs`, que tiene el montaje.
-        let scratch = crate::testtmp::Scratch::new("orch-deploy-nojenkins");
+    /// El `jenkins.sh` de mentira que REGISTRA cada invocacion, y su log.
+    ///
+    /// Se escribe DONDE `prepare_deploy` va a mirar la skill —lo que hace de el la
+    /// ruta que el producto recorre— porque esa ruta llega como PARAMETRO. Un falso
+    /// puesto en cualquier otro sitio no registraria nada pase lo que pase, que es
+    /// una sonda que no puede fallar.
+    fn recording_jenkins(
+        scratch: &crate::testtmp::Scratch,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
         let bin = scratch.join("jenkins.sh");
         let log = scratch.join("jenkins-calls.log");
         std::fs::write(
@@ -5251,7 +5248,6 @@ pub(crate) mod tests {
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
                 .expect("el falso tiene que ser ejecutable");
         }
-
         // SONDA DE CONTROL DEL FALSO: si se le invoca, REGISTRA. Sin esto, un log
         // vacio no distingue "no se le llamo" de "el falso no escribe".
         let out = std::process::Command::new(&bin)
@@ -5267,23 +5263,139 @@ pub(crate) mod tests {
             seeded
         );
         std::fs::write(&log, "").expect("se vacia el log antes de medir");
+        (bin, log)
+    }
 
-        // Y AHORA EL CAMINO DE CKAN, entero.
+    #[test]
+    fn preparing_a_deployment_never_invokes_the_jenkins_skill() {
+        // LA SONDA DEL NO-DISPARO. Ese Jenkins lo comparte el usuario con otra
+        // gente y un build a destiempo se nota, asi que el gate es: recorrer el
+        // camino ENTERO y que el `jenkins.sh` falso NO haya registrado nada.
+        //
+        // # POR QUE LA SONDA LLAMA A `prepare_deploy` Y NO REPITE SUS PASOS
+        //
+        // Porque `prepare_deploy` es LA FUNCION QUE DISPARARIA EL BUILD. Una version
+        // anterior de este test reconstruia la secuencia a mano —`deploy_prompt_for`,
+        // `write_deploy_prompt`, `jenkins_skill_path`— y por eso no guardaba nada:
+        // MEDIDO, meter un `Command::new(skill).arg("build").output()` dentro de
+        // `prepare_deploy` dejaba los 637 tests EN VERDE. *Una sonda que construye
+        // el estado a mano prueba el dibujado, no el camino que produce ese estado.*
+        //
+        // # POR QUE EL FALSO VA COMO `skill`
+        //
+        // Porque es la ruta que el producto recorre: `prepare_deploy` recibe la ruta
+        // de la skill por parametro, asi que un disparo solo puede salir de AHI. El
+        // falso puesto en un scratch aparte —la otra version anterior— no lo podia
+        // tocar ckan ni queriendo, y su log salia vacio pase lo que pase. Lo unico
+        // que `prepare_deploy` hace legitimamente con esta ruta es `exists()`.
+        //
+        // # LAS DOS POBLACIONES
+        //
+        // Se anda el brazo que CREA el pane y el que lo REUTILIZA. Un disparo
+        // escondido en el segundo no lo veria una sonda que solo anda el primero.
+        let scratch = crate::testtmp::Scratch::new("orch-deploy-nojenkins");
+        let (bin, log) = recording_jenkins(&scratch);
+        let Some(srv) = crate::testtmp::disposable_tmux_server("orch-nojenkins") else {
+            return;
+        };
+
         let repo = scratch.join("repo");
         std::fs::create_dir_all(&repo).expect("el repo de mentira");
         let state = crate::store::StateDir::at(scratch.join("state"));
         let story = a_deploy(Some("https://github.com/me/repo/pull/42"), &repo);
-        let prompt = deploy_prompt_for(&story);
-        let written = state
-            .write_deploy_prompt(story.key, &prompt)
-            .expect("el prompt se escribe");
-        assert!(written.exists());
-        let _ = jenkins_skill_path();
+        let server = (srv.socket.as_str(), srv.window.as_str());
+
+        // POBLACION 1: el pane se CREA.
+        let first = prepare_deploy(&state, &story, &bin, None, Some(server));
+        let after_create = std::fs::read_to_string(&log).unwrap_or_default();
+
+        // POBLACION 2: el pane se REUTILIZA. Se le pasa el pane que la primera
+        // llamada dejo, que es lo que `app.rs` guarda en el store entre una `p` y la
+        // siguiente.
+        let existing = match &first {
+            Ok(p) => Some(p.pane_id.clone()),
+            Err(_) => None,
+        };
+        let second = prepare_deploy(&state, &story, &bin, existing.as_deref(), Some(server));
+        let after_reuse = std::fs::read_to_string(&log).unwrap_or_default();
+        let panes = srv.panes();
+        drop(srv);
+
+        // SONDAS DE CONTROL DE LAS DOS POBLACIONES: si el camino se hubiera cortado
+        // antes de llegar donde el disparo viviria, el log vacio no diria nada.
+        let first = first.expect("sonda: la primera preparacion tiene que llegar al final");
+        assert!(
+            !first.reused_pane,
+            "sonda: la primera `p` CREA el pane, no lo reutiliza"
+        );
+        let second = second.expect("sonda: la segunda preparacion tiene que llegar al final");
+        assert!(
+            second.reused_pane,
+            "sonda: la segunda `p` tiene que andar el brazo de REUTILIZACION"
+        );
+        assert_eq!(
+            panes, 2,
+            "sonda: un pane de arranque y UNO de despliegue en el servidor propio"
+        );
+
+        // Y EL GATE: cero invocaciones en NINGUNA de las dos poblaciones.
+        assert!(
+            after_create.is_empty(),
+            "CERO invocaciones a `jenkins.sh` al PREPARAR: ckan no despliega. Log: {:?}",
+            after_create
+        );
+        assert!(
+            after_reuse.is_empty(),
+            "CERO invocaciones a `jenkins.sh` al REUTILIZAR el pane. Log: {:?}",
+            after_reuse
+        );
+    }
+
+    #[test]
+    fn the_jenkins_script_is_not_invoked_on_any_of_the_failure_paths() {
+        // LAS HERMANAS DE LA POBLACION: los caminos que FALLAN. Un disparo puesto
+        // antes de una puerta que aborta no lo veria la sonda del camino feliz — y
+        // `NoSkill` es justo donde un `Command::new(skill)` cae mas a mano, porque
+        // es la linea que ya tiene la ruta en la mano.
+        //
+        // Aqui no hace falta tmux: las dos causas que se miden —falta la skill, y el
+        // prompt no se puede escribir— abortan antes del split.
+        let scratch = crate::testtmp::Scratch::new("orch-deploy-nojenkins-fail");
+        let (bin, log) = recording_jenkins(&scratch);
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(&repo).expect("el repo de mentira");
+        let story = a_deploy(Some("https://github.com/me/repo/pull/42"), &repo);
+
+        // 1. SIN SKILL. La ruta que se pasa NO existe, asi que no puede ser el falso;
+        // lo que se mide es que la puerta no invoque nada por su cuenta. El falso
+        // sigue siendo el que registra, y el log es el mismo.
+        let missing = scratch.join("no-skills").join(JENKINS_SKILL);
+        let state = crate::store::StateDir::at(scratch.join("state"));
+        let no_skill = prepare_deploy(&state, &story, &missing, None, None);
+        assert!(
+            matches!(no_skill, Err(DeployError::NoSkill { .. })),
+            "sonda: sin la skill este camino sale por `NoSkill`: {:?}",
+            no_skill
+        );
+
+        // 2. EL PROMPT NO SE PUEDE ESCRIBIR: el directorio de estado es un FICHERO,
+        // asi que la escritura falla y el camino aborta con el falso ya de por medio.
+        let blocked = scratch.join("state-is-a-file");
+        std::fs::write(&blocked, "no soy un directorio").expect("el bloqueo de mentira");
+        let blocked_state = crate::store::StateDir::at(&blocked);
+        let no_prompt = prepare_deploy(&blocked_state, &story, &bin, None, None);
+        assert!(
+            matches!(no_prompt, Err(DeployError::PromptNotWritten { .. })),
+            "sonda: con el directorio de estado bloqueado el camino sale por \
+             `PromptNotWritten`: {:?}",
+            no_prompt
+        );
 
         let after = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(
             after.is_empty(),
-            "CERO invocaciones a `jenkins.sh`: ckan no despliega. Log: {:?}",
+            "CERO invocaciones a `jenkins.sh` tampoco en los caminos que FALLAN. \
+             Log: {:?}",
             after
         );
     }

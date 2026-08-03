@@ -606,6 +606,24 @@ pub struct App {
     /// DEL PROCESO: cambiarla condiciona a los tests que corren en paralelo.
     #[cfg(test)]
     pub(crate) deploy_server: Option<(String, String)>,
+    /// LA RUTA EN LA QUE ESTE `App` espera la skill `jenkins`.
+    ///
+    /// En produccion NO EXISTE —`cfg(test)`, mismo criterio que `deploy_server`— y
+    /// el camino resuelve `jenkins_skill_path()` del entorno, exactamente igual que
+    /// antes. `ckan` a secas no cambia ni una llamada.
+    ///
+    /// Existe para que la SONDA DEL NO-DISPARO pueda poner ahi un `jenkins.sh` que
+    /// REGISTRA. Sin esto, el click-path solo puede mirar la skill REAL del `$HOME`
+    /// del usuario, que no se puede sustituir por un falso: escribir en su
+    /// configuracion es lo que la guia prohibe, y un falso puesto en cualquier otro
+    /// sitio no esta en el camino que ckan recorre, asi que su log sale vacio PASE
+    /// LO QUE PASE. Una sonda que no puede fallar no es una sonda.
+    ///
+    /// La alternativa —fijar `$HOME` desde el test— es una variable DEL PROCESO:
+    /// cambiarla condiciona a los tests que corren en paralelo, que es como se
+    /// fabrica un test flaky. Es el mismo motivo por el que `StateDir` viaja.
+    #[cfg(test)]
+    pub(crate) deploy_skill: Option<std::path::PathBuf>,
 }
 
 /// Cada cuanto se leen los reviews de las stories publicadas.
@@ -862,6 +880,8 @@ impl App {
             review_cut: None,
             #[cfg(test)]
             deploy_server: None,
+            #[cfg(test)]
+            deploy_skill: None,
         }
     }
 
@@ -3853,6 +3873,16 @@ impl App {
         // `prepare_deploy` seria una lectura de `$HOME` que ningun test podria fijar
         // sin condicionar a los que corren en paralelo. Mismo criterio que
         // `StateDir`.
+        //
+        // En la suite puede venir sustituida por un `jenkins.sh` que REGISTRA, que
+        // es lo unico que hace medible el no-disparo desde la tecla. Ver
+        // `App::deploy_skill`; en produccion esa rama no existe.
+        #[cfg(test)]
+        let skill = self
+            .deploy_skill
+            .clone()
+            .unwrap_or_else(orchestrator::jenkins_skill_path);
+        #[cfg(not(test))]
         let skill = orchestrator::jenkins_skill_path();
         // `None` en produccion: el pane sale al lado del tablero, que es lo que T09
         // hace desde siempre. Ver `App::deploy_server`.
@@ -18645,119 +18675,22 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
     // ---- T15: preparar el despliegue (y NO desplegar) -----------------------
 
-    /// Un servidor de tmux PROPIO Y DESECHABLE, con una ventana en la que partir.
-    ///
-    /// # POR QUE UN SERVIDOR PROPIO (`-L`) Y NO UNA SESION MAS
-    ///
-    /// Porque lo que se mide aqui es un `split-window` DE VERDAD, y un split sin
-    /// `-t` desde un proceso sin `$TMUX` cae en la ventana ACTIVA DEL SERVIDOR POR
-    /// DEFECTO — que es la del usuario. MEDIDO con dos sesiones en un servidor de
-    /// prueba: el pane fue a parar a la ultima creada, no a la que el test acababa
-    /// de preparar. Con socket propio no hay nada del usuario que partir, y ademas
-    /// el test puede contar los panes sin que las sesiones de trabajo entren en la
-    /// cuenta.
-    ///
-    /// El servidor desechable, con su nombre de socket, LA RUTA EXACTA de ese
-    /// socket y la ventana en la que partir.
-    ///
-    /// La ruta se guarda AL CREARLO y se la pregunta al propio tmux
-    /// (`#{socket_path}`) en vez de componerse a mano con el uid: componer una ruta
-    /// para BORRAR en ella es como se acaba borrando donde no toca, y aqui el
-    /// directorio (`/tmp/tmux-<uid>/`) es compartido.
-    ///
-    /// # SE RECOGE SOLO, EN `Drop`, y no con una llamada al final del test
-    ///
-    /// Porque una asercion que falla CORTA EL TEST AHI MISMO: con la limpieza
-    /// escrita al final, cada rojo dejaba un servidor vivo y un socket en un
-    /// directorio COMPARTIDO. Y no es teorico — MEDIDO: tras las pasadas de
-    /// mutacion de esta ronda quedaron dos, `ckan-t15-clickpath-…` y
-    /// `ckan-t15-idempotent-…`, que hubo que retirar a mano.
-    ///
-    /// Cerrar la raiz es mejor que documentar la trampa: con el `Drop`, olvidarse
-    /// de limpiar es INEXPRESABLE y el orden de las aserciones deja de importar.
-    struct DisposableServer {
-        socket: String,
-        socket_path: std::path::PathBuf,
-        window: String,
-    }
-
-    impl Drop for DisposableServer {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("tmux")
-                .args(["-L", &self.socket, "kill-server"])
-                .output();
-            // EL SOCKET SOBREVIVE AL `kill-server` —comprobado— asi que se retira
-            // por la ruta EXACTA que tmux dijo. Nunca con comodin: ese directorio
-            // es compartido, y un barrido con `*` sobre un directorio compartido no
-            // es limpieza, es una apuesta.
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
-    }
-
-    /// Un servidor de tmux PROPIO Y DESECHABLE, con una ventana en la que partir.
-    ///
-    /// `None` si no hay tmux utilizable: el test que lo pide se salta entero en vez
-    /// de fallar por el entorno.
-    fn disposable_tmux_server(name: &str) -> Option<DisposableServer> {
-        use std::process::Command;
-        let socket = format!("ckan-t15-{}-{}", name, std::process::id());
-        let ok = Command::new("tmux")
-            .args(["-L", &socket, "-f", "/dev/null", "new-session", "-d", "-s", "w"])
-            .args(["-x", "80", "-y", "24"])
-            .output()
-            .ok()?;
-        if !ok.status.success() {
-            return None;
-        }
-        // LA RUTA DEL SOCKET, preguntada a tmux: es lo que hay que retirar despues,
-        // y sobrevive al `kill-server`.
-        let path = Command::new("tmux")
-            .args(["-L", &socket, "display-message", "-p", "#{socket_path}"])
-            .output()
-            .ok()?;
-        let socket_path =
-            std::path::PathBuf::from(String::from_utf8_lossy(&path.stdout).trim().to_string());
-        let out = Command::new("tmux")
-            .args(["-L", &socket, "list-panes", "-t", "w", "-F", "#{pane_id}"])
-            .output()
-            .ok()?;
-        let window = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if window.is_empty() || socket_path.as_os_str().is_empty() {
-            let _ = Command::new("tmux")
-                .args(["-L", &socket, "kill-server"])
-                .output();
-            return None;
-        }
-        Some(DisposableServer {
-            socket,
-            socket_path,
-            window,
-        })
-    }
+    use crate::testtmp::{disposable_tmux_server, DisposableServer};
 
     /// Cuantos panes tiene el servidor desechable AHORA MISMO.
     fn panes_in(s: &DisposableServer) -> usize {
-        std::process::Command::new("tmux")
-            .args(["-L", &s.socket, "list-panes", "-a", "-F", "#{pane_id}"])
-            .output()
-            .ok()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .count()
-            })
-            .unwrap_or(0)
+        s.panes()
     }
 
-    /// Un `App` con una story RM-9 ya mergeada, su Pull Request registrado con url,
-    /// y una skill `jenkins` de mentira instalada donde ckan la busca.
+    /// Un `App` con una story RM-9 ya mergeada y su Pull Request registrado con url.
     ///
-    /// La skill NO se instala en el `$HOME` del usuario: se escribe en el scratch y
-    /// el test le pasa la ruta a `prepare_deploy` — salvo el camino que va por la
-    /// tecla, que resuelve `$HOME` de verdad. Por eso los tests de la tecla
-    /// comprueban la skill REAL y se saltan si no esta: fabricarla en el `$HOME` del
-    /// usuario seria escribir en su configuracion.
+    /// LA SKILL NO LA PONE ESTE FIXTURE, y nunca en el `$HOME` del usuario:
+    /// fabricarla ahi seria escribir en su configuracion. Cada test elige:
+    ///
+    /// - los que miden el pane, el prompt y la marca se apoyan en la skill REAL y se
+    ///   SALTAN si no esta (`jenkins_skill_installed`);
+    /// - la sonda del no-disparo pone la suya —un `jenkins.sh` que REGISTRA— en
+    ///   `App::deploy_skill`, porque ahi si esta en el camino que ckan recorre.
     fn merged_story_ready_to_prepare(
         name: &str,
         pr_url: Option<&str>,
@@ -18794,9 +18727,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
     /// Si la skill `jenkins` esta instalada de verdad en esta maquina.
     ///
-    /// Los tests que van POR LA TECLA la necesitan, porque ese camino resuelve
-    /// `$HOME` el mismo. Fabricarla en el `$HOME` del usuario para que el test pase
-    /// seria escribir en su configuracion, que es justo lo que la guia prohibe.
+    /// La necesitan los tests de la tecla que NO sustituyen `App::deploy_skill`, o
+    /// sea los que miden el pane, el prompt y la marca: ese camino resuelve `$HOME`
+    /// el mismo. Fabricarla ahi para que el test pase seria escribir en la
+    /// configuracion del usuario, que es justo lo que la guia prohibe.
     fn jenkins_skill_installed() -> bool {
         crate::orchestrator::jenkins_skill_path().exists()
     }
@@ -18948,17 +18882,25 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
     #[test]
     fn the_click_path_never_invokes_the_jenkins_script() {
-        // LA SONDA DEL NO-DISPARO, SOBRE EL CLICK-PATH ENTERO y con un `jenkins.sh`
-        // falso que REGISTRA. Un binario falso que no registra no prueba nada.
+        // LA SONDA DEL NO-DISPARO, DESDE LA TECLA, con un `jenkins.sh` falso que
+        // REGISTRA y que esta EN EL CAMINO QUE CKAN RECORRE.
         //
-        // El falso se pone DELANTE en el `PATH` del proceso hijo... y no se puede:
-        // `tmux::split_pane` hereda el entorno de este proceso, y `PATH` es global.
-        // Lo que si se puede —y es lo que mide de verdad— es dejar el falso donde
-        // la skill lo tiene y comprobar que NADIE lo toca: si ckan lo invocara,
-        // seria por su ruta.
-        if !jenkins_skill_installed() {
-            return;
-        }
+        // # DONDE SE PONE EL FALSO, Y POR QUE AHI
+        //
+        // En `App::deploy_skill`, que es la ruta que `confirm_prepare` le entrega a
+        // `prepare_deploy` como skill. Una version anterior lo dejaba en un scratch
+        // propio, y ese falso ckan no lo podia tocar ni queriendo: el log salia
+        // vacio PASE LO QUE PASE. *Un log de sonda escrito donde el producto no
+        // pasa es inregistrable.*
+        //
+        // La skill REAL del usuario no se sustituye ni se fabrica: escribir en su
+        // configuracion es lo que la guia prohibe. Por eso este test ya NO depende
+        // de que este instalada — mide con la suya.
+        //
+        // Las DOS poblaciones —pane creado y pane reutilizado— las mide la sonda de
+        // `orchestrator.rs`, que llama a `prepare_deploy` directamente. Aqui lo que
+        // se ata es el CAMINO DE LA TECLA: que lo que el usuario pulsa acaba en una
+        // llamada que no dispara nada.
         let Some(srv) = disposable_tmux_server("nojenkins") else {
             return;
         };
@@ -18996,11 +18938,25 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             Some("https://github.com/me/repo/pull/42"),
         );
         a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.deploy_skill = Some(bin.clone());
+        let before = panes_in(&srv);
         assert!(press_p(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
 
         let after = std::fs::read_to_string(&log).unwrap_or_default();
+        let panes = panes_in(&srv);
+        let status = a.status.clone();
         drop(srv);
         drop(scratch);
+
+        // SONDA DE CONTROL DEL CAMINO: la tecla llego hasta el final. Sin esto, un
+        // `p` que fallara en la primera puerta dejaria el log vacio sin haber
+        // andado el trozo donde el disparo viviria.
+        assert_eq!(
+            panes,
+            before + 1,
+            "sonda: el click-path tiene que haber abierto el pane de despliegue: {}",
+            status
+        );
         assert!(
             after.is_empty(),
             "CERO invocaciones a `jenkins.sh` en todo el click-path: ckan PREPARA y \

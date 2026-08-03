@@ -154,6 +154,120 @@ pub fn read_uninterrupted(sock: &mut impl std::io::Read, buf: &mut [u8]) -> usiz
     }
 }
 
+/// Un servidor de tmux PROPIO Y DESECHABLE, con una ventana en la que partir.
+///
+/// # POR QUE UN SERVIDOR PROPIO (`-L`) Y NO UNA SESION MAS
+///
+/// Porque lo que se mide con el es un `split-window` DE VERDAD, y un split sin
+/// `-t` desde un proceso sin `$TMUX` cae en la ventana ACTIVA DEL SERVIDOR POR
+/// DEFECTO — que es la del usuario. MEDIDO con dos sesiones en un servidor de
+/// prueba: el pane fue a parar a la ultima creada, no a la que el test acababa
+/// de preparar. Con socket propio no hay nada del usuario que partir, y ademas
+/// el test puede contar los panes sin que las sesiones de trabajo entren en la
+/// cuenta.
+///
+/// Lleva su nombre de socket, LA RUTA EXACTA de ese socket y la ventana en la
+/// que partir.
+///
+/// La ruta se guarda AL CREARLO y se la pregunta al propio tmux
+/// (`#{socket_path}`) en vez de componerse a mano con el uid: componer una ruta
+/// para BORRAR en ella es como se acaba borrando donde no toca, y aqui el
+/// directorio (`/tmp/tmux-<uid>/`) es compartido.
+///
+/// # SE RECOGE SOLO, EN `Drop`, y no con una llamada al final del test
+///
+/// Porque una asercion que falla CORTA EL TEST AHI MISMO: con la limpieza
+/// escrita al final, cada rojo dejaba un servidor vivo y un socket en un
+/// directorio COMPARTIDO. Y no es teorico — MEDIDO: tras las pasadas de
+/// mutacion de una ronda quedaron dos, `ckan-t15-clickpath-…` y
+/// `ckan-t15-idempotent-…`, que hubo que retirar a mano.
+///
+/// Cerrar la raiz es mejor que documentar la trampa: con el `Drop`, olvidarse
+/// de limpiar es INEXPRESABLE y el orden de las aserciones deja de importar.
+///
+/// # POR QUE VIVE AQUI Y NO EN `app.rs`
+///
+/// Porque lo necesitan DOS modulos: el click-path de `app.rs` y la sonda del
+/// no-disparo de `orchestrator.rs`, que llama a `prepare_deploy` directamente.
+/// Copiarlo seria duplicar la unica parte que BORRA en un directorio compartido,
+/// y una copia que se olvide del socket deja basura en el `/tmp` del usuario.
+pub struct DisposableServer {
+    pub socket: String,
+    socket_path: PathBuf,
+    pub window: String,
+}
+
+impl DisposableServer {
+    /// Cuantos panes tiene AHORA MISMO, preguntandole a el y no al servidor por
+    /// defecto: contar en el de al lado daria los panes del usuario.
+    pub fn panes(&self) -> usize {
+        std::process::Command::new("tmux")
+            .args(["-L", &self.socket, "list-panes", "-a", "-F", "#{pane_id}"])
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for DisposableServer {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &self.socket, "kill-server"])
+            .output();
+        // EL SOCKET SOBREVIVE AL `kill-server` —comprobado— asi que se retira
+        // por la ruta EXACTA que tmux dijo. Nunca con comodin: ese directorio
+        // es compartido, y un barrido con `*` sobre un directorio compartido no
+        // es limpieza, es una apuesta.
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+/// Un servidor de tmux PROPIO Y DESECHABLE, con una ventana en la que partir.
+///
+/// `None` si no hay tmux utilizable: el test que lo pide se salta entero en vez
+/// de fallar por el entorno.
+pub fn disposable_tmux_server(name: &str) -> Option<DisposableServer> {
+    use std::process::Command;
+    let socket = format!("ckan-t15-{}-{}", name, std::process::id());
+    let ok = Command::new("tmux")
+        .args(["-L", &socket, "-f", "/dev/null", "new-session", "-d", "-s", "w"])
+        .args(["-x", "80", "-y", "24"])
+        .output()
+        .ok()?;
+    if !ok.status.success() {
+        return None;
+    }
+    // LA RUTA DEL SOCKET, preguntada a tmux: es lo que hay que retirar despues,
+    // y sobrevive al `kill-server`.
+    let path = Command::new("tmux")
+        .args(["-L", &socket, "display-message", "-p", "#{socket_path}"])
+        .output()
+        .ok()?;
+    let socket_path = PathBuf::from(String::from_utf8_lossy(&path.stdout).trim().to_string());
+    let out = Command::new("tmux")
+        .args(["-L", &socket, "list-panes", "-t", "w", "-F", "#{pane_id}"])
+        .output()
+        .ok()?;
+    let window = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if window.is_empty() || socket_path.as_os_str().is_empty() {
+        let _ = Command::new("tmux")
+            .args(["-L", &socket, "kill-server"])
+            .output();
+        return None;
+    }
+    Some(DisposableServer {
+        socket,
+        socket_path,
+        window,
+    })
+}
+
 /// Un directorio desechable dentro de la raiz del proceso, que se borra solo.
 ///
 /// El nombre lleva la FAMILIA que lo pidio, para que lo que quede tras un panic
