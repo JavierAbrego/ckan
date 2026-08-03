@@ -403,13 +403,22 @@ impl ProdCheck {
 /// NO afirma que produccion este bien. Lo que ckan hizo es abrir un pane; quien
 /// dice si esta correcto es una persona leyendo el informe.
 ///
-/// # EL ANCHO
+/// # EL ANCHO, Y EL BRAZO QUE LO DECIDE
 ///
 /// MEDIDO en columnas contra las 77 de la LINEA ENTERA (el estado y las teclas
 /// comparten presupuesto) y con `VT-104`, la clave LARGA del usuario. Por encima de
-/// 59 columnas de estado no cabe NINGUNA tecla, ni `[?] help` ni `[q]uit`. Lo mide
-/// `the_prod_check_status_says_read_only_and_keeps_the_keys`.
-pub(crate) const PROD_CHECK_STATUS_TAIL: &str = "read only · you read the report";
+/// 59 columnas de estado no cabe NINGUNA tecla, ni `[?] help` ni `[q]uit`.
+///
+/// EL BRAZO QUE MANDA ES `check pane reused`, no `check pane ready`: son dos
+/// columnas mas, y con la redaccion anterior —*"read only · you read the report"*—
+/// el brazo corto daba 59 JUSTAS y el LARGO **60**, o sea que la `v` sobre una
+/// story ya abierta se comia las dos teclas. Es *un dato medido en un sitio no es
+/// un dato universal* en su version mas barata: se habia medido un solo brazo.
+///
+/// Con esta redaccion los dos brazos miden **51 y 52** columnas, siete por debajo
+/// del umbral. Lo mide `the_prod_check_status_says_read_only_and_keeps_the_keys`,
+/// que barre LOS DOS y cuyo rojo se REPRODUJO devolviendo la redaccion anterior.
+pub(crate) const PROD_CHECK_STATUS_TAIL: &str = "read only · you read it";
 
 /// LO QUE LA BARRA DICE CUANDO EL HITO NO LLEGO A JIRA.
 ///
@@ -20920,8 +20929,21 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         assert!(press_v(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
         let bar = crate::ui::drawn_bar(&a, 80, 24);
         let status = a.status.clone();
+        // Y LA SEGUNDA `v`, que es el brazo LARGO —`reused` mide dos columnas mas
+        // que `ready`—. MEDIR UN SOLO BRAZO no dice nada del otro, y con la
+        // redaccion anterior este daba 60 columnas para un umbral de 59: la `v`
+        // sobre una story ya abierta se comia `[?] help` y `[q]uit`.
+        assert!(press_v(&mut a), "la segunda `v`: {}", a.status);
+        let reused_bar = crate::ui::drawn_bar(&a, 80, 24);
+        let reused = a.status.clone();
         drop(srv);
         drop(scratch);
+        assert!(
+            reused.contains("reused"),
+            "sonda: la segunda `v` tiene que dar el brazo LARGO, o este test mide dos \
+             veces el mismo: {}",
+            reused
+        );
 
         // 1. LO DICE, LEIDO DE LA PANTALLA, que es donde el recorte silencioso
         // ocurre: la barra no hace wrap.
@@ -20941,27 +20963,37 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             status
         );
         // 3. EL ANCHO, EN COLUMNAS, CONTRA LA LINEA ENTERA, y por debajo del umbral
-        // a partir del cual no cabe NINGUNA tecla.
-        let cols = status.chars().count();
-        assert!(
-            cols <= STATUS_COLS_THAT_STILL_SHOW_THE_KEYS,
-            "el estado mide {} columnas y por encima de {} no cabe ninguna tecla: {}",
-            cols,
-            STATUS_COLS_THAT_STILL_SHOW_THE_KEYS,
-            status
-        );
-        assert!(
-            cols <= DRAWN_BAR_COLS,
-            "y desde luego no puede pasarse de las {} de la linea entera: {}",
-            DRAWN_BAR_COLS,
-            status
-        );
-        // 4. Y LAS TECLAS SE VEN DE VERDAD, leidas de la pantalla.
-        assert!(
-            bar.contains("[?] help") && bar.contains("[q]uit"),
-            "las dos teclas de la cabeza tienen que seguir viendose:\n[{}]",
-            bar
-        );
+        // a partir del cual no cabe NINGUNA tecla. LOS DOS BRAZOS: el corto
+        // (`ready`) y el largo (`reused`), que es el que decide.
+        for (name, s) in [("ready", &status), ("reused", &reused)] {
+            let cols = ratatui::text::Span::raw(s.as_str()).width();
+            assert!(
+                cols <= STATUS_COLS_THAT_STILL_SHOW_THE_KEYS,
+                "el brazo `{}` mide {} columnas y por encima de {} no cabe ninguna \
+                 tecla: {}",
+                name,
+                cols,
+                STATUS_COLS_THAT_STILL_SHOW_THE_KEYS,
+                s
+            );
+            assert!(
+                cols <= DRAWN_BAR_COLS,
+                "y desde luego no puede pasarse de las {} de la linea entera: {}",
+                DRAWN_BAR_COLS,
+                s
+            );
+        }
+        // 4. Y LAS TECLAS SE VEN DE VERDAD, leidas de la pantalla. TAMBIEN en las
+        // dos: el umbral de arriba es un numero, esto es el hecho.
+        for (name, b) in [("ready", &bar), ("reused", &reused_bar)] {
+            assert!(
+                b.contains("[?] help") && b.contains("[q]uit"),
+                "con el brazo `{}` las dos teclas de la cabeza tienen que seguir \
+                 viendose:\n[{}]",
+                name,
+                b
+            );
+        }
     }
 
     #[test]
