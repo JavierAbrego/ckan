@@ -1980,9 +1980,18 @@ mod tests {
         // temporal y pasa a ser causal, que es lo que no se degrada con la carga.
         // El gemelo de `github.rs` no necesita esto porque su fixture es
         // `exec sleep 30`, que SOLO puede morir si lo matan.
+        //
+        // Y EL HILO SE SUELTA, NO SE ESPERA. Un `open` de escritura sobre un FIFO
+        // se bloquea hasta que haya lector, asi que en el caso VERDE —donde el
+        // tope ya mato a `git` y no queda lector— ese `open` no vuelve nunca:
+        // esperar al hilo colgaria el test, y uno que CUELGA es peor que uno que
+        // falla porque no da veredicto. MEDIDO: con un `join` aqui la pasada se
+        // quedo en "has been running for over 60 seconds" y hubo que matarla a
+        // mano. Quien libera ese `open` es el `remove_file` de abajo, igual que en
+        // el test del tope.
         let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
         let fifo_for_thread = fifo.clone();
-        let unblocker = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             // `recv` vuelve tanto con la senal como si el emisor se cae por un
             // panico de la asercion: en los dos casos hay que desbloquear, o el
             // `git` se queda colgado en el FIFO para siempre —justo la basura que
@@ -2011,12 +2020,16 @@ mod tests {
             last
         });
 
-        // Y AHORA SI, EL DESBLOQUEO. Va antes de afirmar nada para no dejar
-        // basura si una asercion se pone roja, y se espera al hilo para que el
-        // `open` haya completado —y con el el `git`, si seguia vivo— antes de
-        // retirar el FIFO.
+        // Y AHORA SI, EL DESBLOQUEO. Va antes de afirmar nada para no dejar basura
+        // si una asercion se pone roja: en el caso ROJO el `git` sigue vivo
+        // esperando en el FIFO y este `open` es lo unico que lo suelta.
+        //
+        // El respiro es para que el hilo llegue al `open` antes de que retiremos
+        // el FIFO; si se borrase primero, abriria una ruta que ya no existe y el
+        // `git` se quedaria colgado. Es el mismo respiro y el mismo motivo que en
+        // el test del tope.
         let _ = unblock_tx.send(());
-        let _ = unblocker.join();
+        std::thread::sleep(Duration::from_millis(50));
         let _ = std::fs::remove_file(&fifo);
         let _ = std::fs::write(&cfg, sane_config);
 
