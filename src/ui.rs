@@ -4284,7 +4284,230 @@ mod tests {
         );
     }
 
+    // ---- el ancho REAL de la barra de estado, DIBUJADA a 80x24 ----
 
+    /// Columnas del `status` que sobreviven al dibujado a 80x24. MEDIDO con este
+    /// mismo backend, no deducido de la cadena de recortes: se pintaron alfabetos
+    /// de 70 a 81 columnas y el ultimo que salio ENTERO fue el de 77; el de 78 ya
+    /// perdio su ultima columna. Sale de 80 del terminal − 2 del marco − 1 del
+    /// espacio que `draw_status` pone delante; el espacio de DETRAS no cuenta
+    /// porque lo pisa el propio texto cuando desborda.
+    ///
+    /// No sustituye a `app::STATUS_COLS` (78) —ese es el presupuesto con el que
+    /// se REDACTAN los mensajes, y ser uno mas estricto que la pantalla no rompe
+    /// nada— pero es el numero con el que hay que MEDIR lo que se ve.
+    const DRAWN_STATUS_COLS: usize = 77;
 
+    /// La barra de estado del tablero ya dibujado, sin el marco ni el espacio
+    /// que `draw_status` pone delante: lo que el usuario LEE, en columnas.
+    fn drawn_status_bar(app: &App) -> String {
+        let screen = render_board(app, 80, 24);
+        let bar = screen
+            .lines()
+            .nth(22)
+            .expect("la barra de estado es la penultima fila a 24 de alto")
+            .to_string();
+        // Fuera el `│` de cada lado y el espacio de apertura del `Span`.
+        let inner: String = bar.chars().skip(2).collect();
+        inner.trim_end_matches('│').to_string()
+    }
 
+    /// EL HUECO QUE ESTE TEST TAPA, y por que no bastaba el que ya habia.
+    ///
+    /// `orchestrator::every_publish_error_fits_the_status_bar_with_a_long_key`
+    /// mide la CABECERA —`rsplit_once(" · ")`— sobre la CADENA, y contra 78. Con
+    /// eso, un mensaje puede crecer cuanto quiera por detras y seguir en verde:
+    /// **un test que mide la cabecera no mide el mensaje entero**. Y 78 no es lo
+    /// que se ve: MEDIDO dibujando, la barra da 77 (ver `DRAWN_STATUS_COLS`).
+    ///
+    /// Aqui se mide el mensaje ENTERO en COLUMNAS —`Span::width`, que es lo que
+    /// ratatui usa al pintar, no bytes ni `chars().count()`— y ademas se LEE LA
+    /// PANTALLA de verdad. Que el mensaje entero no quepa esta BIEN: el ultimo
+    /// campo es de longitud libre y puede cortarse. Lo que no puede cortarse es
+    /// LO QUE CKAN HIZO, y eso es lo que se comprueba dentro de las 77.
+    ///
+    /// MEDIDO en el caso que lo motivo, `LostChild` con `PROJECT-1234`: el
+    /// mensaje entero mide 209 columnas y solo se ven 77. Lo que se pierde son
+    /// los argumentos de `gh` y el errno —el campo libre—; lo que se ve es
+    /// `PROJECT-1234 · PR UNCONFIRMED · check GitHub before retrying · lost track
+    /// of`, o sea el veredicto y la instruccion ENTEROS, que miden 60. Antes de
+    /// esta ronda ahi cabia ademas un `Press p to try again` que ni se veia ni
+    /// existia como tecla.
+    #[test]
+    fn what_ckan_did_is_visible_in_the_drawn_status_bar() {
+        use crate::github::GhError;
+        use crate::orchestrator::PublishError;
+        use crate::worktree::WorktreeError;
+
+        // La clave real del usuario es `VT-1xx`; `PROJECT-1234` es el caso ancho
+        // razonable, el mismo con el que mide el test del orchestrator.
+        const LONG_KEY: &str = "PROJECT-1234";
+
+        // TODAS las variantes, no solo la que fallo: la clase, no la instancia.
+        // Cada una con LO QUE CKAN HIZO —veredicto e instruccion— que tiene que
+        // verse, y con el campo libre mas largo que da la realidad.
+        let cases: Vec<(PublishError, &[&str])> = vec![
+            (
+                PublishError::Dirty {
+                    worktree_path: "/home/me/revolucionmusic.com-project-1234".into(),
+                },
+                &["nothing published", "commit, press c, then signal done"],
+            ),
+            (
+                PublishError::DirtyUnknown {
+                    source: WorktreeError::Git {
+                        what: "status --porcelain".into(),
+                        status: Some(128),
+                        stderr: "fatal: not a git repository (or any of the parent directories)"
+                            .into(),
+                    },
+                },
+                &["git FAILED", "nothing published", "press c, then signal done"],
+            ),
+            (
+                PublishError::Push {
+                    source: WorktreeError::Git {
+                        what: "push origin feat/project-1234:feat/project-1234".into(),
+                        status: Some(1),
+                        stderr: "! [rejected] feat/project-1234 -> feat/project-1234 (fetch first)"
+                            .into(),
+                    },
+                },
+                &["push FAILED", "nothing published", "press c, then signal done"],
+            ),
+            (
+                PublishError::Pr {
+                    pushed: true,
+                    source: GhError::PrFailed {
+                        detail: "GraphQL: Resource not accessible by integration".into(),
+                    },
+                },
+                &["PR NOT created", "branch pushed", "press c, then signal done"],
+            ),
+            (
+                PublishError::Pr {
+                    pushed: false,
+                    source: GhError::PrFailed {
+                        detail: "GraphQL: Resource not accessible by integration".into(),
+                    },
+                },
+                &[
+                    "PR NOT created",
+                    "branch unchanged",
+                    "press c, then signal done",
+                ],
+            ),
+            // Los TRES desenlaces ambiguos, que son los que no llevan `RETRY` y
+            // mandan a mirar GitHub.
+            (
+                PublishError::Pr {
+                    pushed: true,
+                    source: GhError::NoUrl {
+                        what: "pr create --base main --head feat/project-1234".into(),
+                        output: "Creating pull request for feat/project-1234 into main".into(),
+                    },
+                },
+                &["PR UNCONFIRMED", "check GitHub before retrying"],
+            ),
+            (
+                PublishError::Pr {
+                    pushed: true,
+                    source: GhError::TimedOut {
+                        what: "pr create --base main --head feat/project-1234".into(),
+                        secs: 60,
+                    },
+                },
+                &["PR UNCONFIRMED", "check GitHub before retrying"],
+            ),
+            // EL CASO DE ESTA RONDA.
+            (
+                PublishError::Pr {
+                    pushed: true,
+                    source: GhError::LostChild {
+                        what: "pr create --base main --head feat/project-1234".into(),
+                        source: "No child processes (os error 10)".into(),
+                    },
+                },
+                &["PR UNCONFIRMED", "check GitHub before retrying"],
+            ),
+        ];
+
+        let mut app = board_with_assigned_pane("%260", false);
+        for (e, must_show) in cases {
+            // La clave delante, que es como lo compone `app::done_summary`.
+            let msg = format!("{} · {}", LONG_KEY, e);
+            app.status = msg.clone();
+            let bar = drawn_status_bar(&app);
+
+            // 1. LO QUE SE VE nunca pasa de las columnas medidas. Es la sonda de
+            //    que estamos leyendo la barra y no la cadena de entrada.
+            assert!(
+                columns(bar.trim_end()) <= DRAWN_STATUS_COLS,
+                "la barra dibujada mide {} columnas, mas de las {} que hay:\n[{}]",
+                columns(bar.trim_end()),
+                DRAWN_STATUS_COLS,
+                bar
+            );
+
+            // 2. LO QUE CKAN HIZO SE VE, en la barra DIBUJADA. No en la cadena:
+            //    un `contains` sobre `msg` pasaria con el veredicto en la
+            //    columna 200.
+            for needle in must_show {
+                assert!(
+                    bar.contains(needle),
+                    "«{}» no se VE en la barra: el mensaje entero mide {} columnas \
+                     y solo se dibujan {}.\nmensaje: {}\nbarra:   [{}]",
+                    needle,
+                    columns(&msg),
+                    DRAWN_STATUS_COLS,
+                    msg,
+                    bar
+                );
+            }
+
+            // 3. Y NINGUNA instruccion que contradiga al veredicto. Si el mensaje
+            //    dice que hay que comprobar antes de reintentar, no puede ademas
+            //    mandar reintentar: era el defecto de `LostChild`, que decia
+            //    «Press p to try again» detras de «check GitHub before retrying».
+            if bar.contains("check GitHub before retrying") {
+                let lower = msg.to_lowercase();
+                assert!(
+                    !lower.contains("try again"),
+                    "el veredicto manda comprobar y el texto manda reintentar: {}",
+                    msg
+                );
+                assert!(
+                    !lower.contains("press "),
+                    "un desenlace ambiguo no nombra ninguna tecla de reintento: {}",
+                    msg
+                );
+            }
+        }
+    }
+
+    /// SONDA INVERTIDA de `DRAWN_STATUS_COLS`: demuestra que el test de arriba
+    /// PUEDE fallar. Si la barra se leyera de la cadena en vez de la pantalla, o
+    /// si el recorte no existiera, esto pasaria — y entonces el test de arriba no
+    /// estaria midiendo nada.
+    #[test]
+    fn the_status_bar_really_cuts_at_the_measured_column() {
+        let mut app = board_with_assigned_pane("%260", false);
+        // Justo lo que cabe: se ve ENTERO.
+        let fits: String = std::iter::repeat_n('x', DRAWN_STATUS_COLS).collect();
+        app.status = fits.clone();
+        assert!(
+            drawn_status_bar(&app).contains(&fits),
+            "{} columnas tienen que caber",
+            DRAWN_STATUS_COLS
+        );
+        // Una columna mas: NO. Sin este segundo caso, `DRAWN_STATUS_COLS` podria
+        // ser cualquier numero por debajo del real y nadie se enteraria.
+        let over: String = std::iter::repeat_n('x', DRAWN_STATUS_COLS + 1).collect();
+        app.status = over.clone();
+        assert!(
+            !drawn_status_bar(&app).contains(&over),
+            "{} columnas NO pueden caber: la constante miente",
+            DRAWN_STATUS_COLS + 1
+        );
+    }
 }

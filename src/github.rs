@@ -358,15 +358,24 @@ impl std::fmt::Display for GhError {
                 what, secs
             ),
             // Ni una palabra sobre instalar nada: `gh` ESTABA corriendo. Lo que
-            // paso —se perdio la pista y por eso se le paro— y que hacer —volver
-            // a intentarlo con `p`, que es la tecla literal que lo publica— van
-            // delante; el error del sistema, que es el campo de longitud libre,
-            // detras. Y se dice que PUDO abrirse el PR con las mismas palabras
-            // que `TimedOut`, porque el desenlace es el mismo de ambiguo.
+            // paso —se perdio la pista y por eso se le paro— va delante; el error
+            // del sistema, que es el campo de longitud libre, detras. Y se dice
+            // que PUDO abrirse el PR con las mismas palabras que `TimedOut`,
+            // porque el desenlace es el mismo de ambiguo.
+            //
+            // AQUI NO VA INSTRUCCION, y es deliberado, igual que en `TimedOut`.
+            // Llevaba "Press p to try again" y era un defecto doble: `p` NO
+            // EXISTE entre las teclas de `main.rs` —`? J K R Y c d e h j k l n q
+            // r s y`— asi que mandaba pulsar una tecla muerta; y `LostChild`
+            // entra en `pr_is_unconfirmed`, o sea que el veredicto que precede a
+            // este texto es "PR UNCONFIRMED · check GitHub before retrying". Un
+            // "try again" detras de eso CONTRADICE al veredicto, y si alguien lo
+            // siguiera de verdad abriria un SEGUNDO PR sobre la misma rama, que
+            // es justo lo que `pr_is_unconfirmed` existe para evitar. La
+            // instruccion correcta —mirar GitHub— ya la pone el orchestrator.
             GhError::LostChild { what, source } => write!(
                 f,
-                "lost track of gh {} and stopped it; it may have opened the PR anyway. \
-Press p to try again: {}",
+                "lost track of gh {} and stopped it; it may have opened the PR anyway: {}",
                 what, source
             ),
             // Mismo reparto que en las demas: lo que paso y QUE HACER delante, la
@@ -1426,11 +1435,25 @@ mod tests {
             s
         );
         assert!(!s.contains("PATH"), "{}", s);
-        // Lo que SI: que se perdio la pista, que el PR PUEDE existir, y la TECLA
-        // literal con la que se reintenta.
+        // Lo que SI: que se perdio la pista y que el PR PUEDE existir.
         assert!(s.contains("lost track of gh"), "{}", s);
         assert!(s.contains("may have opened the PR"), "{}", s);
-        assert!(s.contains("Press p"), "{}", s);
+        // Y NINGUNA instruccion de reintentar. Llevaba "Press p to try again",
+        // que fallaba dos veces: `p` no es ninguna de las teclas de `main.rs`, y
+        // este error entra en `pr_is_unconfirmed`, cuyo veredicto —"check GitHub
+        // before retrying"— dice lo CONTRARIO. Reintentar a ciegas aqui abre un
+        // segundo PR. Se ata la CLASE, no el literal viejo: cualquier "press
+        // <tecla>" o "try again" que vuelva a colarse en este texto lo rompe.
+        assert!(
+            !s.to_lowercase().contains("press "),
+            "no se nombra ninguna tecla aqui: la de antes ni existia: {}",
+            s
+        );
+        assert!(
+            !s.to_lowercase().contains("try again") && !s.to_lowercase().contains("retry"),
+            "contradice al veredicto `check GitHub before retrying` que lo precede: {}",
+            s
+        );
         // Y el error del sistema va detras, que es el campo de longitud libre.
         assert!(s.contains("pr create --fill"), "{}", s);
 

@@ -4567,7 +4567,7 @@ mod tests {
         // termina nunca, y un test que se cuelga tarda un tope entero en
         // contarlo —o no lo cuenta—. Pasado el techo, la llamada deja de decir
         // `EINTR` y devuelve un error distinto, asi que la mutacion sale por un
-        // ROJO inmediato y no por un plantón.
+        // ROJO inmediato y no por un planton.
         const TECHO: u32 = 1_000;
         let calls = std::cell::Cell::new(0u32);
         let t0 = Instant::now();
@@ -4616,7 +4616,20 @@ mod tests {
         // `elapsed` en CERO y este test NO TERMINARIA — le paso a este mismo
         // test al escribirlo, y es la misma trampa que la cota de produccion
         // existe para evitar.
+        //
+        // Y ese aviso no se queda en comentario: lo MANTIENE el techo de abajo,
+        // el mismo patron que en
+        // `the_resume_gives_up_when_the_deadline_that_ureq_handed_down_is_spent`.
+        // Sin el, quitar la cota de produccion colgaba este test en vez de
+        // ponerlo rojo, y un test que cuelga no da veredicto. Pasado el techo la
+        // llamada deja de decir `EINTR` y devuelve otro error, asi que la
+        // mutacion sale por un rojo inmediato. MEDIDO instrumentando el contador:
+        // con la cota puesta este bucle da UNA vuelta —la primera consulta del
+        // reloj es el arranque y la segunda ya se paso del plazo—, o sea que el
+        // techo esta tres ordenes de magnitud por encima y no se roza en verde.
+        const TECHO: u32 = 1_000;
         let ticks = std::cell::Cell::new(0u32);
+        let calls = std::cell::Cell::new(0u32);
         let t0 = Instant::now();
         let out: Result<bool, ureq::Error> = resume_while_interrupted(
             next_timeout(Duration::from_secs(3)),
@@ -4628,9 +4641,24 @@ mod tests {
                     t0 + Duration::from_secs(9)
                 }
             },
-            || Err(eintr()),
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() > TECHO {
+                    // La senal del test: se paso de vueltas.
+                    Err(ureq::Error::Timeout(ureq::Timeout::SendBody))
+                } else {
+                    Err(eintr())
+                }
+            },
         );
         let e = out.err().expect("la cota agotada tiene que dar error");
+        // EL TECHO PRIMERO, para que un bucle sin cota se lea como lo que es y no
+        // como "salio el Timeout equivocado".
+        assert!(
+            !matches!(e, ureq::Error::Timeout(ureq::Timeout::SendBody)),
+            "la cota EINTR no corto: el bucle dio las {} vueltas del techo del test",
+            TECHO
+        );
         assert!(
             matches!(e, ureq::Error::Timeout(ureq::Timeout::RecvResponse)),
             "tiene que ser el Timeout TIPADO, y con la razon que bajo ureq; salio {:?}",
@@ -4744,7 +4772,35 @@ mod tests {
     #[derive(Debug)]
     struct AlwaysInterrupted {
         buffers: ureq::unversioned::transport::LazyBuffers,
+        /// Cuando empezo a girar, para el techo del test. Ver `STORM_TECHO`.
+        started: Instant,
     }
+
+    /// Techo DEL TEST para la tormenta de senales: mismo proposito que el `TECHO`
+    /// de `the_resume_gives_up_when_the_deadline_that_ureq_handed_down_is_spent`
+    /// —que la mutacion salga por un ROJO y no por un cuelgue, porque un test que
+    /// cuelga no da veredicto— pero contado en TIEMPO y no en vueltas, y eso no
+    /// es un capricho.
+    ///
+    /// Aqui el reloj de `resume_while_interrupted` es EL DE PARED —este test
+    /// atraviesa `add_comment` entera, con el agente de verdad y su
+    /// `timeout_recv_response` de 50 ms— y no un reloj de mentira como en los
+    /// otros dos. Con la cota puesta, el bucle gira hasta que esos 50 ms se
+    /// gastan, y MEDIDO en 5 pasadas eso da entre 388.051 y 510.244 vueltas,
+    /// segun lo cargada que este la maquina. O sea que CUALQUIER techo de vueltas
+    /// aqui elige su desenlace mirando el reloj de pared: por debajo del rango es
+    /// un rojo falso, por encima es un numero inventado. Seria justo el test
+    /// flaky que este repo ya pago una vez.
+    ///
+    /// En tiempo no hay ambiguedad: con cota el bucle vuelve en ~50 ms, y sin
+    /// ella no vuelve nunca. Un segundo esta 20 veces por encima de lo que tarda
+    /// en verde y muy por debajo de lo que tardaria un planton, asi que separa
+    /// los dos casos sin tocar ni uno.
+    const STORM_TECHO: Duration = Duration::from_secs(1);
+
+    /// Lo que el transporte devuelve al pasarse del techo. No es EINTR a
+    /// proposito: es lo que distingue "el bucle no acaba" de "la cota corto".
+    const STORM_CEILING_HIT: &str = "techo del test alcanzado: no hay cota";
 
     impl ureq::unversioned::transport::Transport for AlwaysInterrupted {
         fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
@@ -4763,6 +4819,12 @@ mod tests {
             &mut self,
             _timeout: ureq::unversioned::transport::NextTimeout,
         ) -> Result<bool, ureq::Error> {
+            if self.started.elapsed() >= STORM_TECHO {
+                // El techo del test, no un EINTR: sin cota de produccion el bucle
+                // llegaria aqui y el test sale por un ROJO en ~1 s en vez de
+                // colgarse sin dar veredicto.
+                return Err(ureq::Error::Io(std::io::Error::other(STORM_CEILING_HIT)));
+            }
             Err(ureq::Error::Io(std::io::Error::from(
                 std::io::ErrorKind::Interrupted,
             )))
@@ -4791,6 +4853,7 @@ mod tests {
             // el mismo tipo que monta `agent_with`, no una copia del test.
             Ok(Some(Uninterrupted(AlwaysInterrupted {
                 buffers: ureq::unversioned::transport::LazyBuffers::new(1024, 1024),
+                started: Instant::now(),
             })))
         }
     }
@@ -4831,6 +4894,16 @@ mod tests {
             .add_comment("RM-100", "lo que sea")
             .expect_err("con la lectura interrumpida siempre, esto no puede salir bien");
         let shown = err.to_string();
+
+        // EL TECHO, ANTES QUE NADA: si el bucle llego hasta el, es que no hay
+        // cota de produccion, y eso se dice CON ESE NOMBRE en vez de dejar que el
+        // fallo aparezca disfrazado en la asercion de abajo — o, sin techo, en
+        // vez de colgarse sin dar veredicto. Ver `STORM_TECHO`.
+        assert!(
+            !shown.contains(STORM_CEILING_HIT),
+            "la cota EINTR no corto: el bucle giro los {:?} del techo del test",
+            STORM_TECHO
+        );
 
         // LO QUE NO PUEDE SALIR: ni la palabra del sintoma ni el numero de errno.
         assert!(
