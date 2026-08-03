@@ -401,16 +401,45 @@ pub fn send_line(pane_id: &str, text: &str) {
 /// you trust?"), que se come el texto entero y responde al Enter. En el `argv`
 /// no hay carrera que ganar — el proceso nace con el mensaje puesto.
 pub fn split_pane(cwd: &str, cmd: &str, args: &[&str]) -> Option<String> {
-    let mut argv = vec![
-        "split-window",
-        "-d",
-        "-c",
-        cwd,
-        "-P",
-        "-F",
-        "#{pane_id}",
-        cmd,
-    ];
+    split_pane_on(None, cwd, cmd, args)
+}
+
+/// Igual que `split_pane`, pero pudiendo decir EN QUE SERVIDOR de tmux (`-L`) y en
+/// que ventana (`-t`) se parte.
+///
+/// # POR QUE EXISTE EL PARAMETRO, Y POR QUE PRODUCCION PASA `None`
+///
+/// Produccion pasa `None` y se comporta EXACTAMENTE igual que antes: servidor por
+/// defecto y ventana actual, o sea al lado del tablero, que es lo que T09 hace
+/// desde siempre y lo que `$TMUX` resuelve sin ambiguedad. El camino no cambia ni
+/// un argumento.
+///
+/// Lo que el parametro compra es poder MEDIR un split DE VERDAD sin tocar las
+/// sesiones del usuario, y hace falta LA PAREJA ENTERA —socket y ventana— porque
+/// el socket es lo unico que elige SERVIDOR. MEDIDO al intentarlo solo con la
+/// ventana: el `-t %0` de un servidor desechable resolvia en el servidor POR
+/// DEFECTO, donde ese id tambien existe, y el pane acabo en la sesion del usuario.
+/// Un test que corre fuera de tmux tampoco tiene `$TMUX`, asi que sin `-t` la
+/// ventana elegida es la ultima activa del servidor por defecto — otra vez la del
+/// usuario.
+///
+/// La alternativa era fijar `$TMUX` o `TMUX_TMPDIR` desde el test, y las dos son
+/// variables DEL PROCESO: cambiarlas condiciona a los demas tests, que corren en
+/// paralelo, que es como se fabrica un test flaky.
+pub fn split_pane_on(
+    server: Option<(&str, &str)>,
+    cwd: &str,
+    cmd: &str,
+    args: &[&str],
+) -> Option<String> {
+    let mut argv = Vec::new();
+    if let Some((sock, target)) = server {
+        argv.extend_from_slice(&["-L", sock]);
+        argv.extend_from_slice(&["split-window", "-d", "-t", target]);
+    } else {
+        argv.extend_from_slice(&["split-window", "-d"]);
+    }
+    argv.extend_from_slice(&["-c", cwd, "-P", "-F", "#{pane_id}", cmd]);
     argv.extend_from_slice(args);
     let out = tmux(&argv)?;
     let id = out.trim();
@@ -471,7 +500,23 @@ pub fn list_pane_ids() -> Option<Vec<String>> {
 /// eso si REUTILIZA la sesion de una story o abre otra, y un `false` inventado
 /// pone dos sesiones de Claude sobre el mismo worktree pisandose los ficheros.
 pub fn pane_exists(pane_id: &str) -> Option<bool> {
-    Some(list_pane_ids()?.iter().any(|id| id == pane_id))
+    pane_exists_on(None, pane_id)
+}
+
+/// Igual que `pane_exists`, pero pudiendo decir EN QUE SERVIDOR se pregunta.
+///
+/// Produccion pasa `None` —servidor por defecto, exactamente como antes— y existe
+/// por lo mismo que `split_pane_on`: preguntar por un pane del servidor desechable
+/// al servidor POR DEFECTO da la respuesta de otro sitio, y con los ids de tmux
+/// (`%0`, `%1`) eso no es un fallo evidente sino un `true` equivocado.
+pub fn pane_exists_on(server: Option<&str>, pane_id: &str) -> Option<bool> {
+    let mut argv = Vec::new();
+    if let Some(sock) = server {
+        argv.extend_from_slice(&["-L", sock]);
+    }
+    argv.extend_from_slice(&["list-panes", "-a", "-F", "#{pane_id}"]);
+    let out = tmux(&argv)?;
+    Some(out.lines().any(|l| l.trim() == pane_id))
 }
 
 /// Copia al portapapeles. En esta VM no hay X11, asi que la via real es OSC52

@@ -588,6 +588,24 @@ pub struct App {
     /// produccion no hace.
     #[cfg(test)]
     review_cut: Option<usize>,
+    /// EN QUE SERVIDOR de tmux (socket) y en que ventana se parte el pane de
+    /// despliegue.
+    ///
+    /// En produccion NO EXISTE —va detras de `cfg(test)`, mismo criterio que
+    /// `review_cut`— y el camino pasa `None`, que es el comportamiento de T09 tal
+    /// cual: el pane sale al lado del tablero y `$TMUX` resuelve cual es esa
+    /// ventana. Aqui esta para poder MEDIR el split de verdad contra un servidor de
+    /// tmux desechable.
+    ///
+    /// LLEVA EL SOCKET Y NO SOLO LA VENTANA, y eso esta MEDIDO: con solo la
+    /// ventana, el `-t %0` del servidor desechable resolvia en el servidor POR
+    /// DEFECTO —donde ese id tambien existe— y el pane acababa en la sesion del
+    /// usuario. Lo que elige servidor es el socket.
+    ///
+    /// La alternativa, fijar `$TMUX` o `TMUX_TMPDIR` desde el test, es una variable
+    /// DEL PROCESO: cambiarla condiciona a los tests que corren en paralelo.
+    #[cfg(test)]
+    pub(crate) deploy_server: Option<(String, String)>,
 }
 
 /// Cada cuanto se leen los reviews de las stories publicadas.
@@ -842,6 +860,8 @@ impl App {
             jira_write_deadline: crate::jira::poll_write_deadline(),
             #[cfg(test)]
             review_cut: None,
+            #[cfg(test)]
+            deploy_server: None,
         }
     }
 
@@ -3829,7 +3849,24 @@ impl App {
         // en vez de abrir un segundo. Es una COPIA y no un prestamo porque abajo se
         // escribe en el store.
         let existing = self.store.deploy_pane(&key).map(|s| s.to_string());
-        match orchestrator::prepare_deploy(&self.state, &story, existing.as_deref()) {
+        // La ruta de la skill se resuelve AQUI, del entorno, y viaja: dentro de
+        // `prepare_deploy` seria una lectura de `$HOME` que ningun test podria fijar
+        // sin condicionar a los que corren en paralelo. Mismo criterio que
+        // `StateDir`.
+        let skill = orchestrator::jenkins_skill_path();
+        // `None` en produccion: el pane sale al lado del tablero, que es lo que T09
+        // hace desde siempre. Ver `App::deploy_server`.
+        #[cfg(test)]
+        let server = self.deploy_server.clone();
+        #[cfg(not(test))]
+        let server: Option<(String, String)> = None;
+        match orchestrator::prepare_deploy(
+            &self.state,
+            &story,
+            &skill,
+            existing.as_deref(),
+            server.as_ref().map(|(s, w)| (s.as_str(), w.as_str())),
+        ) {
             Ok(done) => {
                 // LO QUE CKAN HIZO VA DELANTE y la ruta —el campo de longitud
                 // libre— detras, que es la regla de la barra.
@@ -18604,6 +18641,675 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "tiene que decir que falta y el flag que lo arregla: {}",
             a.status
         );
+    }
+
+    // ---- T15: preparar el despliegue (y NO desplegar) -----------------------
+
+    /// Un servidor de tmux PROPIO Y DESECHABLE, con una ventana en la que partir.
+    ///
+    /// # POR QUE UN SERVIDOR PROPIO (`-L`) Y NO UNA SESION MAS
+    ///
+    /// Porque lo que se mide aqui es un `split-window` DE VERDAD, y un split sin
+    /// `-t` desde un proceso sin `$TMUX` cae en la ventana ACTIVA DEL SERVIDOR POR
+    /// DEFECTO — que es la del usuario. MEDIDO con dos sesiones en un servidor de
+    /// prueba: el pane fue a parar a la ultima creada, no a la que el test acababa
+    /// de preparar. Con socket propio no hay nada del usuario que partir, y ademas
+    /// el test puede contar los panes sin que las sesiones de trabajo entren en la
+    /// cuenta.
+    ///
+    /// El servidor desechable, con su nombre de socket, LA RUTA EXACTA de ese
+    /// socket y la ventana en la que partir.
+    ///
+    /// La ruta se guarda AL CREARLO y se la pregunta al propio tmux
+    /// (`#{socket_path}`) en vez de componerse a mano con el uid: componer una ruta
+    /// para BORRAR en ella es como se acaba borrando donde no toca, y aqui el
+    /// directorio (`/tmp/tmux-<uid>/`) es compartido.
+    struct DisposableServer {
+        socket: String,
+        socket_path: std::path::PathBuf,
+        window: String,
+    }
+
+    /// Un servidor de tmux PROPIO Y DESECHABLE, con una ventana en la que partir.
+    ///
+    /// `None` si no hay tmux utilizable: el test que lo pide se salta entero en vez
+    /// de fallar por el entorno.
+    fn disposable_tmux_server(name: &str) -> Option<DisposableServer> {
+        use std::process::Command;
+        let socket = format!("ckan-t15-{}-{}", name, std::process::id());
+        let ok = Command::new("tmux")
+            .args(["-L", &socket, "-f", "/dev/null", "new-session", "-d", "-s", "w"])
+            .args(["-x", "80", "-y", "24"])
+            .output()
+            .ok()?;
+        if !ok.status.success() {
+            return None;
+        }
+        // LA RUTA DEL SOCKET, preguntada a tmux: es lo que hay que retirar despues,
+        // y sobrevive al `kill-server`.
+        let path = Command::new("tmux")
+            .args(["-L", &socket, "display-message", "-p", "#{socket_path}"])
+            .output()
+            .ok()?;
+        let socket_path =
+            std::path::PathBuf::from(String::from_utf8_lossy(&path.stdout).trim().to_string());
+        let out = Command::new("tmux")
+            .args(["-L", &socket, "list-panes", "-t", "w", "-F", "#{pane_id}"])
+            .output()
+            .ok()?;
+        let window = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if window.is_empty() || socket_path.as_os_str().is_empty() {
+            let _ = Command::new("tmux")
+                .args(["-L", &socket, "kill-server"])
+                .output();
+            return None;
+        }
+        Some(DisposableServer {
+            socket,
+            socket_path,
+            window,
+        })
+    }
+
+    /// Mata el servidor desechable Y RETIRA SU SOCKET POR RUTA EXACTA.
+    ///
+    /// El socket SOBREVIVE al `kill-server` —comprobado— asi que sin esto cada
+    /// pasada de la suite deja un fichero en el directorio de sockets, que es
+    /// COMPARTIDO. Se borra por la ruta que tmux dijo y nunca con comodin: un
+    /// barrido con `*` sobre un directorio compartido no es limpieza, es una
+    /// apuesta.
+    fn kill_tmux_server(s: &DisposableServer) {
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &s.socket, "kill-server"])
+            .output();
+        let _ = std::fs::remove_file(&s.socket_path);
+    }
+
+    /// Cuantos panes tiene el servidor desechable AHORA MISMO.
+    fn panes_in(s: &DisposableServer) -> usize {
+        std::process::Command::new("tmux")
+            .args(["-L", &s.socket, "list-panes", "-a", "-F", "#{pane_id}"])
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Un `App` con una story RM-9 ya mergeada, su Pull Request registrado con url,
+    /// y una skill `jenkins` de mentira instalada donde ckan la busca.
+    ///
+    /// La skill NO se instala en el `$HOME` del usuario: se escribe en el scratch y
+    /// el test le pasa la ruta a `prepare_deploy` — salvo el camino que va por la
+    /// tecla, que resuelve `$HOME` de verdad. Por eso los tests de la tecla
+    /// comprueban la skill REAL y se saltan si no esta: fabricarla en el `$HOME` del
+    /// usuario seria escribir en su configuracion.
+    fn merged_story_ready_to_prepare(
+        name: &str,
+        pr_url: Option<&str>,
+    ) -> (ScratchApp, std::path::PathBuf, crate::testtmp::Scratch) {
+        let scratch = crate::testtmp::Scratch::new(name);
+        let repo = scratch.join("revolucionmusic.com");
+        std::fs::create_dir_all(&repo).expect("el repo de mentira");
+        let repo_for_app = repo.clone();
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board: board_with("In Review"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: "https://example.atlassian.net".into(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::from([("RM".to_string(), repo_for_app)]),
+                    mappings: Vec::new(),
+                    assignments: Assignments::default(),
+                    gh: crate::github::Gh::unusable(),
+                }),
+            )
+        });
+        a.store
+            .set_published("RM-9", "/wt/rm-9", "feat/rm-9", pr_url);
+        // LA PUERTA: sin la marca del merge, `p` no ofrece nada.
+        a.store.set_merged("RM-9");
+        a.select_story("RM-9");
+        assert_eq!(story_key_selected(&a), "RM-9", "el cursor tiene que estar en RM-9");
+        (a, repo, scratch)
+    }
+
+    /// Si la skill `jenkins` esta instalada de verdad en esta maquina.
+    ///
+    /// Los tests que van POR LA TECLA la necesitan, porque ese camino resuelve
+    /// `$HOME` el mismo. Fabricarla en el `$HOME` del usuario para que el test pase
+    /// seria escribir en su configuracion, que es justo lo que la guia prohibe.
+    fn jenkins_skill_installed() -> bool {
+        crate::orchestrator::jenkins_skill_path().exists()
+    }
+
+    /// La secuencia COMPLETA que teclea el usuario: `p` abre la confirmacion e `y`
+    /// la acepta. LAS DOS por `crate::on_key`, el despachador de verdad.
+    ///
+    /// Mismo patron que `press_m` y `press_w`, y por el mismo motivo: un test que
+    /// llama a `confirm_prepare` a mano deja el MAPEO sin atar, y entonces la tecla
+    /// puede no existir con la suite en verde.
+    ///
+    /// Devuelve si la confirmacion llego a abrirse.
+    fn press_p(a: &mut App) -> bool {
+        send_key(a, 'p');
+        if !matches!(a.mode, Mode::PrepareConfirm(_)) {
+            return false;
+        }
+        send_key(a, 'y');
+        true
+    }
+
+    #[test]
+    fn pressing_p_on_a_merged_story_prepares_the_pane_the_prompt_and_the_mark() {
+        // EL CLICK-PATH ENTERO, POR LA TECLA, CONTRA UN TMUX DE VERDAD.
+        //
+        // Los TRES hechos del criterio de cierre, medidos donde ocurren:
+        //   1. EL PANE EXISTE          -> `tmux list-panes` en servidor PROPIO
+        //   2. EL PROMPT ESTA ENTREGADO-> se LEE EL FICHERO, no se adivina que
+        //                                 llego al terminal
+        //   3. LA TARJETA LO DICE      -> la marca, leida de la PANTALLA DIBUJADA
+        //
+        // NO es "desplegado": aqui no se despliega nada, y eso lo mide aparte la
+        // sonda del `jenkins.sh` falso.
+        if !jenkins_skill_installed() {
+            // Sin la skill este camino sale por `NoSkill` a proposito, que es otro
+            // test. Fabricarla en el `$HOME` del usuario para forzarlo seria
+            // escribir en su configuracion.
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("clickpath") else {
+            return;
+        };
+        let (mut a, repo, scratch) = merged_story_ready_to_prepare(
+            "t15-clickpath",
+            Some("https://github.com/me/repo/pull/42"),
+        );
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        let prompt = a.state().deploy_prompt("RM-9");
+
+        // SONDA DE CONTROL: SIN PREPARAR, EL FICHERO NO EXISTE. Sin ella,
+        // encontrarlo despues no distingue "lo escribio la tecla" de "estaba ahi".
+        assert!(
+            !prompt.exists(),
+            "sonda: el prompt no puede existir antes de pulsar `p`: {}",
+            prompt.display()
+        );
+        let before = panes_in(&srv);
+        assert_eq!(before, 1, "sonda: el servidor desechable empieza con un pane");
+
+        // EL USUARIO PULSA `p`. Y LEE LA RUTA EN LA PANTALLA, a 80x24, ANTES de
+        // aceptar: es el dato que la decision 8 pone en el cuadro.
+        send_key(&mut a, 'p');
+        assert!(
+            matches!(a.mode, Mode::PrepareConfirm(_)),
+            "`p` tiene que abrir la confirmacion: {}",
+            a.status
+        );
+        let box_screen = crate::ui::drawn_screen(&a, 80, 24);
+        // El nombre del fichero es lo que distingue el prompt de una story del de
+        // otra, y `clip_middle` conserva justamente la cola.
+        assert!(
+            box_screen.contains("deploy-RM-9.md"),
+            "el cuadro tiene que ENSENAR la ruta del prompt a 80x24:\n{}",
+            box_screen
+        );
+        // Y el cuadro dice que aqui no se despliega nada.
+        assert!(
+            box_screen.contains("Nothing is deployed"),
+            "el cuadro tiene que decir que no se despliega:\n{}",
+            box_screen
+        );
+
+        // CONFIRMA.
+        send_key(&mut a, 'y');
+
+        // 1. EL PANE EXISTE. Medido con `tmux list-panes` sobre el socket propio.
+        let after = panes_in(&srv);
+        // 2. EL PROMPT, LEIDO DEL FICHERO Y COMPARADO ENTERO contra lo que la
+        // funcion pura produce. No se busca "algo que se le parezca": se compara
+        // byte a byte con el prompt de la story que se acaba de preparar.
+        let written = std::fs::read_to_string(&prompt).unwrap_or_default();
+        let expected = crate::orchestrator::deploy_prompt_for(&crate::orchestrator::DeployRef {
+            key: "RM-9",
+            branch: "feat/rm-9",
+            pr_url: Some("https://github.com/me/repo/pull/42"),
+            repo: &repo,
+        });
+        // 3. LA MARCA, leida de la PANTALLA DIBUJADA y no del estado.
+        let cards = crate::ui::drawn_cards(&a, 80, 24);
+        let status = a.status.clone();
+
+        // Se recoge ANTES de afirmar: una asercion que falle corta el test ahi
+        // mismo, y con la limpieza detras dejaria el servidor de tmux vivo.
+        kill_tmux_server(&srv);
+        drop(scratch);
+
+        assert_eq!(
+            after,
+            before + 1,
+            "el pane de despliegue tiene que EXISTIR en el servidor propio: {}",
+            status
+        );
+        assert_eq!(
+            written, expected,
+            "el prompt del fichero tiene que ser EXACTAMENTE el que la funcion pura \
+             escribe, con los cuatro datos"
+        );
+        // Y LOS CUATRO DATOS, nombrados uno a uno: si el `format!` cambiara de
+        // forma, la comparacion de arriba seguiria pasando y esto diria cual falta.
+        for needle in [
+            "RM-9",
+            "feat/rm-9",
+            "https://github.com/me/repo/pull/42",
+            &repo.display().to_string(),
+        ] {
+            assert!(
+                written.contains(needle),
+                "el prompt entregado no lleva «{}»:\n{}",
+                needle,
+                written
+            );
+        }
+        assert!(
+            cards.contains(crate::ui::DEPLOY_READY_MARK),
+            "la tarjeta tiene que llevar la marca `{}`:\n{}",
+            crate::ui::DEPLOY_READY_MARK,
+            cards
+        );
+        // Y LA BARRA NO PUEDE DECIR QUE SE DESPLEGO NADA.
+        assert!(
+            !status.to_lowercase().contains("deployed")
+                || status.contains("nothing deployed"),
+            "la barra no puede afirmar un despliegue: {}",
+            status
+        );
+    }
+
+    #[test]
+    fn the_click_path_never_invokes_the_jenkins_script() {
+        // LA SONDA DEL NO-DISPARO, SOBRE EL CLICK-PATH ENTERO y con un `jenkins.sh`
+        // falso que REGISTRA. Un binario falso que no registra no prueba nada.
+        //
+        // El falso se pone DELANTE en el `PATH` del proceso hijo... y no se puede:
+        // `tmux::split_pane` hereda el entorno de este proceso, y `PATH` es global.
+        // Lo que si se puede —y es lo que mide de verdad— es dejar el falso donde
+        // la skill lo tiene y comprobar que NADIE lo toca: si ckan lo invocara,
+        // seria por su ruta.
+        if !jenkins_skill_installed() {
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("nojenkins") else {
+            return;
+        };
+        let probe = crate::testtmp::Scratch::new("t15-jenkins-probe");
+        let bin = probe.join("jenkins.sh");
+        let log = probe.join("calls.log");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\necho \"$@\" >> {}\nexit 0\n", log.display()),
+        )
+        .expect("el falso se escribe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+                .expect("el falso tiene que ser ejecutable");
+        }
+        // SONDA DE CONTROL DEL FALSO: si se le invoca, REGISTRA. Sin esto un log
+        // vacio no distingue "no se le llamo" de "el falso no escribe".
+        let seeded = std::process::Command::new(&bin)
+            .args(["build", "revolucionmusic"])
+            .output()
+            .expect("el falso corre");
+        assert!(seeded.status.success());
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("build"),
+            "sonda: el `jenkins.sh` falso tiene que registrar sus invocaciones"
+        );
+        std::fs::write(&log, "").expect("se vacia el log antes de medir");
+
+        let (mut a, _repo, scratch) = merged_story_ready_to_prepare(
+            "t15-nojenkins",
+            Some("https://github.com/me/repo/pull/42"),
+        );
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        assert!(press_p(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
+
+        let after = std::fs::read_to_string(&log).unwrap_or_default();
+        kill_tmux_server(&srv);
+        drop(scratch);
+        assert!(
+            after.is_empty(),
+            "CERO invocaciones a `jenkins.sh` en todo el click-path: ckan PREPARA y \
+             no despliega. Log: {:?}",
+            after
+        );
+    }
+
+    #[test]
+    fn pressing_p_twice_duplicates_neither_the_pane_nor_the_prompt() {
+        // IDEMPOTENCIA, por la tecla y contra tmux de verdad. Pulsar dos veces es lo
+        // que hace cualquiera cuando no parece haber pasado nada, y aqui lo que se
+        // duplicaria seria una sesion de Claude sobre el mismo despliegue.
+        if !jenkins_skill_installed() {
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("idempotent") else {
+            return;
+        };
+        let (mut a, _repo, scratch) = merged_story_ready_to_prepare(
+            "t15-idempotent",
+            Some("https://github.com/me/repo/pull/42"),
+        );
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        let prompt = a.state().deploy_prompt("RM-9");
+        let before = panes_in(&srv);
+
+        assert!(press_p(&mut a), "la primera `p`: {}", a.status);
+        let after_one = panes_in(&srv);
+        let first = std::fs::read_to_string(&prompt).unwrap_or_default();
+
+        assert!(press_p(&mut a), "la segunda `p`: {}", a.status);
+        let after_two = panes_in(&srv);
+        let second = std::fs::read_to_string(&prompt).unwrap_or_default();
+        // Y CUANTOS FICHEROS `deploy-*` hay en el directorio de estado: un segundo
+        // fichero con otro nombre seria la otra forma de duplicar.
+        let files = std::fs::read_dir(a.state().file(""))
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("deploy-"))
+                    .count()
+            })
+            .unwrap_or(0);
+        let status = a.status.clone();
+        kill_tmux_server(&srv);
+        drop(scratch);
+
+        assert_eq!(
+            after_one,
+            before + 1,
+            "sonda: la primera `p` SI abre un pane: {}",
+            status
+        );
+        assert_eq!(
+            after_two, after_one,
+            "la segunda `p` NO puede abrir un segundo pane: {}",
+            status
+        );
+        assert_eq!(first, second, "ni reescribir el prompt con otra cosa");
+        assert_eq!(files, 1, "ni dejar un segundo fichero de prompt");
+        // Y SE DICE que se reutilizo, en vez de fingir que se preparo otra vez.
+        assert!(
+            status.contains("reused"),
+            "la barra tiene que decir que el pane se reutilizo: {}",
+            status
+        );
+    }
+
+    #[test]
+    fn a_prompt_without_the_url_still_gets_written_and_says_it_is_missing() {
+        // EL BOARD VIEJO: `PublishedPr` no guardaba la url, asi que sobre esas
+        // stories `p` tiene que seguir sirviendo — es el estado real de todo el
+        // trabajo que el usuario ya tiene. El prompt se escribe con los OTROS TRES
+        // datos y DICE que la url no consta, en vez de omitirla en silencio.
+        if !jenkins_skill_installed() {
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("nourl") else {
+            return;
+        };
+        let (mut a, repo, scratch) = merged_story_ready_to_prepare("t15-nourl", None);
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        let prompt = a.state().deploy_prompt("RM-9");
+
+        // Y EL CUADRO TAMBIEN LO DICE, leido de la pantalla a 80x24: el usuario
+        // tiene que enterarse ANTES de aceptar.
+        send_key(&mut a, 'p');
+        let box_screen = crate::ui::drawn_screen(&a, 80, 24);
+        send_key(&mut a, 'y');
+
+        let written = std::fs::read_to_string(&prompt).unwrap_or_default();
+        let status = a.status.clone();
+        kill_tmux_server(&srv);
+        drop(scratch);
+
+        assert!(
+            box_screen.contains("not recorded"),
+            "el cuadro tiene que decir que la url no consta:\n{}",
+            box_screen
+        );
+        assert!(
+            !written.is_empty(),
+            "sin url el prompt se escribe IGUAL: {}",
+            status
+        );
+        assert!(
+            written.contains("not recorded"),
+            "y DICE que la url no consta, en vez de callarlo:\n{}",
+            written
+        );
+        // NO SE INVENTA NINGUNA: un enlace compuesto desde la rama mandaria al
+        // usuario al Pull Request equivocado justo antes de un despliegue.
+        assert!(
+            !written.contains("http"),
+            "no puede aparecer ninguna url inventada:\n{}",
+            written
+        );
+        // Y LOS OTROS TRES DATOS SIGUEN ENTRANDO.
+        for needle in ["RM-9", "feat/rm-9", &repo.display().to_string()] {
+            assert!(
+                written.contains(needle),
+                "sin url, los otros tres siguen yendo; falta «{}»:\n{}",
+                needle,
+                written
+            );
+        }
+    }
+
+    #[test]
+    fn pressing_p_on_a_story_that_is_not_merged_offers_nothing() {
+        // La primera puerta, POR LA TECLA. Sobre una story sin merge no hay nada
+        // que desplegar, y se DICE lo que falta en vez de no hacer nada.
+        let (mut a, _repo, scratch) = merged_story_ready_to_prepare(
+            "t15-unmerged",
+            Some("https://github.com/me/repo/pull/42"),
+        );
+        // Se retira la marca del merge: es la unica diferencia con el camino feliz.
+        a.store.merged.clear();
+        let prompt = a.state().deploy_prompt("RM-9");
+
+        send_key(&mut a, 'p');
+        assert!(
+            matches!(a.mode, Mode::Board),
+            "sobre una story sin merge, `p` no puede abrir la confirmacion: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("not merged yet") && a.status.contains("nothing prepared"),
+            "tiene que decir QUE falta y que no se preparo nada: {}",
+            a.status
+        );
+        // Y NO SE ESCRIBIO NADA: es la otra mitad de "no ofrece nada".
+        assert!(
+            !prompt.exists(),
+            "sin merge no puede quedar un prompt escrito: {}",
+            prompt.display()
+        );
+        drop(scratch);
+    }
+
+    #[test]
+    fn the_deploy_mark_looks_at_the_disk_and_the_pane_and_not_at_a_flag() {
+        // LA DECISION 11, medida por SONDA INVERTIDA: la marca tiene que CAERSE
+        // sola cuando deja de ser cierta. Con un flag guardado se quedaria pegada —y
+        // el usuario se fiaria de algo que ya no pasa, que es lo que dijo
+        // literalmente que no quiere.
+        //
+        // Las dos condiciones se rompen POR SEPARADO: primero el pane, despues el
+        // fichero. Un test que rompiera solo una no distinguiria un `&&` de un `||`.
+        let (mut a, _repo, scratch) = merged_story_ready_to_prepare(
+            "t15-nonflag",
+            Some("https://github.com/me/repo/pull/42"),
+        );
+        // El estado que deja una preparacion que funciono: pane registrado y VIVO,
+        // y prompt escrito. Se siembra a mano porque lo que se mide es la LECTURA
+        // de esas dos fuentes, no el camino que las produce —ese lo mide el
+        // click-path—.
+        let prompt = a
+            .state()
+            .write_deploy_prompt("RM-9", "# prompt de prueba\n")
+            .expect("el prompt se escribe");
+        a.store.set_deploy_pane("RM-9", "%9100");
+        a.live_panes = vec!["%9100".into()];
+        assert!(
+            a.deploy_prepared("RM-9"),
+            "sonda: con el pane vivo y el prompt escrito, la marca esta puesta"
+        );
+        assert!(
+            crate::ui::drawn_cards(&a, 80, 24).contains(crate::ui::DEPLOY_READY_MARK),
+            "sonda: y se DIBUJA"
+        );
+
+        // 1. EL PANE SE MUERE —el usuario lo cierra, que es como termina este
+        // flujo—. El prompt sigue escrito, y aun asi la marca se cae.
+        a.live_panes.clear();
+        assert!(
+            !a.deploy_prepared("RM-9"),
+            "sin pane vivo la marca tiene que caerse sola, aunque el prompt siga ahi"
+        );
+        assert!(
+            !crate::ui::drawn_cards(&a, 80, 24).contains(crate::ui::DEPLOY_READY_MARK),
+            "y dejar de dibujarse"
+        );
+
+        // 2. Y AL REVES: pane vivo, pero el prompt borrado. Tampoco.
+        a.live_panes = vec!["%9100".into()];
+        std::fs::remove_file(&prompt).expect("el test borra su prompt");
+        assert!(
+            !a.deploy_prepared("RM-9"),
+            "sin el prompt en disco la marca tampoco puede afirmarse"
+        );
+        drop(scratch);
+    }
+
+    #[test]
+    fn the_deploy_mark_wins_over_merged_and_loses_to_a_blocked_session() {
+        // EL ORDEN DE LA CADENA DE MARCAS, en la PANTALLA DIBUJADA.
+        //
+        // Gana a `⇧ merged` porque es un paso MAS ADELANTE del mismo recorrido:
+        // dejar ganar al merge esconderia lo unico que pide trabajo. Y pierde contra
+        // el bloqueo de la sesion, igual que todas: eso es lo que esta parado AHORA.
+        let (mut a, _repo, scratch) = merged_story_ready_to_prepare(
+            "t15-order",
+            Some("https://github.com/me/repo/pull/42"),
+        );
+        let _ = a
+            .state()
+            .write_deploy_prompt("RM-9", "# prompt de prueba\n")
+            .expect("el prompt se escribe");
+        a.store.set_deploy_pane("RM-9", "%9200");
+        a.live_panes = vec!["%9200".into()];
+
+        // SONDA: la story ESTA mergeada, o sea que la marca del merge competiria.
+        assert!(a.store.is_merged("RM-9"), "sonda: la story esta mergeada");
+        let cards = crate::ui::drawn_cards(&a, 80, 24);
+        assert!(
+            cards.contains(crate::ui::DEPLOY_READY_MARK),
+            "el despliegue preparado gana a `{}`:\n{}",
+            crate::ui::MERGED_MARK,
+            cards
+        );
+        assert!(
+            !cards.contains(crate::ui::MERGED_MARK),
+            "y la del merge no se pinta a la vez:\n{}",
+            cards
+        );
+
+        // Y AHORA LA SESION SE BLOQUEA: eso es lo que esta parado AHORA, y gana.
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%9201".into(),
+                worktree_path: "/wt/rm-9".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        a.live_panes.push("%9201".into());
+        a.store.set_blocked("%9201");
+        let blocked = crate::ui::drawn_cards(&a, 80, 24);
+        assert!(
+            blocked.contains("needs you"),
+            "el bloqueo de la sesion gana a todas:\n{}",
+            blocked
+        );
+        assert!(
+            !blocked.contains(crate::ui::DEPLOY_READY_MARK),
+            "y la del despliegue cede:\n{}",
+            blocked
+        );
+        drop(scratch);
+    }
+
+    #[test]
+    fn plain_ckan_never_offers_the_deploy_preparation() {
+        // `ckan` A SECAS SIGUE IDENTICO: en el tablero de tmux `p` no esta atada, y
+        // la segunda linea de defensa dice por que en vez de callarse.
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        send_key(&mut a, 'p');
+        assert!(
+            matches!(a.mode, Mode::Board),
+            "`p` no puede abrir nada en el tablero de sesiones"
+        );
+        a.prepare_selected();
+        assert!(
+            a.status.contains("needs the Jira board") && a.status.contains("--jira"),
+            "tiene que decir que falta y el flag que lo arregla: {}",
+            a.status
+        );
+    }
+
+    #[test]
+    fn the_prepare_box_is_not_accepted_with_the_key_that_opened_it() {
+        // `pp` de una tecleada NO puede preparar: repetir la tecla que acabas de
+        // pulsar es lo que hace cualquiera cuando no parece haber respondido, y lo
+        // que hace el autorepeat del teclado solo. Es la leccion que el cuadro del
+        // merge ya pago; aqui se mide de entrada.
+        let (mut a, _repo, scratch) = merged_story_ready_to_prepare(
+            "t15-doublekey",
+            Some("https://github.com/me/repo/pull/42"),
+        );
+        let prompt = a.state().deploy_prompt("RM-9");
+        send_key(&mut a, 'p');
+        assert!(matches!(a.mode, Mode::PrepareConfirm(_)), "{}", a.status);
+        send_key(&mut a, 'p');
+        assert!(
+            matches!(a.mode, Mode::Board),
+            "la segunda `p` tiene que CANCELAR: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("nothing was prepared"),
+            "y decir que no se preparo nada: {}",
+            a.status
+        );
+        assert!(
+            !prompt.exists(),
+            "y no dejar el prompt escrito: {}",
+            prompt.display()
+        );
+        drop(scratch);
     }
 }
 

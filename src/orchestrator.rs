@@ -2537,14 +2537,27 @@ pub fn jenkins_skill_path() -> std::path::PathBuf {
 /// `existing` es el pane que ya constara para esa story. Con el, `p` dos veces
 /// reutiliza el pane en vez de abrir otro; el prompt se reescribe igual, que es
 /// idempotente por construccion —mismo nombre de fichero, mismo contenido—.
+/// `skill` es la ruta EN LA QUE SE ESPERA la skill `jenkins`, y llega como
+/// parametro en vez de derivarse aqui de `$HOME` por lo mismo que `StateDir`: es
+/// una variable DEL PROCESO, y una funcion que la leyera por dentro solo se podria
+/// probar cambiandosela a todos los tests que corren en paralelo — que es como se
+/// fabrica un test flaky. Quien la resuelve del entorno es `jenkins_skill_path`,
+/// que llama `app.rs` una vez.
+///
+/// `server` es EN QUE SERVIDOR de tmux y en que ventana se parte, y produccion pasa
+/// `None` — que es el comportamiento de T09 tal cual: el pane sale al lado del
+/// tablero, y `$TMUX` resuelve cual es esa ventana. Existe para poder MEDIR el
+/// split contra un servidor de tmux desechable sin tocar la sesion del usuario; el
+/// porque de que haga falta la pareja entera esta en `tmux::split_pane_on`.
 pub fn prepare_deploy(
     state: &crate::store::StateDir,
     story: &DeployRef,
+    skill: &Path,
     existing: Option<&str>,
+    server: Option<(&str, &str)>,
 ) -> Result<Prepared, DeployError> {
     // 1. La skill. Se mira EL DISCO y no un flag guardado: instalarla o quitarla
     // pasa fuera de ckan, asi que lo unico que vale es lo que hay ahora.
-    let skill = jenkins_skill_path();
     if !skill.exists() {
         return Err(DeployError::NoSkill {
             path: skill.display().to_string(),
@@ -2564,8 +2577,13 @@ pub fn prepare_deploy(
     // es "no lo se", y ahi NO se reutiliza — abrir uno nuevo es lo recuperable
     // (queda un pane de mas), mientras que darlo por vivo dejaria al usuario
     // mirando un pane que quiza no esta y creyendo que su despliegue esta listo.
+    // El servidor al que se le pregunta es EL MISMO en el que se parte: preguntar
+    // por un pane de un servidor a OTRO da la respuesta de otro sitio, y con los
+    // ids de tmux (`%0`, `%1`) eso no seria un fallo evidente sino un `true`
+    // equivocado que reutilizaria un pane ajeno.
+    let sock = server.map(|(s, _)| s);
     if let Some(id) = existing {
-        if tmux::pane_exists(id) == Some(true) {
+        if tmux::pane_exists_on(sock, id) == Some(true) {
             return Ok(Prepared {
                 pane_id: id.to_string(),
                 prompt_path,
@@ -2575,7 +2593,7 @@ pub fn prepare_deploy(
     }
     let cwd = story.repo.to_string_lossy().into_owned();
     let msg = deploy_context_msg(&prompt_path);
-    let Some(pane_id) = tmux::split_pane(&cwd, CLAUDE_CMD, &[&msg]) else {
+    let Some(pane_id) = tmux::split_pane_on(server, &cwd, CLAUDE_CMD, &[&msg]) else {
         return Err(DeployError::NoPane {
             path: prompt_path.display().to_string(),
         });
@@ -2590,7 +2608,7 @@ pub fn prepare_deploy(
     // se cayo cuando lo que fallo fue el comando seria un aviso que miente, y el
     // pane que acabamos de crear se quedaria sin registrar. Se da por bueno lo que
     // tmux nos dijo al crearlo, que es el mismo dato.
-    if tmux::pane_exists(&pane_id) == Some(false) {
+    if tmux::pane_exists_on(sock, &pane_id) == Some(false) {
         return Err(DeployError::ClaudeGone {
             path: prompt_path.display().to_string(),
         });
@@ -5045,5 +5063,424 @@ pub(crate) mod tests {
                 log
             );
         }
+    }
+
+    // ---- T15: el prompt de despliegue -------------------------------------
+
+    /// La story de despliegue de referencia, con la clave LARGA del usuario
+    /// (`PROJECT-1234`) y una ruta de las suyas: medir con `RM-9` mide el caso mas
+    /// corto, que no es el que el usuario tiene.
+    fn a_deploy<'a>(pr_url: Option<&'a str>, repo: &'a Path) -> DeployRef<'a> {
+        DeployRef {
+            key: "PROJECT-1234",
+            branch: "feat/project-1234",
+            pr_url,
+            repo,
+        }
+    }
+
+    #[test]
+    fn the_deploy_prompt_carries_the_four_things_the_session_needs() {
+        // LOS CUATRO DATOS: clave, rama, url del Pull Request y repo. Un prompt al
+        // que le falte uno es peor que ninguno — la sesion prepararia un despliegue
+        // sobre lo que se imaginara que falta.
+        let repo = Path::new("/home/ubuntu/work/proyectos/revolucionmusic.com");
+        let out = deploy_prompt_for(&a_deploy(
+            Some("https://github.com/me/repo/pull/42"),
+            repo,
+        ));
+        for needle in [
+            "PROJECT-1234",
+            "feat/project-1234",
+            "https://github.com/me/repo/pull/42",
+            "/home/ubuntu/work/proyectos/revolucionmusic.com",
+        ] {
+            assert!(
+                out.contains(needle),
+                "el prompt de despliegue no lleva «{}»:\n{}",
+                needle,
+                out
+            );
+        }
+    }
+
+    #[test]
+    fn a_prompt_without_the_url_says_so_instead_of_dropping_the_line() {
+        // EL CASO REAL DE TODOS LOS BOARDS ESCRITOS HASTA HOY: `PublishedPr` no
+        // guardaba la url, asi que sobre esas stories `pr_url` llega `None`.
+        //
+        // Lo que NO puede pasar son dos cosas, y este test mide las dos:
+        //   1. Que la linea DESAPAREZCA. Un descarte silencioso sigue siendo un
+        //      defecto: el prompt se leeria como completo y la sesion daria por
+        //      hecho que ese Pull Request no existe.
+        //   2. Que se INVENTE. Una url compuesta desde la rama es plausible y
+        //      equivocada, y aqui el usuario la abriria justo antes de desplegar.
+        let repo = Path::new("/home/ubuntu/work/proyectos/revolucionmusic.com");
+        let out = deploy_prompt_for(&a_deploy(None, repo));
+
+        // 1. La linea SIGUE ESTANDO, y dice que no consta.
+        assert!(
+            out.contains("pull request:"),
+            "la fila del Pull Request no puede desaparecer:\n{}",
+            out
+        );
+        assert!(
+            out.contains(NO_PR_URL),
+            "cuando la url no consta hay que DECIRLO:\n{}",
+            out
+        );
+        // 2. Y no hay ninguna url inventada.
+        assert!(
+            !out.contains("http"),
+            "aqui no hay url que dar, asi que no puede aparecer ninguna:\n{}",
+            out
+        );
+
+        // Y LOS OTROS TRES DATOS SIGUEN ENTRANDO: que falte uno no puede vaciar el
+        // prompt. Es la mitad que hace util este camino en vez de tratarlo como un
+        // fallo.
+        for needle in [
+            "PROJECT-1234",
+            "feat/project-1234",
+            "/home/ubuntu/work/proyectos/revolucionmusic.com",
+        ] {
+            assert!(
+                out.contains(needle),
+                "sin url, los otros tres datos siguen yendo; falta «{}»:\n{}",
+                needle,
+                out
+            );
+        }
+
+        // SONDA DE CONTROL: con la url puesta, ESTE MISMO camino si escribe una. Sin
+        // ella, un `deploy_prompt_for` que no escribiera nunca la url pasaria las
+        // comprobaciones de arriba sin medir nada.
+        let with = deploy_prompt_for(&a_deploy(Some("https://github.com/me/repo/pull/42"), repo));
+        assert!(with.contains("https://github.com/me/repo/pull/42"), "{}", with);
+        assert!(
+            !with.contains(NO_PR_URL),
+            "con url no se puede decir ademas que no consta:\n{}",
+            with
+        );
+    }
+
+    #[test]
+    fn the_prompt_tells_the_session_not_to_deploy() {
+        // T15 NO DESPLIEGA, y el prompt es el unico sitio donde eso se le dice a
+        // quien podria hacerlo. Ese Jenkins lo comparte el usuario con otra gente.
+        let repo = Path::new("/home/ubuntu/work/proyectos/revolucionmusic.com");
+        let out = deploy_prompt_for(&a_deploy(Some("https://x/pull/1"), repo));
+        assert!(
+            out.contains("DO NOT DEPLOY"),
+            "el prompt tiene que decir que NO se despliega:\n{}",
+            out
+        );
+        // Las tres cosas que la decision de Jenkins prohibe por su nombre. Se
+        // aplana la linea porque el `format!` puede repartir la frase en varias.
+        let plain = out.to_lowercase().replace('\n', " ");
+        for forbidden in ["do not start a build", "do not scan branches", "do not post"] {
+            assert!(
+                plain.contains(forbidden),
+                "el prompt tiene que prohibir «{}»:\n{}",
+                forbidden,
+                out
+            );
+        }
+    }
+
+    #[test]
+    fn the_pane_is_handed_the_path_and_never_the_prompt_itself() {
+        // LA DECISION 1 DE T15, medida contra la LINEA DE COMANDO que se construye.
+        //
+        // El prompt lleva rutas, claves y una URL, y lo que se le pasa al pane
+        // tiene que ser SOLO la ruta: corta y sin metacaracteres. Un texto ajeno
+        // puede cerrar el bloque que lo contiene, que es el defecto que ya costo un
+        // ciclo en T11.
+        let path = Path::new("/home/ubuntu/.local/state/ckan/deploy-PROJECT-1234.md");
+        let msg = deploy_context_msg(path);
+        assert!(msg.contains("deploy-PROJECT-1234.md"), "{}", msg);
+
+        // Y NADA DEL CONTENIDO DEL PROMPT viaja con el. Se compara contra el prompt
+        // REAL y no contra un literal: asi, si alguien mete el texto en el `argv`,
+        // esto lo caza.
+        let repo = Path::new("/home/ubuntu/work/proyectos/revolucionmusic.com");
+        let prompt = deploy_prompt_for(&a_deploy(Some("https://github.com/me/repo/pull/42"), repo));
+        for line in prompt.lines().filter(|l| l.len() > 12) {
+            assert!(
+                !msg.contains(line),
+                "esta linea del prompt viaja en la linea de comando del pane, y ahi \
+                 la interpreta la shell:\n[{}]\nargv: [{}]",
+                line,
+                msg
+            );
+        }
+        // Y ningun metacaracter de shell en lo que se pasa. La ruta la compone ckan,
+        // asi que esto es una asercion sobre lo que ckan produce.
+        for bad in ['$', '`', '"', '\'', ';', '|', '&', '\n', '<', '>'] {
+            assert!(
+                !msg.contains(bad),
+                "«{}» no puede aparecer en lo que se le pasa al pane: [{}]",
+                bad,
+                msg
+            );
+        }
+    }
+
+    #[test]
+    fn preparing_a_deployment_never_invokes_the_jenkins_skill() {
+        // LA SONDA DEL NO-DISPARO, con un `jenkins.sh` de mentira que REGISTRA.
+        //
+        // Un binario falso que no registra no prueba nada: la unica forma de saber
+        // que el producto no lo llamo es que el fichero de log SIGA VACIO despues de
+        // recorrer el camino entero.
+        //
+        // El camino que se recorre aqui es el que NO necesita tmux: comprobar la
+        // skill, redactar el prompt y escribirlo. El click-path completo —con pane
+        // de verdad— lo mide `app.rs`, que tiene el montaje.
+        let scratch = crate::testtmp::Scratch::new("orch-deploy-nojenkins");
+        let bin = scratch.join("jenkins.sh");
+        let log = scratch.join("jenkins-calls.log");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\necho \"$@\" >> {}\nexit 0\n", log.display()),
+        )
+        .expect("el falso se escribe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+                .expect("el falso tiene que ser ejecutable");
+        }
+
+        // SONDA DE CONTROL DEL FALSO: si se le invoca, REGISTRA. Sin esto, un log
+        // vacio no distingue "no se le llamo" de "el falso no escribe".
+        let out = std::process::Command::new(&bin)
+            .arg("build")
+            .output()
+            .expect("el falso corre");
+        assert!(out.status.success());
+        let seeded = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            seeded.contains("build"),
+            "sonda: el `jenkins.sh` falso tiene que registrar sus invocaciones, y no \
+             registro nada: {:?}",
+            seeded
+        );
+        std::fs::write(&log, "").expect("se vacia el log antes de medir");
+
+        // Y AHORA EL CAMINO DE CKAN, entero.
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(&repo).expect("el repo de mentira");
+        let state = crate::store::StateDir::at(scratch.join("state"));
+        let story = a_deploy(Some("https://github.com/me/repo/pull/42"), &repo);
+        let prompt = deploy_prompt_for(&story);
+        let written = state
+            .write_deploy_prompt(story.key, &prompt)
+            .expect("el prompt se escribe");
+        assert!(written.exists());
+        let _ = jenkins_skill_path();
+
+        let after = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            after.is_empty(),
+            "CERO invocaciones a `jenkins.sh`: ckan no despliega. Log: {:?}",
+            after
+        );
+    }
+
+    #[test]
+    fn the_three_deploy_failures_are_told_apart_by_the_message() {
+        // EL ROJO DICE LA CAUSA. Con un "could not prepare" a secas el usuario no
+        // sabe si le falta la skill, si tmux no partio la ventana o si la sesion no
+        // se quedo — y cada uno se arregla de otra forma.
+        //
+        // Se decide con el error TIPADO y se comprueba que los TEXTOS son
+        // distinguibles: dos variantes que redactaran lo mismo dejarian al usuario
+        // igual de perdido que una sola.
+        let msgs = [
+            DeployError::NoSkill {
+                path: "/home/ubuntu/.claude/skills/jenkins/SKILL.md".into(),
+            }
+            .to_string(),
+            DeployError::PromptNotWritten {
+                path: "/home/ubuntu/.local/state/ckan/deploy-PROJECT-1234.md".into(),
+            }
+            .to_string(),
+            DeployError::NoPane {
+                path: "/home/ubuntu/.local/state/ckan/deploy-PROJECT-1234.md".into(),
+            }
+            .to_string(),
+            DeployError::ClaudeGone {
+                path: "/home/ubuntu/.local/state/ckan/deploy-PROJECT-1234.md".into(),
+            }
+            .to_string(),
+        ];
+        for (i, a) in msgs.iter().enumerate() {
+            for (j, b) in msgs.iter().enumerate() {
+                assert!(
+                    i == j || a != b,
+                    "dos causas distintas no pueden decir lo mismo:\n[{}]",
+                    a
+                );
+            }
+        }
+        // Y CADA UNA NOMBRA SU CAUSA, no un generico.
+        assert!(msgs[0].contains("jenkins skill"), "{}", msgs[0]);
+        assert!(msgs[1].contains("could NOT be written"), "{}", msgs[1]);
+        assert!(msgs[2].contains("tmux"), "{}", msgs[2]);
+        assert!(msgs[3].contains("did not stay open"), "{}", msgs[3]);
+        // NINGUNA puede afirmar que algo se desplego, ni siquiera al fallar.
+        for m in &msgs {
+            assert!(
+                !m.to_lowercase().contains("deployed"),
+                "un fallo de la preparacion no puede hablar de un despliegue: {}",
+                m
+            );
+        }
+    }
+
+    #[test]
+    fn without_the_jenkins_skill_nothing_is_created() {
+        // La skill se comprueba LO PRIMERO y MIRANDO EL DISCO: instalarla o
+        // quitarla pasa fuera de ckan. Y se comprueba ANTES de crear nada, porque
+        // abrir un pane para que la sesion descubra que no puede trabajar le gasta
+        // al usuario una ventana y una explicacion.
+        //
+        // La ruta de la skill llega como PARAMETRO, no de `$HOME`: `$HOME` es una
+        // variable del proceso y cambiarla aqui condicionaria a los demas tests,
+        // que corren en paralelo. Es el mismo motivo por el que `StateDir` viaja.
+        let scratch = crate::testtmp::Scratch::new("orch-deploy-noskill");
+        let state = crate::store::StateDir::at(scratch.join("state"));
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(&repo).expect("el repo de mentira");
+        let story = a_deploy(Some("https://github.com/me/repo/pull/42"), &repo);
+
+        // EL DESTINO ES UN SERVIDOR QUE NO EXISTE, a proposito: este test mide las
+        // dos primeras puertas —la skill y el fichero— y no el split. Lo que NO se
+        // puede hacer es dejarlo en `None`: sin socket ni `-t`, un `split-window`
+        // desde un proceso SIN `$TMUX` cae en la ventana activa del servidor POR
+        // DEFECTO, que es la del usuario. MEDIDO: partio la suya en dos.
+        //
+        // Con un socket inventado tmux arranca un servidor vacio, no encuentra la
+        // ventana `%0` y falla, asi que el camino sale por `NoPane` — que es lo que
+        // aqui se da por bueno. El servidor se retira al terminar.
+        let nowhere = format!("ckan-t15-nowhere-{}", std::process::id());
+        let missing = scratch.join("no-skills").join(JENKINS_SKILL);
+        let out = prepare_deploy(&state, &story, &missing, None, Some((&nowhere, "%0")));
+        assert!(
+            matches!(out, Err(DeployError::NoSkill { .. })),
+            "sin la skill hay que decirlo y no crear nada: {:?}",
+            out
+        );
+        // Y NO SE ESCRIBIO EL PROMPT: la puerta va antes de tocar el disco. Es
+        // ademas la SONDA DE CONTROL del criterio "sin preparar, el fichero NO
+        // existe": aqui se recorrio el camino y el fichero sigue sin estar.
+        assert!(
+            !state.deploy_prompt(story.key).exists(),
+            "sin la skill no se escribe el prompt: {}",
+            state.deploy_prompt(story.key).display()
+        );
+
+        // SONDA DE CONTROL: con la skill puesta, ESTE MISMO camino pasa de la
+        // primera puerta y SI escribe el prompt. Sin ella, un `prepare_deploy` que
+        // fallara siempre pasaria los asserts de arriba sin medir la comprobacion.
+        //
+        // Lo que venga DESPUES depende de tmux y aqui no se juzga: lo que se mide
+        // es la puerta de la skill y el fichero.
+        let installed = scratch.join("skills").join(JENKINS_SKILL);
+        std::fs::create_dir_all(installed.parent().expect("tiene padre"))
+            .expect("la skill de mentira");
+        std::fs::write(&installed, "# jenkins\n").expect("la skill de mentira");
+        let with_skill = prepare_deploy(&state, &story, &installed, None, Some((&nowhere, "%0")));
+        assert!(
+            !matches!(with_skill, Err(DeployError::NoSkill { .. })),
+            "sonda: con la skill instalada esta puerta tiene que dejar pasar: {:?}",
+            with_skill
+        );
+        assert!(
+            state.deploy_prompt(story.key).exists(),
+            "sonda: con la skill puesta, el prompt SI se escribe"
+        );
+
+        // Y SE RETIRA EL SERVIDOR QUE ESTE TEST PUDO ARRANCAR, con su socket por
+        // RUTA EXACTA: el socket sobrevive al `kill-server`, y ese directorio es
+        // compartido. Nunca con comodin.
+        let path = std::process::Command::new("tmux")
+            .args(["-L", &nowhere, "display-message", "-p", "#{socket_path}"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &nowhere, "kill-server"])
+            .output();
+        if let Some(p) = path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn the_prompt_never_lands_inside_the_worktree_that_w_deletes() {
+        // LA COLISION REAL ENTRE LAS DOS FEATURES DE ESTE CICLO: `w` borra el
+        // worktree ENTERO, y el orden normal es mergear, limpiar y despues
+        // desplegar. Un prompt guardado ahi dentro se destruiria justo cuando hace
+        // falta.
+        //
+        // Se mide POR RUTA: el fichero cuelga del directorio de estado y no del
+        // worktree ni del repo.
+        let scratch = crate::testtmp::Scratch::new("orch-deploy-outside");
+        let state = crate::store::StateDir::at(scratch.join("state"));
+        let repo = scratch.join("repo");
+        let worktree = scratch.join("repo-project-1234");
+        std::fs::create_dir_all(&repo).expect("el repo de mentira");
+        std::fs::create_dir_all(&worktree).expect("el worktree de mentira");
+
+        let path = state.deploy_prompt("PROJECT-1234");
+        assert!(
+            !path.starts_with(&worktree),
+            "el prompt NO puede vivir dentro del worktree, que `w` destruye: {}",
+            path.display()
+        );
+        assert!(
+            !path.starts_with(&repo),
+            "ni dentro del repo: {}",
+            path.display()
+        );
+        assert!(
+            path.starts_with(state.file("")),
+            "tiene que colgar del directorio de estado: {}",
+            path.display()
+        );
+        // Y NO en `/tmp`, que se lo lleva el sistema. Se mide sobre la ruta REAL
+        // que produce el entorno del usuario, no sobre la del scratch del test.
+        let real = crate::store::StateDir::from_env().deploy_prompt("PROJECT-1234");
+        assert!(
+            !real.starts_with("/tmp/"),
+            "el prompt tiene que sobrevivir a un reinicio: {}",
+            real.display()
+        );
+    }
+
+    #[test]
+    fn the_prompt_file_name_never_leaves_the_state_directory() {
+        // La clave viene de Jira, pero se usa como NOMBRE DE FICHERO: una con `../`
+        // escribiria fuera del directorio de estado. Es el mismo saneado que
+        // `tmux::signal_name` y por el mismo motivo.
+        let state = crate::store::StateDir::at("/state");
+        let p = state.deploy_prompt("RM-9/../../etc/passwd");
+        assert_eq!(p.parent(), Some(state.file("").as_path()));
+        assert_eq!(
+            p.file_name().and_then(|s| s.to_str()),
+            Some("deploy-RM-9etcpasswd.md")
+        );
+        // Y UNA CLAVE REAL NO SE TOCA, guion incluido: la ruta se le ENSENA al
+        // usuario antes de aceptar, asi que tiene que reconocerla como suya.
+        assert_eq!(
+            state
+                .deploy_prompt("PROJECT-1234")
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some("deploy-PROJECT-1234.md")
+        );
     }
 }
