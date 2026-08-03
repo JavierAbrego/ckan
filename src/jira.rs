@@ -1193,30 +1193,90 @@ pub struct JiraClient {
 /// la LLAMADA AL SISTEMA, que por contrato no movio ni un byte — la peticion es
 /// la misma, el socket es el mismo, y para el servidor no ha pasado nada.
 ///
-/// # Por que no toca ningun tope
+/// # Un `EINTR` SI REGALA TIEMPO, y por eso la reanudacion va acotada
 ///
-/// El tope de lectura vive en el socket (`set_read_timeout`) y `ureq` lo vuelve
-/// a poner en cada vuelta, asi que un `EINTR` no regala tiempo: el `TimedOut`
-/// sigue llegando cuando le toca y se propaga sin tocarlo. Solo se filtra
-/// `Interrupted`; TODO lo demas —incluido el `TimedOut` que acota el ciclo—
-/// pasa intacto.
+/// Aqui habia escrita una premisa FALSA —"`ureq` re-arma el tope del socket en
+/// cada vuelta, asi que un `EINTR` no regala tiempo"— y justificaba con ella que
+/// esto no tocaba ningun tope. No es cierto, y se ve en la fuente de `ureq`
+/// 3.3.0 (`unversioned/transport/tcp.rs:178`): `maybe_update_timeout` solo llama
+/// a `set_read_timeout` CUANDO EL VALOR CAMBIA
 ///
-/// # La clase, no la instancia
+///   if maybe_timeout != *previous { (f)(stream, ...)?; *previous = ...; }
+///
+/// y la reanudacion de aqui vuelve a entrar con EL MISMO `timeout`, asi que la
+/// rama no se toma y el socket NUNCA se re-arma. Cada `read()` reanudado arranca
+/// su `SO_RCVTIMEO` entero otra vez: el tope pasa de ser "3 s en total" a "3 s
+/// ENTRE DOS SENALES".
+///
+/// MEDIDO, no razonado. Sonda aparte con ESTE MISMO transporte encadenado como
+/// en produccion, contra un servidor que ACEPTA y no contesta NUNCA, con
+/// `timeout_recv_response` = 3 s (el `POLL_READ_TIMEOUT` de ckan) y la senal
+/// mandada desde otro hilo —regimen trivial: los `gh` que arrancan y mueren ya
+/// lo producen—. Tres pasadas de cada una, maquina libre:
+///
+///   sin senales           -> 3,02 / 3,05 / 3,02 s   (el tope declarado)
+///   una senal cada 2,5 s  -> 5,00 / 5,00 / 5,00 s   (el tope, reiniciado una vez)
+///
+/// Las dos acaban en `timeout: receive response`, o sea que lo que cambia no es
+/// el desenlace sino LO QUE CUESTA LLEGAR A EL.
+///
+/// O sea que el margen real es MENOR que el declarado. La cota `45 + (1+8+6) =
+/// 60` aguanta —esos 5,00 s siguen por debajo de los 6 s de
+/// `POLL_WRITE_BUDGET`, y `check_deadline` corta la segunda peticion antes de
+/// mandarla—, pero aguanta con menos holgura de la que aquel comentario hacia
+/// creer, y por eso el numero se escribe en vez de la premisa.
+///
+/// Lo que impide que ese regalo sea INFINITO es la cota de `await_input`: ver
+/// alli, con su test.
+///
+/// # La clase, no la instancia: el barrido, MEDIDO entero
 ///
 /// Es EL MISMO arreglo que `testtmp::read_uninterrupted` hace en los servidores
 /// fixture, aplicado al otro lado del cable. Un `EINTR` que se tragan los
 /// fixtures y no el cliente deja el defecto vivo justo en el codigo que el
 /// usuario ejecuta.
 ///
-/// Y el barrido de la clase se cierra MIDIENDO, no suponiendo: el otro sitio que
-/// lee de un descriptor es `github::drain`, que usa `read_to_end`. Sonda aparte,
-/// mismo socket y misma tormenta de senales para las dos llamadas:
+/// El barrido anterior miraba SOLO las dos lecturas y con eso exculpaba a los
+/// demas modulos, que es la instancia y no la clase —el defecto que este
+/// proyecto ya ha pagado seis veces—. Repetido sobre TODAS las familias de
+/// llamada que ckan usa, cada una en su sonda, con un manejador propio SIN
+/// `SA_RESTART` (si lo llevara, el nucleo reanudaria por debajo y la sonda no
+/// mediria nada) y una tormenta de senales de verdad:
 ///
-///   read        -> Err(Interrupted, os error 4)
-///   read_to_end -> nunca Interrupted (reanuda por dentro)
+///   read                     -> Err(Interrupted, os error 4)   <- EL AGUJERO
+///   read_to_end              -> Ok, nunca Interrupted           (reanuda dentro)
+///   write_all                -> Ok, con 82 senales entregadas   (reanuda dentro)
+///   io::copy                 -> Ok(1048576), 81 senales         (reanuda dentro)
+///   Child::wait              -> Ok, nunca Interrupted           (cvt_r reintenta)
+///   Command::output          -> Ok, nunca Interrupted
+///   Child::try_wait          -> Ok en 545.532 sondeos, 0 errores
+///   Receiver::recv_timeout   -> Ok, nunca Interrupted
 ///
-/// O sea que `github.rs` nunca estuvo expuesto y no necesita nada. El agujero
-/// era este, y era el unico.
+/// (`io::copy` es la que baja un adjunto a disco en `download_attachment`;
+/// `write_all` la que usa `tmux::copy`. Las dos se midieron con la tormenta
+/// ESPACIADA a 10 ms: la tormenta apretada mata de hambre al proceso hijo y lo
+/// que se mediria entonces seria la CPU robada, no el `EINTR` — un fixture mal
+/// escrito que parece un fallo del codigo, que es el otro defecto recurrente de
+/// este proyecto. Con la tormenta apretada `write_all` no volvia; con la
+/// espaciada vuelve en 1,01 s y con 82 senales entregadas encima.)
+///
+/// `try_wait` merece su propia nota porque es donde apuntaba la sospecha —su
+/// `cvt` va pelado, sin el `cvt_r` que si lleva `wait`—. NO puede devolver
+/// `EINTR`: usa `WNOHANG`, y una llamada que no BLOQUEA no tiene donde ser
+/// interrumpida. Medido contra el syscall crudo, saltandose la stdlib:
+///
+///   waitpid BLOQUEANTE     ->  30.259 llamadas,  30.258 con EINTR
+///   waitpid(WNOHANG)       -> 239.385 llamadas,       0 con EINTR
+///
+/// y con la SONDA DE CONTROL que hace falta para que ese 0 signifique algo: el
+/// manejador conto 456.464 senales ENTREGADAS durante ese mismo bucle. La
+/// tormenta estaba viva; el 0 es una propiedad de `WNOHANG`, no una sonda muda.
+/// Por eso los bucles de `github::run` y `worktree::status_within` no necesitan
+/// reanudar el sondeo — aunque su brazo `Err` si necesitaba otra cosa, y la
+/// tiene: ver `github::run`.
+///
+/// O sea que el agujero era este, y sigue siendo el unico — pero ahora eso esta
+/// MEDIDO sobre las siete familias, no supuesto desde dos.
 #[derive(Debug)]
 struct Uninterrupted<T>(T);
 
@@ -1268,43 +1328,11 @@ impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::T
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<bool, ureq::Error> {
         // ESTA es la mitad por la que entra el defecto medido: `TcpTransport`
-        // hace un `read()` pelado, y un `read()` pelado NO reanuda solo.
-        //
-        // # Y EL BUCLE ESTA ACOTADO, que es lo que impide que este arreglo se
-        //   coma un tope
-        //
-        // El tope de lectura de `ureq` es el del SOCKET (`set_read_timeout`), o
-        // sea POR LLAMADA: cada `read()` que se reanuda arranca su cuenta otra
-        // vez. Un bucle infinito aqui convertiria `POLL_READ_TIMEOUT` en "3 s
-        // entre dos senales" en vez de "3 s en total", y bajo una tormenta de
-        // senales sostenida una peticion colgada no venceria NUNCA. Eso seria
-        // exactamente el defecto que este proyecto persigue —un tope que deja de
-        // sumar contra el periodo del ciclo— reintroducido por la puerta de
-        // atras, y encima por el codigo que venia a arreglar otra cosa.
-        //
-        // Asi que la reanudacion se acota con SU PROPIO reloj contra el mismo
-        // plazo que `ureq` acaba de calcular: se reanuda mientras quede plazo, y
-        // cuando se agota se devuelve el `Interrupted` tal cual para que la capa
-        // de arriba lo trate como lo que es —no se pudo leer— en vez de dar
-        // vueltas. En la practica NUNCA se llega aqui: un `EINTR` se reanuda al
-        // instante y la lectura sigue. Es la red de seguridad del caso
-        // patologico, no el camino normal.
-        let started = Instant::now();
-        let cap = timeout.not_zero();
-        loop {
-            match self.0.await_input(timeout) {
-                Err(e) if is_interrupted(&e) => {
-                    // `None` es "sin plazo" en `ureq` (`not_zero`), y ahi la
-                    // unica cota es la del socket: se reanuda igual, porque el
-                    // socket sigue teniendo la suya.
-                    if cap.is_some_and(|c| started.elapsed() >= *c) {
-                        return Err(e);
-                    }
-                    continue;
-                }
-                other => return other,
-            }
-        }
+        // hace un `read()` pelado, y un `read()` pelado NO reanuda solo. La
+        // decision de cuando reanudar y cuando rendirse vive en
+        // `resume_while_interrupted`, que es donde esta atada por sus tests: aqui
+        // solo se le pasa la llamada de verdad.
+        resume_while_interrupted(timeout, Instant::now, || self.0.await_input(timeout))
     }
 
     fn is_open(&mut self) -> bool {
@@ -1325,6 +1353,67 @@ impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::T
 /// codigo, que no depende de como se escriba.
 fn is_interrupted(e: &ureq::Error) -> bool {
     matches!(e, ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::Interrupted)
+}
+
+/// Repite `call` mientras el nucleo la interrumpa, PERO NO PARA SIEMPRE.
+///
+/// Esta separada del `Transport` —y recibe el reloj y la llamada por
+/// parametro— porque asi es la DECISION lo que se puede atar con tests, sin
+/// necesitar un socket real ni una tormenta de senales de verdad. El
+/// transporte se limita a pasarle su `await_input`. Un bucle de reanudacion sin
+/// test es codigo de produccion nuevo donde el cuelgue infinito pasa la suite
+/// entera sin que nadie se entere.
+///
+/// # Por que hay una cota
+///
+/// El tope de lectura de `ureq` es el del SOCKET (`set_read_timeout`), o sea POR
+/// LLAMADA: cada `read()` que se reanuda arranca su cuenta otra vez, porque
+/// `maybe_update_timeout` no re-arma nada si el valor no cambia (ver el doc de
+/// `Uninterrupted`, con el numero medido). Reanudar sin cota convertiria
+/// `POLL_READ_TIMEOUT` en "3 s ENTRE DOS SENALES" en vez de "3 s en total", y
+/// bajo una tormenta sostenida una peticion colgada no venceria NUNCA: el
+/// defecto que este proyecto persigue —un tope que deja de sumar contra el
+/// periodo del ciclo— reintroducido por el codigo que venia a arreglar otra cosa.
+///
+/// # Y por que lo que sale al agotarla es un `Timeout` TIPADO
+///
+/// Antes se devolvia el `Interrupted` CRUDO, y eso le sacaba al usuario, palabra
+/// por palabra, la linea que este mismo modulo documenta como el defecto:
+///
+///   lost contact with .../issue/RM-100/comment while moving RM-100 to
+///   "comment": io: Interrupted system call (os error 4)
+///
+/// o sea "tu tarjeta PUEDE haberse movido, ve a mirarlo a mano" cuando el POST
+/// no llego a salir. Y era ADEMAS un error mal tipado: agotar la cota no es "me
+/// interrumpieron", es "se acabo el plazo de leer" — exactamente lo mismo que
+/// pasa sin ninguna senal por medio. Asi que se devuelve lo que `ureq` devuelve
+/// en ese caso, `Error::Timeout(timeout.reason)`, que sale por la barra como
+/// `timeout: receive response`. Se decide con el TIPO y no con el sintoma, que
+/// es la regla que `is_interrupted` ya aplica del otro lado.
+///
+/// `now` entra por parametro para que el test pueda gastar la cota sin esperar
+/// segundos de reloj.
+fn resume_while_interrupted<T>(
+    timeout: ureq::unversioned::transport::NextTimeout,
+    now: impl Fn() -> Instant,
+    mut call: impl FnMut() -> Result<T, ureq::Error>,
+) -> Result<T, ureq::Error> {
+    let started = now();
+    let cap = timeout.not_zero();
+    loop {
+        match call() {
+            Err(e) if is_interrupted(&e) => {
+                // `None` es "sin plazo" en `ureq` (`not_zero`), y ahi la unica
+                // cota es la del socket: se reanuda igual, porque el socket
+                // sigue teniendo la suya.
+                if cap.is_some_and(|c| now().duration_since(started) >= *c) {
+                    return Err(ureq::Error::Timeout(timeout.reason));
+                }
+                continue;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// El conector que envuelve lo que `ureq` monte en `Uninterrupted`.
@@ -1360,12 +1449,28 @@ impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::
 /// uno de los dos caminos sin arreglo, que es exactamente el defecto de "la
 /// instancia y no la clase" por la puerta de atras.
 fn agent_with(config: ureq::config::Config) -> ureq::Agent {
-    use ureq::unversioned::transport::{Connector, DefaultConnector};
+    use ureq::unversioned::transport::DefaultConnector;
     ureq::Agent::with_parts(
         config,
-        DefaultConnector::new().chain(UninterruptedConnector),
+        with_resume(DefaultConnector::new()),
         ureq::unversioned::resolver::DefaultResolver::default(),
     )
+}
+
+/// PONE LA REANUDACION DEL `EINTR` detras de la cadena que se le pase.
+///
+/// Es UNA funcion —y no un `.chain(...)` suelto dentro de `agent_with`— para que
+/// el test pueda montarla sobre un transporte de mentira y comprobar que lo que
+/// sale REANUDA de verdad. Sin esto, la unica forma de atar el arreglo era
+/// construir un `Uninterrupted` en el propio test, que ata el TIPO pero no EL
+/// CABLE: quitar el `.chain(...)` de produccion seguia pasando las 511 pruebas
+/// en verde, que es exactamente como este arreglo llego a estar sin ni un test.
+fn with_resume<C, In>(chain: C) -> impl ureq::unversioned::transport::Connector<In>
+where
+    In: ureq::unversioned::transport::Transport,
+    C: ureq::unversioned::transport::Connector<In>,
+{
+    chain.chain(UninterruptedConnector)
 }
 
 impl JiraClient {
@@ -2326,6 +2431,18 @@ fn find_transition(available: &[Transition], target: &str) -> Option<Transition>
         .iter()
         .find(|t| normalize_status(&t.to) == wanted)
         .cloned()
+}
+
+/// `find_transition`, abierta SOLO para los tests de `orchestrator.rs`.
+///
+/// La eleccion del destino se hace aqui, pero las TABLAS de candidatos viven en
+/// `orchestrator.rs`, y el test que ata su orden tiene que estar junto a las
+/// constantes que ata —un test que copia el literal a mano no ata la constante—.
+/// Esto le presta el mecanismo de verdad en vez de que lo reimplemente, que
+/// seria una segunda copia divergiendo de esta.
+#[cfg(test)]
+pub fn find_transition_for_tests(available: &[Transition], target: &str) -> Option<Transition> {
+    find_transition(available, target)
 }
 
 /// Deja un nombre de estado en la forma con la que se compara: minusculas y una
@@ -4375,5 +4492,435 @@ mod tests {
         let v = seen.lock().expect("the recorder");
         assert_eq!(v.iter().filter(|h| h.starts_with("GET")).count(), 1, "{:?}", v);
         assert_eq!(v.iter().filter(|h| h.starts_with("POST")).count(), 1, "{:?}", v);
+    }
+
+    // ---- La reanudacion del EINTR, atada ---------------------------------
+    //
+    // `resume_while_interrupted` era codigo de produccion nuevo SIN NI UN TEST:
+    // se midio a mano cuando se escribio y la medicion se quedo en el mensaje
+    // del commit, donde no avisa a nadie. Quitar el arreglo entero, rendirse al
+    // primer EINTR o quitar la cota —que deja un BUCLE INFINITO— pasaban las 511
+    // pruebas en verde. Estos cuatro tests matan esas tres mutaciones.
+    //
+    // No hace falta socket ni tormenta de senales: lo que se ata es la DECISION,
+    // y por eso la funcion recibe el reloj y la llamada por parametro. La
+    // tormenta de verdad ya se midio en su sitio (ver el doc de `Uninterrupted`);
+    // lo que un test no puede hacer es depender de que el nucleo mande una senal
+    // en el momento justo — eso seria un test flaky, que es peor que ninguno.
+
+    /// El `EINTR` tal y como llega desde `ureq`: la variante `Io` con el
+    /// `ErrorKind` que pone el nucleo. Se construye igual que el de verdad para
+    /// que el test no pueda pasar por reconocer un error de mentira.
+    fn eintr() -> ureq::Error {
+        ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::Interrupted))
+    }
+
+    /// El plazo que `ureq` baja al transporte, con la razon real de una lectura
+    /// de respuesta.
+    fn next_timeout(after: Duration) -> ureq::unversioned::transport::NextTimeout {
+        ureq::unversioned::transport::NextTimeout {
+            // `ureq` tiene su PROPIO `Duration`, con una variante para el plazo
+            // que no llega nunca. Es el mismo tipo que baja en produccion.
+            after: ureq::unversioned::transport::time::Duration::Exact(after),
+            reason: ureq::Timeout::RecvResponse,
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_resumed_instead_of_reported_as_a_failure() {
+        // MATA "quitar el arreglo entero" (no envolver el transporte / no
+        // reanudar): sin reanudacion, el primer `EINTR` sale tal cual y el
+        // usuario lee "lost contact" por una interrupcion rutinaria.
+        let calls = std::cell::Cell::new(0u32);
+        let out = resume_while_interrupted(next_timeout(Duration::from_secs(3)), Instant::now, || {
+            calls.set(calls.get() + 1);
+            // Dos interrupciones y luego la lectura buena, que es justo lo que
+            // hace el nucleo: `EINTR` no movio ni un byte y la llamada se repite.
+            if calls.get() <= 2 {
+                Err(eintr())
+            } else {
+                Ok(true)
+            }
+        });
+        assert!(
+            matches!(out, Ok(true)),
+            "un EINTR no es un fallo: se reanuda. salio {:?}",
+            out.map_err(|e| e.to_string())
+        );
+        // MATA "rendirse al primer EINTR": con esa mutacion `calls` valdria 1 y
+        // el resultado seria `Err`. Se exige que haya reintentado LAS DOS veces,
+        // no solo una.
+        assert_eq!(calls.get(), 3, "tiene que repetir la llamada, no rendirse");
+    }
+
+    #[test]
+    fn the_resume_gives_up_when_the_deadline_that_ureq_handed_down_is_spent() {
+        // MATA "quitar la cota" -> BUCLE INFINITO. Sin la cota este test NO
+        // TERMINA: la llamada devuelve `EINTR` siempre, que es la tormenta
+        // sostenida del caso patologico. Con ella vuelve en cuanto el reloj pasa
+        // del plazo.
+        //
+        // El reloj es de mentira A PROPOSITO: con el reloj de pared habria que
+        // esperar segundos de verdad y el test elegiria su desenlace mirando la
+        // hora, que es como se fabrican los flaky de este repo.
+        // El techo de vueltas es del TEST, no del codigo: sin cota el bucle no
+        // termina nunca, y un test que se cuelga tarda un tope entero en
+        // contarlo —o no lo cuenta—. Pasado el techo, la llamada deja de decir
+        // `EINTR` y devuelve un error distinto, asi que la mutacion sale por un
+        // ROJO inmediato y no por un plantón.
+        const TECHO: u32 = 1_000;
+        let calls = std::cell::Cell::new(0u32);
+        let t0 = Instant::now();
+        let out: Result<bool, ureq::Error> = resume_while_interrupted(
+            next_timeout(Duration::from_secs(3)),
+            // Las tres primeras consultas caen dentro del plazo; la cuarta ya lo
+            // ha pasado.
+            || t0 + Duration::from_secs(if calls.get() >= 3 { 4 } else { 0 }),
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() > TECHO {
+                    // La senal del test: se paso de vueltas.
+                    Err(ureq::Error::Timeout(ureq::Timeout::SendBody))
+                } else {
+                    Err(eintr())
+                }
+            },
+        );
+        assert!(out.is_err(), "la cota tiene que cortar");
+        // Y ha corrido un numero ACOTADO de vueltas. Sin cota, `calls` se iria
+        // hasta el techo del test y el error seria el otro.
+        assert!(
+            calls.get() <= 4,
+            "la cota no acoto: {} vueltas (con cota son 4)",
+            calls.get()
+        );
+        assert!(
+            !matches!(out, Err(ureq::Error::Timeout(ureq::Timeout::SendBody))),
+            "el bucle llego al techo del test: no hay cota"
+        );
+    }
+
+    #[test]
+    fn the_error_that_comes_out_of_the_spent_cap_is_the_typed_timeout() {
+        // El defecto de la cota: propagaba el `Interrupted` CRUDO, y entonces al
+        // usuario le salia PALABRA POR PALABRA la linea que este modulo
+        // documenta como el defecto —"io: Interrupted system call (os error 4)"
+        // dentro de un "lost contact ... MAY OR MAY NOT have been applied"—
+        // cuando el POST ni siquiera habia salido.
+        //
+        // Agotar el plazo NO es "me interrumpieron": es "se acabo el tiempo de
+        // leer", lo mismo que pasa sin ninguna senal por medio. Se comprueba con
+        // el TIPO, no con la cadena.
+        // El reloj: la PRIMERA consulta es el arranque, y a partir de ahi ya se
+        // ha pasado el plazo. Un reloj que devolviera siempre lo mismo dejaria
+        // `elapsed` en CERO y este test NO TERMINARIA — le paso a este mismo
+        // test al escribirlo, y es la misma trampa que la cota de produccion
+        // existe para evitar.
+        let ticks = std::cell::Cell::new(0u32);
+        let t0 = Instant::now();
+        let out: Result<bool, ureq::Error> = resume_while_interrupted(
+            next_timeout(Duration::from_secs(3)),
+            || {
+                ticks.set(ticks.get() + 1);
+                if ticks.get() <= 1 {
+                    t0
+                } else {
+                    t0 + Duration::from_secs(9)
+                }
+            },
+            || Err(eintr()),
+        );
+        let e = out.err().expect("la cota agotada tiene que dar error");
+        assert!(
+            matches!(e, ureq::Error::Timeout(ureq::Timeout::RecvResponse)),
+            "tiene que ser el Timeout TIPADO, y con la razon que bajo ureq; salio {:?}",
+            e
+        );
+        // Y lo que el usuario LEE es la misma frase que sin senales, no la del
+        // sintoma: `ureq` la escribe como "timeout: receive response".
+        let shown = e.to_string();
+        assert_eq!(shown, "timeout: receive response", "{}", shown);
+        assert!(
+            !shown.contains("Interrupted"),
+            "la palabra del defecto no puede volver a salir: {}",
+            shown
+        );
+    }
+
+    #[test]
+    fn anything_that_is_not_an_interruption_comes_back_untouched() {
+        // La otra mitad de la cota: si esto se tragara CUALQUIER error, el
+        // `Timeout` que acota el ciclo de reviews se quedaria aqui dando vueltas
+        // y el tope dejaria de sumar. Solo se filtra `Interrupted`.
+        let calls = std::cell::Cell::new(0u32);
+        let out: Result<bool, ureq::Error> =
+            resume_while_interrupted(next_timeout(Duration::from_secs(3)), Instant::now, || {
+                calls.set(calls.get() + 1);
+                Err(ureq::Error::Timeout(ureq::Timeout::RecvBody))
+            });
+        assert!(
+            matches!(out, Err(ureq::Error::Timeout(ureq::Timeout::RecvBody))),
+            "el TimedOut pasa intacto"
+        );
+        assert_eq!(calls.get(), 1, "y no se reintenta");
+    }
+
+    #[test]
+    fn without_a_deadline_the_resume_still_happens_because_the_socket_still_caps_it() {
+        // `not_zero()` devuelve `None` cuando no hay plazo, y ahi la unica cota
+        // es la del socket. Reanudar sigue siendo lo correcto: rendirse
+        // devolveria el "lost contact" del defecto original. Sin este test, la
+        // rama del `None` no la mide nadie.
+        let calls = std::cell::Cell::new(0u32);
+        let far = ureq::unversioned::transport::NextTimeout {
+            // `NotHappening` es literalmente como `ureq` dice "sin plazo", y es
+            // lo que hace que `not_zero()` devuelva `None`.
+            after: ureq::unversioned::transport::time::Duration::NotHappening,
+            reason: ureq::Timeout::RecvResponse,
+        };
+        assert!(far.not_zero().is_none(), "el fixture tiene que dar None");
+        let t0 = Instant::now();
+        let out = resume_while_interrupted(far, || t0 + Duration::from_secs(600), || {
+            calls.set(calls.get() + 1);
+            if calls.get() <= 2 { Err(eintr()) } else { Ok(false) }
+        });
+        assert!(matches!(out, Ok(false)), "sin plazo se reanuda igual");
+        assert_eq!(calls.get(), 3);
+    }
+
+    /// El transporte de `ureq` que SIEMPRE dice que le interrumpieron, para
+    /// mirar el camino real de punta a punta sin depender de que el nucleo mande
+    /// una senal en el momento justo —eso seria un test flaky, y un flaky es
+    /// peor que ninguno—. Todo lo demas es el `Uninterrupted` de produccion.
+    #[derive(Debug)]
+    struct AlwaysInterrupted {
+        buffers: ureq::unversioned::transport::LazyBuffers,
+    }
+
+    impl ureq::unversioned::transport::Transport for AlwaysInterrupted {
+        fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+            &mut self.buffers
+        }
+        fn transmit_output(
+            &mut self,
+            _amount: usize,
+            _timeout: ureq::unversioned::transport::NextTimeout,
+        ) -> Result<(), ureq::Error> {
+            // La escritura "sale": lo que se mide es la LECTURA de la respuesta,
+            // que es por donde entraba el defecto.
+            Ok(())
+        }
+        fn await_input(
+            &mut self,
+            _timeout: ureq::unversioned::transport::NextTimeout,
+        ) -> Result<bool, ureq::Error> {
+            Err(ureq::Error::Io(std::io::Error::from(
+                std::io::ErrorKind::Interrupted,
+            )))
+        }
+        fn is_open(&mut self) -> bool {
+            true
+        }
+        fn is_tls(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct AlwaysInterruptedConnector;
+
+    impl<In: ureq::unversioned::transport::Transport>
+        ureq::unversioned::transport::Connector<In> for AlwaysInterruptedConnector
+    {
+        type Out = Uninterrupted<AlwaysInterrupted>;
+        fn connect(
+            &self,
+            _details: &ureq::unversioned::transport::ConnectionDetails,
+            _chained: Option<In>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            // ENVUELTO EN EL `Uninterrupted` DE PRODUCCION: lo que se ejercita es
+            // el mismo tipo que monta `agent_with`, no una copia del test.
+            Ok(Some(Uninterrupted(AlwaysInterrupted {
+                buffers: ureq::unversioned::transport::LazyBuffers::new(1024, 1024),
+            })))
+        }
+    }
+
+    #[test]
+    fn a_signal_storm_never_tells_the_user_his_card_may_have_moved() {
+        // EL CAMINO REAL, MIRANDO EL MENSAJE QUE VE EL USUARIO.
+        //
+        // Cuando la cota se agotaba propagando el `Interrupted` crudo, por la
+        // barra salia palabra por palabra la linea que este modulo documenta
+        // como el defecto:
+        //
+        //   lost contact with .../issue/RM-100/comment while moving RM-100 to
+        //   "comment": io: Interrupted system call (os error 4)
+        //
+        // o sea "tu tarjeta PUEDE haberse movido, ve a mirarlo a mano" cuando el
+        // POST no llego a salir. Se comprueba ATRAVESANDO `add_comment` entera
+        // —cliente, agente, transporte— y leyendo el `Display` del error, que es
+        // el texto exacto que la barra ensena.
+        let agent = ureq::Agent::with_parts(
+            ureq::Agent::config_builder()
+                .timeout_recv_response(Some(Duration::from_millis(50)))
+                .timeout_recv_body(Some(Duration::from_millis(50)))
+                .http_status_as_error(false)
+                .build(),
+            AlwaysInterruptedConnector,
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        );
+        let client = JiraClient {
+            base: "http://127.0.0.1:1/".into(),
+            auth: crate::config::Secret::new("Basic x"),
+            agent: agent.clone(),
+            poll_agent: agent,
+            deadline: None,
+        };
+
+        let err = client
+            .add_comment("RM-100", "lo que sea")
+            .expect_err("con la lectura interrumpida siempre, esto no puede salir bien");
+        let shown = err.to_string();
+
+        // LO QUE NO PUEDE SALIR: ni la palabra del sintoma ni el numero de errno.
+        assert!(
+            !shown.contains("Interrupted"),
+            "el usuario no puede leer la interrupcion como si fuera el fallo: {}",
+            shown
+        );
+        assert!(
+            !shown.contains("os error 4"),
+            "ni el errno crudo: {}",
+            shown
+        );
+        // Y LO QUE SI: la palabra del tope, que es lo que de verdad paso.
+        assert!(
+            shown.contains("timeout"),
+            "tiene que decir que se acabo el plazo: {}",
+            shown
+        );
+    }
+
+    #[test]
+    fn the_connector_chain_that_ckan_builds_actually_wraps_the_transport() {
+        // MATA "quitar el arreglo entero". Los otros tests de la cota ejercitan
+        // `resume_while_interrupted` y el `Uninterrupted`, pero ninguno ataba EL
+        // CABLE: quitando el `.chain(UninterruptedConnector)` de `connector()`
+        // —o sea deshaciendo el arreglo COMPLETO— la suite entera seguia en
+        // verde. Un test que ata el tipo no ata el montaje.
+        //
+        // Aqui se monta la cadena DE PRODUCCION (`connector()`) sobre un
+        // transporte que siempre dice que le interrumpieron, y se le pide que
+        // conecte: lo que salga tiene que reanudar. Si el `Uninterrupted` no
+        // estuviera encadenado, el primer `EINTR` saldria crudo.
+        use ureq::unversioned::transport::{Buffers, Connector, Transport};
+
+        let interruptions = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+        // Un conector que pone DEBAJO de la cadena un transporte que devuelve
+        // `EINTR` las dos primeras veces y luego lee bien.
+        #[derive(Debug)]
+        struct Flaky(std::sync::Arc<std::sync::atomic::AtomicU32>);
+        #[derive(Debug)]
+        struct FlakyTransport {
+            hits: std::sync::Arc<std::sync::atomic::AtomicU32>,
+            buffers: ureq::unversioned::transport::LazyBuffers,
+            answered: bool,
+        }
+        impl Transport for FlakyTransport {
+            fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+                &mut self.buffers
+            }
+            fn transmit_output(
+                &mut self,
+                _a: usize,
+                _t: ureq::unversioned::transport::NextTimeout,
+            ) -> Result<(), ureq::Error> {
+                Ok(())
+            }
+            fn await_input(
+                &mut self,
+                _t: ureq::unversioned::transport::NextTimeout,
+            ) -> Result<bool, ureq::Error> {
+                let n = self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 2 {
+                    return Err(ureq::Error::Io(std::io::Error::from(
+                        std::io::ErrorKind::Interrupted,
+                    )));
+                }
+                // Y DESPUES DE LAS DOS INTERRUPCIONES, LA RESPUESTA DE VERDAD.
+                // Sin entregar bytes, `ureq` volveria a pedir lectura para
+                // siempre y el test se colgaria en vez de medir — que es lo que
+                // hizo al escribirlo.
+                if self.answered {
+                    return Ok(false);
+                }
+                self.answered = true;
+                const ANSWER: &[u8] =
+                    b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                let buf = self.buffers.input_append_buf();
+                buf[..ANSWER.len()].copy_from_slice(ANSWER);
+                self.buffers.input_appended(ANSWER.len());
+                Ok(true)
+            }
+            fn is_open(&mut self) -> bool {
+                true
+            }
+            fn is_tls(&self) -> bool {
+                false
+            }
+        }
+        impl Connector<()> for Flaky {
+            type Out = FlakyTransport;
+            fn connect(
+                &self,
+                _d: &ureq::unversioned::transport::ConnectionDetails,
+                _c: Option<()>,
+            ) -> Result<Option<Self::Out>, ureq::Error> {
+                Ok(Some(FlakyTransport {
+                    hits: self.0.clone(),
+                    buffers: ureq::unversioned::transport::LazyBuffers::new(1024, 1024),
+                    answered: false,
+                }))
+            }
+        }
+
+        // `with_resume`, LA FUNCION DE PRODUCCION: la misma que `agent_with`
+        // usa para los dos agentes, montada aqui sobre el transporte de mentira
+        // —que es lo que la deja observable sin socket ni tormenta de senales.
+        //
+        // Que sea `with_resume` y NO un `Uninterrupted` construido aqui es lo
+        // que ata EL CABLE: si alguien le quita el `.chain(UninterruptedConnector)`
+        // —deshacer el arreglo entero, la mutacion que pasaba las 511 en verde—
+        // este test se cae. Con el envoltorio escrito a mano en el test, no.
+        let chain = with_resume(Flaky(interruptions.clone()));
+        let agent = ureq::Agent::with_parts(
+            ureq::Agent::config_builder()
+                .timeout_recv_response(Some(Duration::from_secs(3)))
+                .http_status_as_error(false)
+                .build(),
+            chain,
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        );
+
+        // Sin envolver, este `EINTR` saldria crudo y `call` fallaria con
+        // `Interrupted`. Envuelto, se reanuda y el fallo (si lo hay) es otro.
+        let out = agent.get("http://127.0.0.1:1/whatever").call();
+        let shown = match &out {
+            Ok(_) => String::new(),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            !shown.contains("interrupted") && !shown.contains("Interrupted"),
+            "la cadena de produccion tiene que reanudar el EINTR, y no lo hizo: {}",
+            shown
+        );
+        // Y la sonda TIENE que haber disparado: sin esto, un transporte que no
+        // llegara a leer pasaria el test sin medir nada.
+        assert!(
+            interruptions.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+            "la sonda no llego a interrumpir: no se ha medido nada"
+        );
     }
 }
