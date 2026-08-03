@@ -18664,10 +18664,34 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// (`#{socket_path}`) en vez de componerse a mano con el uid: componer una ruta
     /// para BORRAR en ella es como se acaba borrando donde no toca, y aqui el
     /// directorio (`/tmp/tmux-<uid>/`) es compartido.
+    ///
+    /// # SE RECOGE SOLO, EN `Drop`, y no con una llamada al final del test
+    ///
+    /// Porque una asercion que falla CORTA EL TEST AHI MISMO: con la limpieza
+    /// escrita al final, cada rojo dejaba un servidor vivo y un socket en un
+    /// directorio COMPARTIDO. Y no es teorico — MEDIDO: tras las pasadas de
+    /// mutacion de esta ronda quedaron dos, `ckan-t15-clickpath-…` y
+    /// `ckan-t15-idempotent-…`, que hubo que retirar a mano.
+    ///
+    /// Cerrar la raiz es mejor que documentar la trampa: con el `Drop`, olvidarse
+    /// de limpiar es INEXPRESABLE y el orden de las aserciones deja de importar.
     struct DisposableServer {
         socket: String,
         socket_path: std::path::PathBuf,
         window: String,
+    }
+
+    impl Drop for DisposableServer {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("tmux")
+                .args(["-L", &self.socket, "kill-server"])
+                .output();
+            // EL SOCKET SOBREVIVE AL `kill-server` —comprobado— asi que se retira
+            // por la ruta EXACTA que tmux dijo. Nunca con comodin: ese directorio
+            // es compartido, y un barrido con `*` sobre un directorio compartido no
+            // es limpieza, es una apuesta.
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
     }
 
     /// Un servidor de tmux PROPIO Y DESECHABLE, con una ventana en la que partir.
@@ -18709,20 +18733,6 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             socket_path,
             window,
         })
-    }
-
-    /// Mata el servidor desechable Y RETIRA SU SOCKET POR RUTA EXACTA.
-    ///
-    /// El socket SOBREVIVE al `kill-server` —comprobado— asi que sin esto cada
-    /// pasada de la suite deja un fichero en el directorio de sockets, que es
-    /// COMPARTIDO. Se borra por la ruta que tmux dijo y nunca con comodin: un
-    /// barrido con `*` sobre un directorio compartido no es limpieza, es una
-    /// apuesta.
-    fn kill_tmux_server(s: &DisposableServer) {
-        let _ = std::process::Command::new("tmux")
-            .args(["-L", &s.socket, "kill-server"])
-            .output();
-        let _ = std::fs::remove_file(&s.socket_path);
     }
 
     /// Cuantos panes tiene el servidor desechable AHORA MISMO.
@@ -18888,9 +18898,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let cards = crate::ui::drawn_cards(&a, 80, 24);
         let status = a.status.clone();
 
-        // Se recoge ANTES de afirmar: una asercion que falle corta el test ahi
-        // mismo, y con la limpieza detras dejaria el servidor de tmux vivo.
-        kill_tmux_server(&srv);
+        // El servidor se suelta aqui, donde deja de hacer falta. Que se recoja NO
+        // depende de esta linea —`DisposableServer` lo hace en su `Drop`, para que
+        // un rojo no deje un socket vivo— pero soltarlo explicitamente deja a la
+        // vista que a partir de aqui ya no se le pregunta nada.
+        drop(srv);
         drop(scratch);
 
         assert_eq!(
@@ -18987,7 +18999,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         assert!(press_p(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
 
         let after = std::fs::read_to_string(&log).unwrap_or_default();
-        kill_tmux_server(&srv);
+        drop(srv);
         drop(scratch);
         assert!(
             after.is_empty(),
@@ -19033,7 +19045,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             })
             .unwrap_or(0);
         let status = a.status.clone();
-        kill_tmux_server(&srv);
+        drop(srv);
         drop(scratch);
 
         assert_eq!(
@@ -19081,7 +19093,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
         let written = std::fs::read_to_string(&prompt).unwrap_or_default();
         let status = a.status.clone();
-        kill_tmux_server(&srv);
+        drop(srv);
         drop(scratch);
 
         assert!(
