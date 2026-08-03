@@ -8,6 +8,9 @@
 //!   - Se ignoran EN SILENCIO las secciones desconocidas, las claves
 //!     desconocidas dentro de una seccion conocida, las lineas en blanco y los
 //!     comentarios (`#`).
+//!   - `[[mapping]].prod_url` es OPCIONAL: dice donde vive en produccion lo que
+//!     ese repo despliega, y solo la lee el prompt de la comprobacion (T16).
+//!     Que falte no impide nada — se DICE que no consta. ckan no la abre nunca.
 //!   - Solo es error fatal lo que impide operar: que falte `[jira].url`,
 //!     `[jira].email` o `[jira].token`, o un `[[mapping]]` sin `jira_project`
 //!     o sin `repo`; que `[jira].url` no sea `https://`; y que dos
@@ -98,6 +101,27 @@ pub struct JiraConfig {
 pub struct Mapping {
     pub jira_project: String,
     pub repo: String,
+    /// DONDE VIVE EN PRODUCCION lo que se despliega de este repo, si consta.
+    ///
+    /// # POR QUE ES OPCIONAL Y NO OBLIGATORIA
+    ///
+    /// Porque ningun `config.toml` existente la lleva, y hacerla obligatoria
+    /// dejaria a todos los usuarios con un ckan que no arranca por un dato que
+    /// solo hace falta en el ULTIMO paso del recorrido. Mismo criterio —y mismo
+    /// precedente— que `store::PublishedPr::url`: un campo nuevo entra como
+    /// `Option` y nada de lo que ya hay deja de encajar.
+    ///
+    /// # LO QUE FALTA SE DICE, NO SE INVENTA
+    ///
+    /// Cuando es `None` el prompt de la comprobacion lo DICE con todas las letras
+    /// (ver `orchestrator::NO_PROD_URL`). Componerla a partir del nombre del
+    /// proyecto daria una url plausible y equivocada, y aqui el precio de
+    /// equivocarse es mandar a alguien a MIRAR EL SITIO DE OTRO —o el de nadie— y
+    /// dar por buena la produccion a partir de lo que vea ahi.
+    ///
+    /// ckan NUNCA la abre: es texto que viaja al prompt del pane. El unico modulo
+    /// con HTTP es `jira.rs`.
+    pub prod_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -298,6 +322,10 @@ struct Pending {
     header_line: usize,
     project: Option<Entry>,
     repo: Option<Entry>,
+    /// La url de produccion, OPCIONAL. No entra en `finish` como las otras dos:
+    /// que falte no es un error, es el estado de todos los ficheros que ya
+    /// existen.
+    prod_url: Option<Entry>,
 }
 
 impl Pending {
@@ -306,6 +334,7 @@ impl Pending {
             header_line,
             project: None,
             repo: None,
+            prod_url: None,
         }
     }
 
@@ -320,6 +349,22 @@ impl Pending {
             Mapping {
                 jira_project: value_of(&self.project, "jira_project", path, header_line)?,
                 repo: value_of(&self.repo, "repo", path, header_line)?,
+                // OPCIONAL, y por eso NO pasa por `value_of`: aquel convierte la
+                // ausencia en error fatal, que es lo correcto para las dos claves
+                // sin las que ckan mandaria trabajo al repo equivocado y lo
+                // contrario para esta.
+                //
+                // Un valor vacio (`prod_url = ""`) o no entrecomillado se trata
+                // como AUSENTE, que es el contrato que el modulo ya declara para
+                // lo que no sabe leer. Y aqui ademas es lo unico defendible: una
+                // cadena vacia escrita en el prompt se leeria como una url y no
+                // dice nada, mientras que "no consta" manda a preguntar. *Adivinar
+                // un dato que no consta es peor que perderlo.*
+                prod_url: self
+                    .prod_url
+                    .as_ref()
+                    .and_then(|e| e.value.clone())
+                    .filter(|v: &String| !v.trim().is_empty()),
             },
             header_line,
         ))
@@ -385,6 +430,11 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
                             replace_key(&mut p.project, entry, "jira_project", path)
                         }
                         "repo" => replace_key(&mut p.repo, entry, "repo", path),
+                        // Una clave CONOCIDA mas, aunque sea opcional: pasa por
+                        // `replace_key` como las otras dos para que repetirla
+                        // avise igual. Que sea opcional decide si su AUSENCIA es
+                        // fatal, no si su duplicado es una errata.
+                        "prod_url" => replace_key(&mut p.prod_url, entry, "prod_url", path),
                         _ => {}
                     }
                 }
@@ -692,10 +742,15 @@ repo = "/home/ubuntu/me/vortextual.com"
                 Mapping {
                     jira_project: "revolucionmusic".into(),
                     repo: "/home/ubuntu/me/revolucionmusic.com".into(),
+                    // EL FICHERO REAL DEL USUARIO NO LLEVA `prod_url`, y tiene
+                    // que seguir parseando sin tocarlo: por eso el campo es
+                    // `Option` y no una clave mas de `finish`.
+                    prod_url: None,
                 },
                 Mapping {
                     jira_project: "vortextual.com".into(),
                     repo: "/home/ubuntu/me/vortextual.com".into(),
+                    prod_url: None,
                 },
             ]
         );
@@ -787,6 +842,87 @@ jira_project = "only-the-project"
             ),
             other => panic!("expected Malformed, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn a_mapping_without_prod_url_still_parses_and_says_it_does_not_have_one() {
+        // LA DIRECCION QUE OCURRE A TODOS LOS USUARIOS: el fichero que YA tienen,
+        // leido por esta version. Ninguno lleva `prod_url`, asi que si el campo
+        // fuera obligatorio ckan dejaria de arrancar para todos.
+        //
+        // Y lo que se comprueba no es solo que parsee: que el mapeo diga `None` en
+        // vez de una cadena vacia. La diferencia es la que decide si el prompt
+        // AVISA de que no consta o dibuja un hueco que se lee como una url.
+        let src = r#"[jira]
+url = "https://x.atlassian.net"
+email = "a@b.c"
+token = "t"
+
+[[mapping]]
+jira_project = "RM"
+repo = "/tmp/rm"
+"#;
+        let c = parse(src, &p()).expect("un mapeo sin prod_url tiene que seguir parseando");
+        assert_eq!(c.mappings.len(), 1);
+        assert_eq!(
+            c.mappings[0].prod_url, None,
+            "lo que no consta se representa como `None`, no como cadena vacia"
+        );
+    }
+
+    #[test]
+    fn a_mapping_with_prod_url_carries_it_and_the_other_keys_survive() {
+        // LA OTRA MITAD: cuando SI consta, llega entera. Y con dos bloques, para
+        // que el segundo no herede el valor del primero — un `pending` mal cerrado
+        // mandaria a mirar la produccion de otro proyecto.
+        let src = r#"[jira]
+url = "https://x.atlassian.net"
+email = "a@b.c"
+token = "t"
+
+[[mapping]]
+jira_project = "RM"
+repo = "/tmp/rm"
+prod_url = "https://revolucionmusic.com"
+[[mapping]]
+jira_project = "VT"
+repo = "/tmp/vt"
+"#;
+        let c = parse(src, &p()).expect("must parse");
+        assert_eq!(
+            c.mappings,
+            vec![
+                Mapping {
+                    jira_project: "RM".into(),
+                    repo: "/tmp/rm".into(),
+                    prod_url: Some("https://revolucionmusic.com".into()),
+                },
+                Mapping {
+                    jira_project: "VT".into(),
+                    repo: "/tmp/vt".into(),
+                    prod_url: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_prod_url_reads_as_not_recorded() {
+        // Una cadena vacia NO es una url: si se dejara pasar, el prompt escribiria
+        // `production: ` y la sesion leeria un hueco donde tenia que haber un
+        // sitio al que mirar. Se trata como ausente, que es lo que ES.
+        let src = r#"[jira]
+url = "https://x.atlassian.net"
+email = "a@b.c"
+token = "t"
+
+[[mapping]]
+jira_project = "RM"
+repo = "/tmp/rm"
+prod_url = "   "
+"#;
+        let c = parse(src, &p()).expect("must parse");
+        assert_eq!(c.mappings[0].prod_url, None, "un valor vacio es «no consta»");
     }
 
     #[test]

@@ -182,8 +182,8 @@ fn load_jira(state: &store::StateDir) -> Result<Jira, String> {
     // sin esto el tablero se pintaria vacio como si no hubiera trabajo.
     client.verify_credentials().map_err(|e| e.to_string())?;
 
-    let mut repos = std::collections::HashMap::new();
-    let board = load_board(&client, &cfg.mappings, &mut repos);
+    let mut maps = app::ProjectMaps::default();
+    let board = load_board(&client, &cfg.mappings, &mut maps);
 
     // El registro se limpia contra los panes VIVOS al cargar: una asignacion a
     // un pane que el usuario cerro apuntaria a una sesion que ya no existe.
@@ -206,7 +206,8 @@ fn load_jira(state: &store::StateDir) -> Result<Jira, String> {
     Ok(Jira {
         board,
         client,
-        repos,
+        repos: maps.repos,
+        prod_urls: maps.prod_urls,
         mappings: cfg.mappings,
         assignments: store::Assignments::load(state, live.as_deref()),
         gh,
@@ -244,7 +245,7 @@ fn warn_if_gh_unusable(gh: &github::Gh) {
 fn load_board(
     client: &jira::JiraClient,
     mappings: &[config::Mapping],
-    repos: &mut std::collections::HashMap<String, std::path::PathBuf>,
+    maps: &mut app::ProjectMaps,
 ) -> JiraBoard {
     let mut lanes = Vec::with_capacity(mappings.len());
     for m in mappings {
@@ -261,7 +262,14 @@ fn load_board(
                 continue;
             }
         };
-        repos.insert(key.clone(), std::path::PathBuf::from(&m.repo));
+        maps.repos
+            .insert(key.clone(), std::path::PathBuf::from(&m.repo));
+        // Y LA URL DE PRODUCCION, SOLO SI CONSTA. Un proyecto sin ella no entra en
+        // el mapa: la ausencia se DICE cuando se redacta el prompt, y meter aqui
+        // una cadena vacia la convertiria en un valor que parece una url.
+        if let Some(u) = &m.prod_url {
+            maps.prod_urls.insert(key.clone(), u.clone());
+        }
         match client.list_stories(&m.jira_project) {
             Ok(stories) => lanes.push(ProjectLane::new(key, m.jira_project.clone(), stories)),
             Err(e) => lanes.push(ProjectLane::failed(
@@ -341,15 +349,15 @@ fn run<B: Backend>(
             // configuracion, se leyo y valido al arrancar.
             let loaded = match &app.source {
                 app::Source::Jira(j) => {
-                    let mut repos = std::collections::HashMap::new();
-                    let b = load_board(&j.client, &j.mappings, &mut repos);
-                    Some((b, repos))
+                    let mut maps = app::ProjectMaps::default();
+                    let b = load_board(&j.client, &j.mappings, &mut maps);
+                    Some((b, maps))
                 }
                 app::Source::Tmux => None,
             };
-            if let Some((b, repos)) = loaded {
+            if let Some((b, maps)) = loaded {
                 let n = b.lanes.len();
-                app.set_jira_board(b, repos);
+                app.set_jira_board(b, maps);
                 app.status = format!("reloaded · {}", ui::projects(n));
             }
             last = Instant::now();
@@ -663,6 +671,26 @@ pub(crate) fn on_key(app: &mut App, k: KeyEvent) {
                 app.status = "prepare cancelled — nothing was prepared".into();
             }
         },
+
+        // Por defecto NO, igual que los otros cuatro cuadros. Lo que se acepta aqui
+        // es todavia MENOS que en el de `p` —se escribe un fichero y se abre un
+        // pane que va a MIRAR— y aun asi se pregunta: abrir panes solos llena la
+        // pantalla del usuario, y es el quien decide cuando se mira produccion.
+        //
+        // Confirma `y`, la misma que los otros cuatro, y NO la `v` que lo abrio:
+        // repetir la tecla que acabas de pulsar es lo que hace cualquiera cuando no
+        // parece haber respondido. Es la leccion que el cuadro del merge ya pago.
+        //
+        // El mensaje dice "nothing was checked" y no "nothing was read": lo segundo
+        // sugeriria que aceptar hace que CKAN lea produccion, que es exactamente lo
+        // que esta tecla no hace ni al confirmar.
+        Mode::ProdCheckConfirm(c) => match k.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_prod_check(c),
+            _ => {
+                app.mode = Mode::Board;
+                app.status = "check cancelled — nothing was checked".into();
+            }
+        },
     }
 }
 
@@ -734,6 +762,21 @@ fn on_jira_board_key(app: &mut App, k: KeyEvent) {
         // sobre un Jenkins compartido. Aqui solo se PREPARA; nada se escribe ni se
         // abre hasta confirmar, y NADA se despliega ni siquiera despues.
         KeyCode::Char('p') => app.prepare_selected(),
+        // `v` de VERIFY, y ESTABA LIBRE: las ocupadas son
+        // `? J K R Y c d e h j k l m n p q r s w y`. NO es `t` de *test*: lo que
+        // esta tecla hace no es testear, y *un nombre que miente es el defecto que
+        // `p` vino a evitar*. `v` es la inicial de lo que hace, esta lejos de `w`
+        // —la unica destructiva— y de `p`, y es minuscula como el resto de acciones
+        // sobre la story seleccionada.
+        //
+        // CON CONFIRMACION, como `s`, `m`, `w` y `p`: no porque sea irreversible
+        // —leer no lo es— sino porque abrir panes solos llena la pantalla del
+        // usuario, y es el quien decide cuando se mira produccion.
+        //
+        // Y CKAN NO ABRE NINGUNA CONEXION A PRODUCCION, ni al confirmar: escribe un
+        // fichero, pide un pane y comenta el hito en Jira. Quien mira es la sesion
+        // que queda abierta, en solo lectura.
+        KeyCode::Char('v') => app.prod_check_selected(),
         KeyCode::Char('w') => app.cleanup_selected(),
         _ => {}
     }

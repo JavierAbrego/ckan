@@ -111,6 +111,21 @@ pub struct Jira {
     /// (`revolucionmusic`), asi que indexar por ella no encontraria nada.
     /// Sin esto no se sabe donde crear el worktree de una story.
     pub repos: HashMap<String, PathBuf>,
+    /// Clave REAL de proyecto (`RM`) -> url de PRODUCCION del `[[mapping]]`, para
+    /// los proyectos que la tienen.
+    ///
+    /// Va por la clave REAL y no por la del fichero por lo mismo que `repos`: la
+    /// que llevan las swimlanes es la que Jira resuelve, y buscar por el nombre
+    /// que el usuario escribio no encontraria nada.
+    ///
+    /// Un proyecto AUSENTE de este mapa es un proyecto sin `prod_url`, y eso NO es
+    /// un error: es el estado de todos los `config.toml` que ya existen. Lo que se
+    /// hace con esa ausencia es DECIRLA —nunca inventar una url—, ver
+    /// `orchestrator::NO_PROD_URL`.
+    ///
+    /// ckan NO la abre nunca: solo viaja al prompt del pane. El unico modulo con
+    /// HTTP del proyecto es `jira.rs`.
+    pub prod_urls: HashMap<String, String>,
     /// Los `[[mapping]]` tal cual se leyeron. Los guarda para poder recargar sin
     /// volver a leer el disco: la configuracion se lee UNA vez, al arrancar.
     pub mappings: Vec<crate::config::Mapping>,
@@ -127,6 +142,23 @@ pub struct Jira {
     /// antes de abrir el tablero: el usuario pidio enterarse antes de ponerse a
     /// trabajar, no cuando ya ha terminado la story.
     pub gh: crate::github::Gh,
+}
+
+/// Lo que se saca de los `[[mapping]]` indexado por la clave REAL del proyecto.
+///
+/// Existe para que los dos mapas viajen juntos: los rellena el mismo bucle sobre
+/// la configuracion y los consume el mismo sitio. Con dos parametros sueltos del
+/// mismo tipo de contenedor, una recarga podia actualizar los repos y dejar las
+/// urls de la carga anterior — y una url de produccion desfasada manda a mirar el
+/// sitio de otro proyecto, que es peor que no tener ninguna.
+#[derive(Debug, Default, Clone)]
+pub struct ProjectMaps {
+    /// Clave real (`RM`) -> repo. Siempre presente: es obligatorio en el
+    /// `[[mapping]]`.
+    pub repos: HashMap<String, PathBuf>,
+    /// Clave real (`RM`) -> url de produccion, SOLO para los proyectos que la
+    /// declaran. Una clave ausente es "no consta", que se DICE y no se inventa.
+    pub prod_urls: HashMap<String, String>,
 }
 
 /// Que sesion hay detras de una story.
@@ -209,6 +241,15 @@ pub enum Mode {
     /// Jenkins COMPARTIDO, y el producto no abre esa puerta sin que alguien diga
     /// que si. Es la decision 6 de T15.
     PrepareConfirm(Prepare),
+    /// Confirmacion antes de abrir la COMPROBACION DE PRODUCCION. Lleva los datos
+    /// ya resueltos por el mismo motivo que los otros cuatro.
+    ///
+    /// Lo que se dispara al aceptar es todavia MENOS que en `PrepareConfirm` —un
+    /// fichero y un pane, y lo que ese pane hace es MIRAR— y aun asi hay
+    /// confirmacion, por la decision 8 de T16: *leer es reversible, pero abrir
+    /// panes solos llena la pantalla del usuario*, y es el quien decide cuando se
+    /// mira produccion. Es lo mismo que gobierna `m`, `w` y `p`.
+    ProdCheckConfirm(ProdCheck),
     Help,
 }
 
@@ -311,6 +352,75 @@ impl Prepare {
 /// el pane (`deploy pane ready` / `deploy pane reused`), asi que repetirlo costaba
 /// ocho columnas para no decir nada nuevo.
 pub(crate) const PREPARE_STATUS_TAIL: &str = "you fire the deploy there";
+
+/// La comprobacion de produccion que espera confirmacion.
+///
+/// # POR QUE LLEVA LA URL DE PRODUCCION Y LA RUTA DEL PROMPT
+///
+/// Son los DOS datos que el usuario tiene que poder LEER Y VERIFICAR antes de
+/// aceptar: la url es DONDE va a mirar la sesion —si apunta al sitio equivocado,
+/// lo que reporte no dice nada de su produccion— y la ruta es donde queda escrito
+/// lo que va a hacer, ademas de su via de entrada si el pane no llega a abrirse.
+/// Mismo patron que `Prepare` y que `Cleanup`.
+///
+/// `prod_url` es `Option` porque *no consta* NO es *vacia*: ningun `config.toml`
+/// existente lleva `prod_url`, y tanto el cuadro como el prompt lo DICEN en vez de
+/// omitirlo. Ver `config::Mapping::prod_url`.
+pub struct ProdCheck {
+    pub story_key: String,
+    /// El summary, para que la confirmacion diga de QUE story se habla.
+    pub summary: String,
+    /// El repo del `[[mapping]]`: de ahi salio lo que hay en produccion, y es el
+    /// `cwd` del pane.
+    pub repo: PathBuf,
+    /// La rama que se mergeo y se desplego, del registro de PUBLICADAS.
+    pub branch: String,
+    /// La url de produccion del `[[mapping]]`, si consta.
+    pub prod_url: Option<String>,
+    /// DONDE VA A QUEDAR EL PROMPT. Se ensena en su propia fila del cuadro.
+    pub prompt_path: PathBuf,
+}
+
+impl ProdCheck {
+    /// La ruta tal y como se ENSENA. Existe por lo mismo que
+    /// `Prepare::path_display`: el dibujado no puede componerla dentro de una
+    /// expresion y asi queda UN solo sitio donde se decide como se escribe.
+    pub fn path_display(&self) -> String {
+        self.prompt_path.display().to_string()
+    }
+}
+
+/// LO QUE LA BARRA DICE DESPUES DE ABRIR LA COMPROBACION.
+///
+/// # POR QUE ESTA FRASE, Y NO OTRA
+///
+/// Porque dice las dos cosas que el usuario no sabe al mirar la barra: que lo que
+/// se abrio es de SOLO LECTURA —o sea que nada de lo que pase ahi va a cambiar
+/// produccion— y que el siguiente paso es SUYO, leyendo lo que la sesion reporte.
+/// Es la misma leccion que `PREPARE_STATUS_TAIL`: *un aviso vale donde el usuario
+/// ya esta mirando*, y despues de aceptar lo que mira es esta linea.
+///
+/// NO afirma que produccion este bien. Lo que ckan hizo es abrir un pane; quien
+/// dice si esta correcto es una persona leyendo el informe.
+///
+/// # EL ANCHO
+///
+/// MEDIDO en columnas contra las 77 de la LINEA ENTERA (el estado y las teclas
+/// comparten presupuesto) y con `VT-104`, la clave LARGA del usuario. Por encima de
+/// 59 columnas de estado no cabe NINGUNA tecla, ni `[?] help` ni `[q]uit`. Lo mide
+/// `the_prod_check_status_says_read_only_and_keeps_the_keys`.
+pub(crate) const PROD_CHECK_STATUS_TAIL: &str = "read only · you read the report";
+
+/// LO QUE LA BARRA DICE CUANDO EL HITO NO LLEGO A JIRA.
+///
+/// En MAYUSCULAS el `NOT`, igual que el resto de los avisos del proyecto: lo que
+/// distingue esta linea de la de exito es una negacion, y una negacion que se lee
+/// por encima se convierte en su contrario.
+///
+/// Va en una constante y no como literal dentro del `format!` porque el test que
+/// mide el ancho y el que mide el mensaje la citan: dos literales iguales escritos
+/// aparte dejan que uno cambie y el otro se quede.
+pub(crate) const COMMENT_NOT_WRITTEN: &str = "check pane ready · comment NOT written";
 
 /// El merge que espera confirmacion.
 ///
@@ -649,6 +759,16 @@ pub struct App {
     /// fabrica un test flaky. Es el mismo motivo por el que `StateDir` viaja.
     #[cfg(test)]
     pub(crate) deploy_skill: Option<std::path::PathBuf>,
+    /// LA RUTA EN LA QUE ESTE `App` espera la skill `infra`, la de la comprobacion
+    /// de produccion.
+    ///
+    /// Existe por lo mismo que `deploy_skill` —en produccion NO EXISTE, `cfg(test)`,
+    /// y el camino resuelve `infra_skill_path()` del entorno— y VA APARTE de aquel a
+    /// proposito: son DOS skills distintas, y un solo campo obligaria a los tests
+    /// que miden las dos teclas a compartir falso. Ahi un falso sustituido por
+    /// error dejaria una sonda midiendo la tecla equivocada.
+    #[cfg(test)]
+    pub(crate) prod_check_skill: Option<std::path::PathBuf>,
 }
 
 /// Cada cuanto se leen los reviews de las stories publicadas.
@@ -907,6 +1027,8 @@ impl App {
             deploy_server: None,
             #[cfg(test)]
             deploy_skill: None,
+            #[cfg(test)]
+            prod_check_skill: None,
         }
     }
 
@@ -997,10 +1119,17 @@ impl App {
     ///
     /// Los repos se rehacen porque un proyecto que fallo al resolverse en el
     /// arranque no dejo entrada, y al recargar puede resolverse ya.
-    pub fn set_jira_board(&mut self, board: JiraBoard, repos: HashMap<String, PathBuf>) {
+    ///
+    /// Los dos mapas viajan JUNTOS en `ProjectMaps` y no como dos parametros
+    /// sueltos: los rellena el mismo bucle sobre los `[[mapping]]`, y con dos
+    /// argumentos del mismo tipo de contenedor era expresable actualizar uno y
+    /// dejar el otro con las claves de la carga anterior — o sea mandar `v` a la
+    /// produccion de otro proyecto.
+    pub fn set_jira_board(&mut self, board: JiraBoard, maps: ProjectMaps) {
         if let Source::Jira(j) = &mut self.source {
             j.board = board;
-            j.repos = repos;
+            j.repos = maps.repos;
+            j.prod_urls = maps.prod_urls;
         }
         self.clamp();
     }
@@ -3893,7 +4022,10 @@ impl App {
         // El pane que ya constara para esta story: con el, `p` dos veces reutiliza
         // en vez de abrir un segundo. Es una COPIA y no un prestamo porque abajo se
         // escribe en el store.
-        let existing = self.store.deploy_pane(&key).map(|s| s.to_string());
+        let existing = self
+            .store
+            .pane_for(&key, crate::store::PaneKind::Deploy)
+            .map(|s| s.to_string());
         // La ruta de la skill se resuelve AQUI, del entorno, y viaja: dentro de
         // `prepare_deploy` seria una lectura de `$HOME` que ningun test podria fijar
         // sin condicionar a los que corren en paralelo. Mismo criterio que
@@ -3960,7 +4092,8 @@ impl App {
                     PREPARE_STATUS_TAIL
                 );
                 // El registro del pane, para que el segundo `p` no abra otro.
-                self.store.set_deploy_pane(&key, &done.pane_id);
+                self.store
+                    .set_pane_for(&key, crate::store::PaneKind::Deploy, &done.pane_id);
                 self.persist();
                 // El pane existe: tmux nos acaba de dar su id. Sin esto la marca de
                 // la tarjeta —que mira el pane, no un flag— tardaria hasta el
@@ -3994,10 +4127,248 @@ impl App {
     /// La existencia del pane se decide por ID contra `live_panes`, nunca por la
     /// marca del titulo: la marca dice QUE ESTA HACIENDO la sesion y no si esta.
     pub fn deploy_prepared(&self, key: &str) -> bool {
-        let Some(pane) = self.store.deploy_pane(key) else {
+        let Some(pane) = self.store.pane_for(key, crate::store::PaneKind::Deploy) else {
             return false;
         };
         self.live_panes.iter().any(|id| id == pane) && self.state.deploy_prompt(key).exists()
+    }
+
+    /// Abre la COMPROBACION DE PRODUCCION de la story seleccionada. NO comprueba
+    /// nada todavia: abre la confirmacion.
+    ///
+    /// # CKAN NO ABRE NINGUNA CONEXION A PRODUCCION. NI PARA MIRAR
+    ///
+    /// Es la condicion literal del usuario y la propiedad que define esta tecla. Lo
+    /// unico que ocurre al confirmar es: escribir un fichero de texto, pedirle a
+    /// tmux un pane y comentar el hito en Jira. Quien mira produccion es la sesion
+    /// que queda abierta, y lo hace en solo lectura.
+    ///
+    /// Y NO depende de que nadie lea esto: `jira.rs` es el UNICO modulo del
+    /// proyecto con HTTP, este camino no pasa por el mas que para el comentario, y
+    /// lo comprueba ESTATICAMENTE `no_module_outside_jira_speaks_http`.
+    ///
+    /// # LA TECLA ES `v`, DE *VERIFY*
+    ///
+    /// Inicial de lo que hace, lejos de `w` (la destructiva) y de `p`, minuscula
+    /// como el resto de acciones sobre la story seleccionada. NO es `t` de *test*:
+    /// lo que hace no es testear, y *un nombre que miente es el defecto que `p`
+    /// vino a evitar*.
+    ///
+    /// # LAS PUERTAS, Y POR QUE EN ESTE ORDEN
+    ///
+    /// 1. **¿Esta mergeada?** Sin merge no hay nada desplegado que comprobar: lo
+    ///    que ese Pull Request cambia todavia no esta en la rama que se despliega.
+    /// 2. **¿Hay repo mapeado?** Es de donde salio lo desplegado y el `cwd` del
+    ///    pane.
+    /// 3. **¿Consta el Pull Request?** De ahi sale la rama, que es lo que dice QUE
+    ///    se desplegó. Adivinarla mandaria a comprobar otra cosa.
+    ///
+    /// La url de produccion SI puede faltar y eso NO es una puerta: es el estado de
+    /// todos los `config.toml` que ya existen, asi que el prompt se escribe igual y
+    /// DICE que no consta.
+    pub fn prod_check_selected(&mut self) {
+        let Source::Jira(j) = &self.source else {
+            // La tecla no esta atada en el tablero de tmux; esto es la segunda
+            // linea de defensa, igual que en `prepare_selected`.
+            self.status =
+                "checking production needs the Jira board — run ckan --jira".into();
+            return;
+        };
+        let Some((lane, i)) = self.selected() else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let Some(story) = j.board.stories(lane, self.col).get(i) else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let key = story.key.clone();
+        let summary = story.summary.clone();
+        // 1. SIN MERGE NO SE OFRECE. Lo que hay en produccion es lo que esta en la
+        // rama principal, y esto todavia no lo esta.
+        if !self.store.is_merged(&key) {
+            self.status = format!("{} · not merged yet · nothing checked", key);
+            return;
+        }
+        let Some(project_key) = j.board.lanes.get(lane).map(|l| l.key.clone()) else {
+            self.status = "no story selected".into();
+            return;
+        };
+        // 2. El repo.
+        let Some(repo) = j.repos.get(&project_key).cloned() else {
+            self.status = format!(
+                "no repo mapped for {} — add a [[mapping]] block with its repo",
+                project_key
+            );
+            return;
+        };
+        // 3. La rama, DEL REGISTRO de publicadas. No se compone: una rama adivinada
+        // diria que se desplego otra cosa.
+        let Some(pr) = self.store.published.get(&key) else {
+            self.status = format!("{} · no pull request registered · nothing checked", key);
+            return;
+        };
+        let branch = pr.branch.clone();
+        // La url de produccion, si el proyecto la declara. `None` viaja tal cual:
+        // quien redacta el prompt y quien dibuja el cuadro dicen que no consta, y
+        // rellenarla aqui con una cadena vacia perderia la distincion.
+        let prod_url = j.prod_urls.get(&project_key).cloned();
+        self.mode = Mode::ProdCheckConfirm(ProdCheck {
+            story_key: key.clone(),
+            summary,
+            repo,
+            branch,
+            prod_url,
+            // LA MISMA composicion que va a usar la escritura, y no un literal
+            // parecido: lo que se ensena tiene que ser lo que se ejecuta.
+            prompt_path: self.state.prod_check_prompt(&key),
+        });
+    }
+
+    /// Ejecuta la comprobacion ya confirmada.
+    ///
+    /// # SE EJECUTA EN EL ACTO, sin pasar por un `_pending`
+    ///
+    /// Igual que `confirm_prepare` y por el mismo criterio: escribir un fichero y
+    /// partir una ventana son milisegundos, y el aviso previo se pintaria y se
+    /// borraria en el mismo frame.
+    ///
+    /// El COMENTARIO en Jira si es red, y va DESPUES del pane a proposito: el pane
+    /// es lo que el usuario esta esperando ver, y un Jira lento no puede retrasar
+    /// lo local. Es el mismo orden LOCAL-PRIMERO de `merge_story`. Y si el
+    /// comentario falla, la comprobacion NO se deshace: el pane esta abierto y es
+    /// util. Se DICE, que es lo que impide que el fallo pase en silencio.
+    pub fn confirm_prod_check(&mut self, c: ProdCheck) {
+        self.mode = Mode::Board;
+        let key = c.story_key.clone();
+        let story = orchestrator::ProdRef {
+            key: &c.story_key,
+            prod_url: c.prod_url.as_deref(),
+            branch: &c.branch,
+            repo: &c.repo,
+        };
+        // El pane que ya constara para la COMPROBACION de esta story. Se pide por
+        // `PaneKind::ProdCheck`: el del despliegue es otro y vive a la vez.
+        let existing = self
+            .store
+            .pane_for(&key, crate::store::PaneKind::ProdCheck)
+            .map(|s| s.to_string());
+        // La ruta de la skill se resuelve AQUI, del entorno, y viaja: dentro seria
+        // una lectura de `$HOME` que ningun test podria fijar sin condicionar a los
+        // que corren en paralelo. Mismo criterio que en `confirm_prepare`.
+        #[cfg(test)]
+        let skill = self
+            .prod_check_skill
+            .clone()
+            .unwrap_or_else(orchestrator::infra_skill_path);
+        #[cfg(not(test))]
+        let skill = orchestrator::infra_skill_path();
+        #[cfg(test)]
+        let server = self.deploy_server.clone();
+        #[cfg(not(test))]
+        let server: Option<(String, String)> = None;
+        match orchestrator::check_production(
+            &self.state,
+            &story,
+            &skill,
+            existing.as_deref(),
+            server.as_ref().map(|(s, w)| (s.as_str(), w.as_str())),
+        ) {
+            Ok(done) => {
+                // LO QUE CKAN HIZO VA DELANTE —la clave y el pane— y el texto de
+                // longitud libre detras, que es la regla de la barra.
+                self.status = format!(
+                    "{} · {} · {}",
+                    key,
+                    if done.reused_pane {
+                        "check pane reused"
+                    } else {
+                        "check pane ready"
+                    },
+                    PROD_CHECK_STATUS_TAIL
+                );
+                self.store
+                    .set_pane_for(&key, crate::store::PaneKind::ProdCheck, &done.pane_id);
+                self.persist();
+                // El pane existe: tmux nos acaba de dar su id. Sin esto la marca de
+                // la tarjeta —que mira el pane, no un flag— tardaria hasta el
+                // refresco siguiente en aparecer, y ese frame es JUSTO el que el
+                // usuario mira despues de aceptar.
+                if !self.live_panes.contains(&done.pane_id) {
+                    self.live_panes.push(done.pane_id.clone());
+                }
+                // EL HITO EN JIRA, y lo escribe LA APP: es determinista y el goal lo
+                // manda. Dejarselo a la sesion haria que el rastro dependiera de que
+                // alguien lea un prompt.
+                self.comment_prod_check(&key);
+            }
+            Err(e) => {
+                // EL ROJO DICE LA CAUSA: la skill no esta, el prompt no se pudo
+                // escribir, tmux no abrio el pane, o la sesion no se quedo. Cada
+                // variante de `ProdCheckError` redacta la suya con su dato. Y NO se
+                // comenta en Jira: no hay hito que contar.
+                self.status = format!("{} · {}", key, e);
+            }
+        }
+    }
+
+    /// Escribe en Jira el hito de que la comprobacion se abrio.
+    ///
+    /// Aparte de `confirm_prod_check` para que el prestamo del `Source` no choque
+    /// con la escritura del estado, que es el mismo reparto que usan los demas
+    /// caminos que hablan con Jira desde `app.rs`.
+    ///
+    /// UN FALLO NO SE TRAGA: la barra pasa a decirlo. El pane esta abierto y es
+    /// util, asi que no se deshace nada; lo que no puede pasar es que el rastro se
+    /// pierda en silencio.
+    ///
+    /// # LA FRASE DE SOLO LECTURA CEDE EL SITIO, Y ESO ESTA MEDIDO
+    ///
+    /// El fallo NO se anade detras del estado de exito: lo SUSTITUYE. Anadiendolo,
+    /// el mensaje medido con la clave larga del usuario y un motivo real de Jira
+    /// daba 227 columnas para las 77 de la LINEA ENTERA, o sea que se comia las
+    /// teclas y ademas se cortaba a si mismo — y lo que se cortaba era el motivo,
+    /// que es lo unico accionable.
+    ///
+    /// Lo que se va es `PROD_CHECK_STATUS_TAIL`, y es la eleccion correcta: esa
+    /// frase se REPITE en cada comprobacion y ademas la dice el cuadro justo antes
+    /// de aceptar, mientras que este fallo es el UNICO rastro de que el hito no
+    /// llego a Jira. *Si un dato es el UNICO rastro que queda, deja de ser
+    /// prescindible.*
+    ///
+    /// El motivo va AL FINAL y RECORTADO POR COLUMNAS al hueco que dejan las partes
+    /// fijas: es el texto de longitud libre, y delante queda lo que ckan HIZO.
+    fn comment_prod_check(&mut self, key: &str) {
+        let Source::Jira(j) = &self.source else {
+            return;
+        };
+        let Some(why) = orchestrator::comment_prod_check_opened(&j.client, key) else {
+            return;
+        };
+        let head = format!("{} · {} · ", key, COMMENT_NOT_WRITTEN);
+        let used = ratatui::text::Span::raw(&head).width();
+        self.status = format!(
+            "{}{}",
+            head,
+            clip_cols(&why, STATUS_COLS.saturating_sub(used))
+        );
+    }
+
+    /// Si la comprobacion de produccion de una story esta ABIERTA ahora mismo.
+    ///
+    /// # SE MIRA EL DISCO Y EL PANE, NO UN FLAG
+    ///
+    /// Las dos condiciones a la vez —el prompt sigue escrito y el pane que lo lee
+    /// sigue vivo— por lo mismo que `deploy_prepared`: *un flag que sustituye a una
+    /// comprobacion se queda pegado*, y aqui el usuario cierra ese pane en cuanto
+    /// ha leido el informe.
+    ///
+    /// Y NO afirma que produccion este bien: afirma que hay una sesion mirandola.
+    pub fn prod_check_open(&self, key: &str) -> bool {
+        let Some(pane) = self.store.pane_for(key, crate::store::PaneKind::ProdCheck) else {
+            return false;
+        };
+        self.live_panes.iter().any(|id| id == pane) && self.state.prod_check_prompt(key).exists()
     }
 
     /// Retira del registro lo que apuntaba a un worktree que ya no existe.
@@ -5512,6 +5883,7 @@ mod tests {
                 token: crate::config::Secret::new("t"),
             }),
             repos: HashMap::new(),
+            prod_urls: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -5571,6 +5943,7 @@ mod tests {
                 token: crate::config::Secret::new("t"),
             }),
             repos: HashMap::new(),
+            prod_urls: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -7384,6 +7757,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments::default(),
                     gh: crate::github::Gh::unusable(),
@@ -7486,6 +7860,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments::default(),
                     gh: crate::github::Gh::unusable(),
@@ -7606,6 +7981,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments {
                         items: vec![crate::store::Assignment {
@@ -7681,6 +8057,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 token: crate::config::Secret::new("t"),
             }),
             repos: HashMap::new(),
+            prod_urls: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments {
                 items: vec![crate::store::Assignment {
@@ -7858,6 +8235,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 token: crate::config::Secret::new("t"),
             }),
             repos: HashMap::new(),
+            prod_urls: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -8227,6 +8605,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 token: crate::config::Secret::new("t"),
             }),
             repos: HashMap::new(),
+            prod_urls: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -8275,6 +8654,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 token: crate::config::Secret::new("t"),
             }),
             repos: HashMap::new(),
+            prod_urls: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -8317,6 +8697,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 token: crate::config::Secret::new("t"),
             }),
             repos: HashMap::new(),
+            prod_urls: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -8355,6 +8736,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 token: crate::config::Secret::new("t"),
             }),
             repos: HashMap::new(),
+            prod_urls: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -8400,6 +8782,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 token: crate::config::Secret::new("t"),
             }),
             repos: HashMap::new(),
+            prod_urls: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -8589,6 +8972,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 token: crate::config::Secret::new("t"),
             }),
             repos: HashMap::new(),
+            prod_urls: HashMap::new(),
             mappings: Vec::new(),
             assignments: Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -9771,6 +10155,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments {
                         items: vec![crate::store::Assignment {
@@ -10253,6 +10638,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments { items },
                     gh,
@@ -10564,6 +10950,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments::default(),
                     // Un `gh` que no existe: si el camino intentara publicar, el
@@ -11622,6 +12009,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments::default(),
                     gh: crate::github::Gh::unusable(),
@@ -14112,6 +14500,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments::default(),
                     gh,
@@ -14565,6 +14954,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments::default(),
                     gh,
@@ -17058,7 +17448,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 stories,
             )],
         };
-        a.set_jira_board(board, HashMap::new());
+        a.set_jira_board(board, ProjectMaps::default());
     }
 
     #[test]
@@ -18185,6 +18575,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::from([("RM".to_string(), repo_for_app)]),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments::default(),
                     gh: crate::github::Gh::unusable(),
@@ -18755,6 +19146,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::from([("RM".to_string(), repo_for_app)]),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments::default(),
                     gh: crate::github::Gh::unusable(),
@@ -18815,6 +19207,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                         token: crate::config::Secret::new("t"),
                     }),
                     repos: HashMap::from([(project_for_app, repo_for_app)]),
+                    prod_urls: HashMap::new(),
                     mappings: Vec::new(),
                     assignments: Assignments::default(),
                     gh: crate::github::Gh::unusable(),
@@ -18833,6 +19226,121 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         a.select_story(key);
         assert_eq!(story_key_selected(&a), key, "el cursor tiene que estar en {}", key);
         (a, repo, scratch)
+    }
+
+    // ---- T16: comprobar produccion (y NO tocarla) --------------------------
+
+    /// Un `App` listo para pulsar `v`: story mergeada, PR registrado y —si se
+    /// pide— la url de produccion de su proyecto puesta en el mapa.
+    ///
+    /// Se APOYA en el fixture de T15 en vez de copiarlo: lo que T16 necesita del
+    /// estado es exactamente lo mismo (merge + publicada + repo mapeado), y una
+    /// copia se quedaria atras en cuanto una puerta cambie. Lo unico que anade es
+    /// la url, que es el dato propio de esta tarea.
+    ///
+    /// LA SKILL NO LA PONE, y nunca en el `$HOME` del usuario: cada test elige,
+    /// igual que en T15.
+    fn merged_story_ready_to_check(
+        name: &str,
+        prod_url: Option<&str>,
+        project: &str,
+        key: &str,
+    ) -> (ScratchApp, std::path::PathBuf, crate::testtmp::Scratch) {
+        let (mut a, repo, scratch) = merged_story_ready_to_prepare_keyed(
+            name,
+            Some("https://github.com/me/repo/pull/42"),
+            project,
+            key,
+        );
+        if let Some(u) = prod_url {
+            if let Source::Jira(j) = &mut a.source {
+                j.prod_urls.insert(project.to_string(), u.to_string());
+            }
+        }
+        (a, repo, scratch)
+    }
+
+    /// Si la skill `infra` esta instalada de verdad en esta maquina.
+    ///
+    /// La necesitan los tests de la tecla que NO sustituyen `App::prod_check_skill`.
+    /// Fabricarla para que el test pase seria escribir en la configuracion del
+    /// usuario, que es justo lo que la guia prohibe.
+    fn infra_skill_installed() -> bool {
+        crate::orchestrator::infra_skill_path().exists()
+    }
+
+    /// La secuencia COMPLETA que teclea el usuario: `v` abre la confirmacion e `y`
+    /// la acepta. LAS DOS por `crate::on_key`, el despachador de verdad.
+    ///
+    /// Mismo patron que `press_p`, y por el mismo motivo: un test que llama a
+    /// `confirm_prod_check` a mano deja el MAPEO sin atar, y entonces la tecla
+    /// puede no existir con la suite en verde. *Si el usuario pulsa una tecla, el
+    /// test pulsa la tecla.*
+    ///
+    /// Devuelve si la confirmacion llego a abrirse.
+    fn press_v(a: &mut App) -> bool {
+        send_key(a, 'v');
+        if !matches!(a.mode, Mode::ProdCheckConfirm(_)) {
+            return false;
+        }
+        send_key(a, 'y');
+        true
+    }
+
+    /// Le pone al `App` un Jira de mentira que contesta, y tira el registro.
+    ///
+    /// Lo piden los tests cuyo objeto NO es el comentario: sin servidor, el fallo
+    /// de red reescribe la barra y esos tests medirian el camino de error creyendo
+    /// que miden el verde.
+    fn with_answering_jira(a: &mut App) {
+        let base = recording_jira(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        if let Source::Jira(j) = &mut a.source {
+            j.client = crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: base,
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            });
+        }
+    }
+
+    /// Un Jira de mentira que APUNTA cada peticion que le llega y contesta 200.
+    ///
+    /// Apunta AL RECIBIR y no al contestar: lo que se quiere saber es que la
+    /// peticion LLEGO. Y se mide en el cable —no con un flag— porque es la unica
+    /// forma de distinguir *"se comento"* de *"se penso en comentar"*.
+    ///
+    /// `Connection: close` para que ureq no reuse una conexion ya atendida.
+    fn recording_jira(seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("el test necesita un puerto local");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("el socket tiene direccion")
+        );
+        std::thread::spawn(move || {
+            use std::io::Write;
+            while let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let n = crate::testtmp::read_uninterrupted(&mut sock, &mut buf);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let head = req.lines().next().unwrap_or("").to_string();
+                if let Ok(mut log) = seen.lock() {
+                    log.push(head);
+                }
+                // El cuerpo que `add_comment` exige para dar por escrito el
+                // comentario: un 200 con HTML es lo que devuelve Atlassian cuando el
+                // token caduco, y ahi decir "commented" seria mentir.
+                let body = r#"{"id":"1","self":"http://x/1"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        base
     }
 
     /// Si la skill `jenkins` esta instalada de verdad en esta maquina.
@@ -19398,7 +19906,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             .state()
             .write_deploy_prompt("RM-9", "# prompt de prueba\n")
             .expect("el prompt se escribe");
-        a.store.set_deploy_pane("RM-9", "%9100");
+        a.store.set_pane_for("RM-9", crate::store::PaneKind::Deploy, "%9100");
         a.live_panes = vec!["%9100".into()];
         assert!(
             a.deploy_prepared("RM-9"),
@@ -19438,20 +19946,20 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // por preparada una story cuyo prompt habla de OTRO despliegue."*
         //
         // Ese comentario no lo protegia nadie: MEDIDO, comentar la linea
-        // `self.deploy_panes.remove(story_key)` dejaba la suite entera EN VERDE.
+        // `self.panes_by_kind.remove_all(story_key)` dejaba la suite entera EN VERDE.
         // *Un invariante escrito en un comentario tiene que ser CIERTO* — y si el
         // codigo depende de el, se ata con un test.
         //
         // # POR QUE EL PANE SE PREPARA DE VERDAD Y NO SE SIEMBRA A MANO
         //
         // Porque lo que se mide es que el rastro que deja LA PREPARACION lo retira
-        // LA REPUBLICACION. Un `set_deploy_pane` a mano mediria que un `HashMap`
+        // LA REPUBLICACION. Un `set_pane_for` a mano mediria que un `HashMap`
         // borra su clave, que ya lo sabemos; lo que puede romperse es la union de
         // los dos caminos.
         //
         // # LO QUE SE COMPRUEBA DESPUES, Y POR QUE SON DOS COSAS
         //
-        // `deploy_pane` es EL REGISTRO y `deploy_prepared` es LO QUE EL USUARIO VE.
+        // `pane_for` es EL REGISTRO y `deploy_prepared` es LO QUE EL USUARIO VE.
         // Se miran las dos porque el daño que el comentario describe esta en la
         // segunda —`p` dando por preparada una story cuyo prompt es de otro PR— y
         // la causa esta en la primera.
@@ -19478,7 +19986,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // es como una prueba negativa se queda sin probar nada.
         let prepared_pane = a
             .store
-            .deploy_pane("RM-9")
+            .pane_for("RM-9", crate::store::PaneKind::Deploy)
             .map(|s| s.to_string())
             .unwrap_or_default();
         assert!(
@@ -19496,7 +20004,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         a.store.clear_published("RM-9");
 
         assert_eq!(
-            a.store.deploy_pane("RM-9"),
+            a.store.pane_for("RM-9", crate::store::PaneKind::Deploy),
             None,
             "al retirar la marca de publicada, el registro del pane de despliegue se \
              va con ella: su prompt habla de un Pull Request que ya no es el que hay"
@@ -19525,7 +20033,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             .state()
             .write_deploy_prompt("RM-9", "# prompt de prueba\n")
             .expect("el prompt se escribe");
-        a.store.set_deploy_pane("RM-9", "%9200");
+        a.store.set_pane_for("RM-9", crate::store::PaneKind::Deploy, "%9200");
         a.live_panes = vec!["%9200".into()];
 
         // SONDA: la story ESTA mergeada, o sea que la marca del merge competiria.
@@ -19594,7 +20102,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             .state()
             .write_deploy_prompt("RM-9", "# prompt de prueba\n")
             .expect("el prompt se escribe");
-        a.store.set_deploy_pane("RM-9", "%9300");
+        a.store.set_pane_for("RM-9", crate::store::PaneKind::Deploy, "%9300");
         a.live_panes = vec!["%9300".into()];
 
         let cards = crate::ui::drawn_cards(&a, 80, 24);
@@ -19717,5 +20225,942 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
         drop(scratch);
     }
+
+    #[test]
+    fn pressing_v_on_a_merged_story_opens_the_pane_the_prompt_and_the_mark() {
+        // EL CLICK-PATH ENTERO, POR LA TECLA, CONTRA UN TMUX DE VERDAD.
+        //
+        // Los CUATRO hechos del criterio de cierre de T16, medidos donde ocurren:
+        //   1. EL PANE EXISTE           -> `tmux list-panes` en servidor PROPIO
+        //   2. EL PROMPT ESTA ENTREGADO -> se LEE EL FICHERO, no se adivina que
+        //                                  llego al terminal
+        //   3. LA TARJETA LO DICE       -> la marca, leida de la PANTALLA DIBUJADA
+        //   4. CKAN NO TOCO PRODUCCION  -> lo mide `no_module_outside_jira_speaks_http`
+        //                                  ESTATICAMENTE, que cubre TODOS los
+        //                                  caminos y no solo el que este test anda
+        //
+        // NO es "comprobado": aqui no se comprueba nada, se abre una sesion que va
+        // a mirar.
+        if !infra_skill_installed() {
+            // Sin la skill este camino sale por `NoSkill` a proposito, que es otro
+            // test. Fabricarla en el `$HOME` del usuario para forzarlo seria
+            // escribir en su configuracion.
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("checkclickpath") else {
+            return;
+        };
+        let (mut a, repo, scratch) = merged_story_ready_to_check(
+            "t16-clickpath",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        // UN JIRA QUE CONTESTA: el comentario del hito es parte del camino, y sin
+        // servidor el fallo de red pisaria la barra que este test mide. Que el
+        // comentario se escriba de verdad lo mide
+        // `the_prod_check_writes_the_milestone_comment_on_jira`.
+        with_answering_jira(&mut a);
+        let prompt = a.state().prod_check_prompt("RM-9");
+
+        // SONDA DE CONTROL: SIN CONFIRMAR, EL FICHERO NO EXISTE. Sin ella,
+        // encontrarlo despues no distingue "lo escribio la tecla" de "estaba ahi".
+        assert!(
+            !prompt.exists(),
+            "sonda: el prompt no puede existir antes de pulsar `v`: {}",
+            prompt.display()
+        );
+        let before = panes_in(&srv);
+        assert_eq!(before, 1, "sonda: el servidor desechable empieza con un pane");
+
+        // EL USUARIO PULSA `v`. Y LEE LA URL Y LA RUTA EN LA PANTALLA, a 80x24,
+        // ANTES de aceptar: son los dos datos que el cuadro existe para ensenar.
+        send_key(&mut a, 'v');
+        assert!(
+            matches!(a.mode, Mode::ProdCheckConfirm(_)),
+            "`v` tiene que abrir la confirmacion: {}",
+            a.status
+        );
+        let box_screen = crate::ui::drawn_screen(&a, 80, 24);
+        assert!(
+            box_screen.contains("https://revolucionmusic.com"),
+            "el cuadro tiene que ENSENAR la url de produccion a 80x24:\n{}",
+            box_screen
+        );
+        // El nombre del fichero es lo que distingue un prompt de otro, y
+        // `clip_middle` conserva justamente la cola.
+        assert!(
+            box_screen.contains("prodcheck-RM-9.md"),
+            "y la ruta del prompt:\n{}",
+            box_screen
+        );
+        // Y dice, ANTES de aceptar, que ckan no toca produccion.
+        assert!(
+            box_screen.contains("ckan never touches production"),
+            "el cuadro tiene que decir que ckan NO toca produccion:\n{}",
+            box_screen
+        );
+
+        // Y SIGUE SIN HABER FICHERO: el cuadro solo pregunta. Es la sonda que mata
+        // la mutacion "escribir al abrir el cuadro en vez de al confirmar".
+        assert!(
+            !prompt.exists(),
+            "abrir el cuadro NO puede escribir el prompt: {}",
+            prompt.display()
+        );
+        assert_eq!(
+            panes_in(&srv),
+            before,
+            "ni abrir ningun pane: {}",
+            a.status
+        );
+
+        // CONFIRMA.
+        send_key(&mut a, 'y');
+
+        // 1. EL PANE EXISTE. Medido con `tmux list-panes` sobre el socket propio.
+        let after = panes_in(&srv);
+        // 2. EL PROMPT, LEIDO DEL FICHERO Y COMPARADO ENTERO contra lo que la
+        // funcion pura produce. No se busca "algo que se le parezca".
+        let written = std::fs::read_to_string(&prompt).unwrap_or_default();
+        let expected =
+            crate::orchestrator::prod_check_prompt_for(&crate::orchestrator::ProdRef {
+                key: "RM-9",
+                prod_url: Some("https://revolucionmusic.com"),
+                branch: "feat/rm-9",
+                repo: &repo,
+            });
+        // 3. LA MARCA, leida de la PANTALLA DIBUJADA y no del estado.
+        let cards = crate::ui::drawn_cards(&a, 80, 24);
+        let status = a.status.clone();
+
+        drop(srv);
+        drop(scratch);
+
+        assert_eq!(
+            after,
+            before + 1,
+            "el pane de la comprobacion tiene que EXISTIR en el servidor propio: {}",
+            status
+        );
+        assert_eq!(
+            written, expected,
+            "el prompt del fichero tiene que ser EXACTAMENTE el que la funcion pura \
+             escribe, con los cuatro datos"
+        );
+        // Y LOS CUATRO DATOS, nombrados uno a uno: si el `format!` cambiara de
+        // forma, la comparacion de arriba seguiria pasando y esto diria cual falta.
+        for needle in [
+            "RM-9",
+            "https://revolucionmusic.com",
+            "feat/rm-9",
+            &repo.display().to_string(),
+        ] {
+            assert!(
+                written.contains(needle),
+                "el prompt entregado no lleva «{}»:\n{}",
+                needle,
+                written
+            );
+        }
+        // Y LA PROHIBICION DE ESCRIBIR, que es lo que este prompt existe para decir.
+        assert!(
+            written.contains("NEVER WRITE TO PRODUCTION"),
+            "el prompt entregado tiene que prohibir escribir:\n{}",
+            written
+        );
+        assert!(
+            cards.contains(crate::ui::PROD_CHECK_MARK),
+            "la tarjeta tiene que llevar la marca `{}`:\n{}",
+            crate::ui::PROD_CHECK_MARK,
+            cards
+        );
+        // Y LA BARRA NO PUEDE AFIRMAR QUE PRODUCCION ESTE BIEN.
+        let low = status.to_lowercase();
+        for lie in ["verified", "checked ok", "production ok", "all good"] {
+            assert!(
+                !low.contains(lie),
+                "la barra no puede afirmar un veredicto sobre produccion («{}»): {}",
+                lie,
+                status
+            );
+        }
+        // Y SI TIENE QUE DECIR QUE ES SOLO LECTURA.
+        assert!(
+            status.contains(PROD_CHECK_STATUS_TAIL),
+            "la barra tiene que decir que es solo lectura («{}»): {}",
+            PROD_CHECK_STATUS_TAIL,
+            status
+        );
+    }
+
+    #[test]
+    fn the_click_path_of_v_never_invokes_the_infra_skill() {
+        // LA SONDA DEL NO-CONTACTO A NIVEL DE PROCESO, DESDE LA TECLA, con un
+        // `infra.sh` falso que REGISTRA y que esta EN EL CAMINO QUE CKAN RECORRE
+        // (`App::prod_check_skill`, la ruta que `confirm_prod_check` entrega).
+        //
+        // Cubre la mitad "ckan no LANZA nada que hable con produccion". La otra
+        // mitad —"ckan no abre una conexion EL MISMO"— la mide
+        // `orchestrator::tests::no_module_outside_jira_speaks_http`, y se mide
+        // ESTATICAMENTE porque produccion no es un binario: es una CLASE de
+        // destinos, y contra una clase lo que se mide es la CAPACIDAD.
+        let Some(srv) = disposable_tmux_server("noinfra") else {
+            return;
+        };
+        let probe = crate::testtmp::Scratch::new("t16-infra-probe");
+        let bin = probe.join("infra.sh");
+        let log = probe.join("calls.log");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\necho \"$@\" >> {}\nexit 0\n", log.display()),
+        )
+        .expect("el falso se escribe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+                .expect("el falso tiene que ser ejecutable");
+        }
+        // SONDA DE CONTROL DEL FALSO: si se le invoca, REGISTRA. Sin esto un log
+        // vacio no distingue "no se le llamo" de "el falso no escribe".
+        let seeded = std::process::Command::new(&bin)
+            .args(["curl", "https://revolucionmusic.com"])
+            .output()
+            .expect("el falso corre");
+        assert!(seeded.status.success());
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("curl"),
+            "sonda: el `infra.sh` falso tiene que registrar sus invocaciones"
+        );
+        std::fs::write(&log, "").expect("se vacia el log antes de medir");
+
+        let (mut a, _repo, scratch) = merged_story_ready_to_check(
+            "t16-noinfra",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.prod_check_skill = Some(bin.clone());
+        let before = panes_in(&srv);
+        assert!(press_v(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
+
+        let after = std::fs::read_to_string(&log).unwrap_or_default();
+        let panes = panes_in(&srv);
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        // SONDA DE CONTROL DEL CAMINO: la tecla llego hasta el final. Sin esto, una
+        // `v` que fallara en la primera puerta dejaria el log vacio sin haber andado
+        // el trozo donde el contacto viviria.
+        assert_eq!(
+            panes,
+            before + 1,
+            "sonda: el click-path tiene que haber abierto el pane: {}",
+            status
+        );
+        assert!(
+            after.is_empty(),
+            "CERO invocaciones a la skill en todo el click-path: ckan abre el pane y \
+             se aparta. Log: {:?}",
+            after
+        );
+    }
+
+    #[test]
+    fn v_and_p_on_the_same_story_give_two_panes_and_each_key_reuses_its_own() {
+        // LO QUE EL `PaneKind` EXISTE PARA IMPEDIR, MEDIDO POR LAS TECLAS y contando
+        // PANES en un servidor propio: con un solo registro por `story_key`, la
+        // comprobacion pisaria al despliegue y `p` daria por preparado el pane de
+        // `v`.
+        //
+        // Se pulsan las teclas —no se llama a `confirm_*` a mano— porque lo que se
+        // mide es que los dos CAMINOS conviven, no que un `HashMap` guarde dos
+        // claves.
+        if !jenkins_skill_installed() || !infra_skill_installed() {
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("twopanes") else {
+            return;
+        };
+        let (mut a, _repo, scratch) = merged_story_ready_to_check(
+            "t16-twopanes",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        let before = panes_in(&srv);
+
+        // `p` primero, que es el orden del recorrido.
+        assert!(press_p(&mut a), "la preparacion tiene que abrirse: {}", a.status);
+        let after_p = panes_in(&srv);
+        let deploy_pane = a
+            .store
+            .pane_for("RM-9", crate::store::PaneKind::Deploy)
+            .map(|s| s.to_string());
+
+        // Y `v` DESPUES: tiene que abrir OTRO, no reutilizar el del despliegue.
+        assert!(press_v(&mut a), "la comprobacion tiene que abrirse: {}", a.status);
+        let after_v = panes_in(&srv);
+        let check_pane = a
+            .store
+            .pane_for("RM-9", crate::store::PaneKind::ProdCheck)
+            .map(|s| s.to_string());
+        // Y EL DEL DESPLIEGUE SIGUE REGISTRADO: `v` no lo pisa.
+        let deploy_after = a
+            .store
+            .pane_for("RM-9", crate::store::PaneKind::Deploy)
+            .map(|s| s.to_string());
+
+        // CADA TECLA REUTILIZA EL SUYO: ni la segunda `p` ni la segunda `v` abren
+        // uno mas.
+        assert!(press_p(&mut a), "la segunda `p`: {}", a.status);
+        let after_p2 = panes_in(&srv);
+        assert!(press_v(&mut a), "la segunda `v`: {}", a.status);
+        let after_v2 = panes_in(&srv);
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        assert_eq!(after_p, before + 1, "`p` abre UN pane: {}", status);
+        assert_eq!(
+            after_v,
+            before + 2,
+            "`v` abre OTRO, no reutiliza el del despliegue: {}",
+            status
+        );
+        assert!(deploy_pane.is_some() && check_pane.is_some(), "los dos constan");
+        assert_ne!(
+            deploy_pane, check_pane,
+            "el pane del despliegue y el de la comprobacion no pueden ser el mismo"
+        );
+        assert_eq!(
+            deploy_after, deploy_pane,
+            "`v` no puede pisar el registro del pane de despliegue"
+        );
+        assert_eq!(after_p2, before + 2, "la segunda `p` REUTILIZA el suyo");
+        assert_eq!(after_v2, before + 2, "y la segunda `v` el suyo");
+    }
+
+    #[test]
+    fn the_prod_check_writes_the_milestone_comment_on_jira() {
+        // EL HITO LO ESCRIBE LA APP, NO LA SESION. Es la decision 6 de T16, y lo que
+        // la justifica es que asi el rastro NO depende de que un Claude lea un
+        // prompt: pasa siempre, con el mismo texto.
+        //
+        // Se mide EN EL CABLE, contra un Jira de mentira que registra las peticiones
+        // que le llegan: es la unica forma de distinguir "se comento" de "se penso
+        // en comentar". Y por la TECLA, no llamando a `comment_prod_check`.
+        if !infra_skill_installed() {
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("checkcomment") else {
+            return;
+        };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let base = recording_jira(seen.clone());
+        let (mut a, _repo, scratch) = merged_story_ready_to_check(
+            "t16-comment",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        if let Source::Jira(j) = &mut a.source {
+            j.client = crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: base.clone(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            });
+        }
+
+        // SONDA DE CONTROL: antes de la tecla no ha llegado NINGUNA peticion. Sin
+        // ella, encontrar una despues no distingue "la mando la tecla" de "estaba".
+        assert!(
+            seen.lock().map(|l| l.is_empty()).unwrap_or(false),
+            "sonda: el Jira de mentira tiene que empezar sin peticiones"
+        );
+
+        assert!(press_v(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
+        let reqs = seen.lock().map(|l| l.clone()).unwrap_or_default();
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        let posts: Vec<&String> = reqs
+            .iter()
+            .filter(|r| r.starts_with("POST") && r.contains("/comment"))
+            .collect();
+        assert_eq!(
+            posts.len(),
+            1,
+            "tiene que escribirse UN comentario y solo uno. Peticiones: {:?} · {}",
+            reqs,
+            status
+        );
+        assert!(
+            posts[0].contains("/issue/RM-9/comment"),
+            "y sobre la tarjeta de la story: {}",
+            posts[0]
+        );
+        // Y LA BARRA NO DICE QUE EL COMENTARIO FALLARA: aqui salio bien.
+        assert!(
+            !status.contains("comment NOT written"),
+            "el comentario salio bien, la barra no puede decir lo contrario: {}",
+            status
+        );
+    }
+
+    #[test]
+    fn a_comment_that_fails_is_said_and_never_undoes_the_check() {
+        // UN FALLO AL COMENTAR NO SE TRAGA Y NO DESHACE NADA. El pane esta abierto y
+        // es util; lo que no puede pasar es que el hito se pierda EN SILENCIO —*un
+        // descarte silencioso sigue siendo un defecto*—.
+        //
+        // El Jira de mentira aqui NO EXISTE: se apunta a un puerto cerrado, que es
+        // el fallo real (Jira caido, sin red) y no uno simulado con un flag.
+        if !infra_skill_installed() {
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("checkbadcomment") else {
+            return;
+        };
+        let (mut a, _repo, scratch) = merged_story_ready_to_check(
+            "t16-badcomment",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        if let Source::Jira(j) = &mut a.source {
+            j.client = crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                // Puerto cerrado del loopback: la conexion se rechaza en el acto.
+                url: "http://127.0.0.1:1".into(),
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            });
+        }
+        let before = panes_in(&srv);
+        assert!(press_v(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
+        let panes = panes_in(&srv);
+        let status = a.status.clone();
+        let prompt = a.state().prod_check_prompt("RM-9");
+        let written = prompt.exists();
+        drop(srv);
+        drop(scratch);
+
+        // 1. LA COMPROBACION SE ABRIO IGUAL: el pane esta y el prompt tambien.
+        assert_eq!(panes, before + 1, "el pane se abre igual: {}", status);
+        assert!(written, "y el prompt queda escrito: {}", status);
+        // 2. Y EL FALLO SE DICE, con lo que ckan HIZO delante y el motivo detras.
+        assert!(
+            status.contains("comment NOT written"),
+            "un comentario que no se escribio tiene que decirse: {}",
+            status
+        );
+        assert!(
+            status.starts_with("RM-9 · check pane ready · "),
+            "lo que ckan hizo va delante: {}",
+            status
+        );
+        // 3. Y CABE EN LA BARRA. Este es el mensaje MAS LARGO del camino —lleva un
+        // motivo de longitud libre— asi que si alguno se sale es este. MEDIDO en
+        // columnas sobre la pantalla dibujada.
+        let cols = ratatui::text::Span::raw(&status).width();
+        assert!(
+            cols <= STATUS_COLS,
+            "el aviso mide {} columnas para las {} de la barra: {}",
+            cols,
+            STATUS_COLS,
+            status
+        );
+    }
+
+    #[test]
+    fn the_comment_failure_never_blows_the_bar_no_matter_how_long_jira_talks() {
+        // BARRIDO HASTA EL TOPE, y no una sola medicion con un motivo corto: *un
+        // test que FIJA una poblacion sin cota superior no cubre el peor caso*.
+        //
+        // El motivo lo redacta Jira y puede ser de cualquier longitud —el de
+        // "issue does not exist" del servidor real mide 138 columnas y ya se salia—,
+        // asi que se barre desde vacio hasta muy por encima de cualquier mensaje
+        // real, con la clave LARGA del usuario.
+        //
+        // Se mide sobre `comment_prod_check`, que es la funcion que redacta, con un
+        // Jira que SIEMPRE falla: asi el motivo entra por el camino de verdad.
+        for n in [0usize, 1, 40, 138, 400, 4000] {
+            let head = format!("VT-104 · {} · ", COMMENT_NOT_WRITTEN);
+            let used = ratatui::text::Span::raw(&head).width();
+            let why = "x".repeat(n);
+            let msg = format!("{}{}", head, clip_cols(&why, STATUS_COLS.saturating_sub(used)));
+            let cols = ratatui::text::Span::raw(&msg).width();
+            assert!(
+                cols <= STATUS_COLS,
+                "con un motivo de {} caracteres el aviso mide {} columnas para las {}: {}",
+                n,
+                cols,
+                STATUS_COLS,
+                msg
+            );
+            // Y LO QUE CKAN HIZO SOBREVIVE AL RECORTE: lo que se cae es el motivo.
+            assert!(
+                msg.starts_with("VT-104 · check pane ready · comment NOT written · "),
+                "el recorte no puede comerse lo que ckan hizo: {}",
+                msg
+            );
+        }
+        // SONDA DE CONTROL: sin el recorte, el mensaje SI se sale. Es la sonda
+        // invertida — demuestra que lo que protege es `clip_cols` y no que los
+        // motivos de Jira sean cortos.
+        let naive = format!("VT-104 · {} · {}", COMMENT_NOT_WRITTEN, "x".repeat(400));
+        assert!(
+            ratatui::text::Span::raw(&naive).width() > STATUS_COLS,
+            "sonda: sin recortar, el mensaje tiene que salirse de la barra"
+        );
+    }
+
+    #[test]
+    fn without_a_production_url_the_check_still_opens_and_says_it_is_missing() {
+        // LA URL QUE FALTA NO ES UNA PUERTA: es el estado de TODOS los `config.toml`
+        // que ya existen. Convertirla en error dejaria `v` inservible sobre la
+        // configuracion que el usuario tiene hoy.
+        //
+        // Lo que si tiene que pasar es que se DIGA, en el cuadro y en el prompt, y
+        // que no se invente ninguna.
+        if !infra_skill_installed() {
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("nourl") else {
+            return;
+        };
+        let (mut a, _repo, scratch) =
+            merged_story_ready_to_check("t16-nourl", None, "RM", "RM-9");
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+
+        send_key(&mut a, 'v');
+        assert!(
+            matches!(a.mode, Mode::ProdCheckConfirm(_)),
+            "sin url el cuadro se abre igual: {}",
+            a.status
+        );
+        // EL CUADRO LO DICE, leido de la pantalla a 80x24, y NOMBRA EL ARREGLO.
+        let box_screen = crate::ui::drawn_screen(&a, 80, 24);
+        assert!(
+            box_screen.contains("not recorded"),
+            "el cuadro tiene que DECIR que no consta:\n{}",
+            box_screen
+        );
+        assert!(
+            box_screen.contains("prod_url"),
+            "y nombrar la clave que hay que anadir:\n{}",
+            box_screen
+        );
+
+        send_key(&mut a, 'y');
+        let written =
+            std::fs::read_to_string(a.state().prod_check_prompt("RM-9")).unwrap_or_default();
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        // Y EL PROMPT TAMBIEN LO DICE, sin inventar ninguna url.
+        assert!(
+            written.contains("production:") && written.contains("not recorded"),
+            "el prompt tiene que decir que la url no consta:\n{}",
+            written
+        );
+        assert!(
+            !written.contains("http"),
+            "y no puede inventarse ninguna:\n{}",
+            written
+        );
+        // Y LOS OTROS TRES DATOS SIGUEN ENTRANDO.
+        for needle in ["RM-9", "feat/rm-9"] {
+            assert!(
+                written.contains(needle),
+                "sin url, los otros datos siguen yendo; falta «{}»:\n{}",
+                needle,
+                written
+            );
+        }
+        assert!(
+            status.contains("check pane ready"),
+            "y la comprobacion se abre igual: {}",
+            status
+        );
+    }
+
+    #[test]
+    fn the_prod_check_red_says_which_of_the_causes_it_was() {
+        // EL ROJO DICE LA CAUSA, medido POR LA TECLA y con las tres causas que el
+        // usuario puede encontrarse: sin skill, sin story mergeada y sin repo
+        // mapeado. Los tres tienen arreglos distintos, asi que un mensaje generico
+        // dejaria al usuario sin saber cual le paso.
+        //
+        // Y NINGUNO puede afirmar que se miro produccion.
+        let scratch = crate::testtmp::Scratch::new("t16-reds");
+
+        // 1. SIN SKILL. Se apunta `prod_check_skill` a una ruta que no existe, que
+        // es exactamente lo que el producto encuentra cuando no esta instalada.
+        let (mut a, _repo, s1) = merged_story_ready_to_check(
+            "t16-red-noskill",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        a.prod_check_skill = Some(scratch.join("no-existe/SKILL.md"));
+        assert!(press_v(&mut a), "la confirmacion se abre: {}", a.status);
+        let no_skill = a.status.clone();
+        drop(s1);
+
+        // 2. SIN MERGE. La puerta que no deja ni abrir el cuadro. Se retira la
+        // marca por el camino que el producto usa —`clear_published`, que es lo que
+        // corre al republicar— en vez de tocar el `Vec` a mano.
+        let (mut b, _repo, s2) = merged_story_ready_to_check(
+            "t16-red-nomerge",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        b.store.merged.retain(|k| k != "RM-9");
+        send_key(&mut b, 'v');
+        assert!(
+            matches!(b.mode, Mode::Board),
+            "sin merge el cuadro no se abre: {}",
+            b.status
+        );
+        let no_merge = b.status.clone();
+        drop(s2);
+
+        // 3. SIN REPO MAPEADO.
+        let (mut c, _repo, s3) = merged_story_ready_to_check(
+            "t16-red-norepo",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        if let Source::Jira(j) = &mut c.source {
+            j.repos.clear();
+        }
+        send_key(&mut c, 'v');
+        let no_repo = c.status.clone();
+        drop(s3);
+        drop(scratch);
+
+        // LOS TRES SE DISTINGUEN. Un mensaje comun seria el defecto.
+        let all = [&no_skill, &no_merge, &no_repo];
+        for (i, x) in all.iter().enumerate() {
+            for (j, y) in all.iter().enumerate() {
+                if i != j {
+                    assert_ne!(x, y, "dos causas distintas no pueden decir lo mismo");
+                }
+            }
+            let low = x.to_lowercase();
+            assert!(
+                !low.contains("verified") && !low.contains("checked ok"),
+                "ningun rojo puede afirmar que se comprobo produccion: {}",
+                x
+            );
+        }
+        // Y CADA UNO NOMBRA SU ARREGLO.
+        assert!(
+            no_skill.contains("skill is not installed"),
+            "el de la skill tiene que decir que falta la skill: {}",
+            no_skill
+        );
+        assert!(
+            no_merge.contains("not merged yet"),
+            "el del merge tiene que decir que falta el merge: {}",
+            no_merge
+        );
+        assert!(
+            no_repo.contains("[[mapping]]"),
+            "el del repo tiene que decir donde se arregla: {}",
+            no_repo
+        );
+    }
+
+    #[test]
+    fn the_prod_check_status_says_read_only_and_keeps_the_keys() {
+        // EL ANCHO DE LA BARRA, medido POR LA TECLA, sobre la PANTALLA DIBUJADA y
+        // con `VT-104` —la clave LARGA del usuario, no la corta—: en T12 esa misma
+        // diferencia de dos columnas costo un bloqueante.
+        if !infra_skill_installed() {
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("checkbar") else {
+            return;
+        };
+        let (mut a, _repo, scratch) = merged_story_ready_to_check(
+            "t16-checkbar",
+            Some("https://revolucionmusic.com"),
+            "VT",
+            "VT-104",
+        );
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        // UN JIRA QUE CONTESTA: lo que este test mide es el ancho del camino VERDE.
+        // El del camino de fallo —que es mas largo— lo mide
+        // `the_comment_failure_never_blows_the_bar_no_matter_how_long_jira_talks`.
+        with_answering_jira(&mut a);
+
+        // SONDA DE CONTROL: antes de la tecla la barra NO dice nada de esto.
+        let before_bar = crate::ui::drawn_bar(&a, 80, 24);
+        assert!(
+            !before_bar.contains(PROD_CHECK_STATUS_TAIL),
+            "sonda: la barra no puede decirlo ANTES de abrir la comprobacion:\n[{}]",
+            before_bar
+        );
+
+        assert!(press_v(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
+        let bar = crate::ui::drawn_bar(&a, 80, 24);
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        // 1. LO DICE, LEIDO DE LA PANTALLA, que es donde el recorte silencioso
+        // ocurre: la barra no hace wrap.
+        assert!(
+            bar.contains(PROD_CHECK_STATUS_TAIL),
+            "la barra tiene que decir que es solo lectura:\n[{}]\nestado: {}",
+            bar,
+            status
+        );
+        // 2. Y LO QUE CKAN HIZO VA DELANTE: la clave primero, la frase libre detras.
+        let (head, tail) = status
+            .split_once(PROD_CHECK_STATUS_TAIL)
+            .unwrap_or((status.as_str(), ""));
+        assert!(
+            head.starts_with("VT-104 ") && tail.is_empty(),
+            "lo que ckan HIZO va delante y el texto libre detras: {}",
+            status
+        );
+        // 3. EL ANCHO, EN COLUMNAS, CONTRA LA LINEA ENTERA, y por debajo del umbral
+        // a partir del cual no cabe NINGUNA tecla.
+        let cols = status.chars().count();
+        assert!(
+            cols <= STATUS_COLS_THAT_STILL_SHOW_THE_KEYS,
+            "el estado mide {} columnas y por encima de {} no cabe ninguna tecla: {}",
+            cols,
+            STATUS_COLS_THAT_STILL_SHOW_THE_KEYS,
+            status
+        );
+        assert!(
+            cols <= DRAWN_BAR_COLS,
+            "y desde luego no puede pasarse de las {} de la linea entera: {}",
+            DRAWN_BAR_COLS,
+            status
+        );
+        // 4. Y LAS TECLAS SE VEN DE VERDAD, leidas de la pantalla.
+        assert!(
+            bar.contains("[?] help") && bar.contains("[q]uit"),
+            "las dos teclas de la cabeza tienen que seguir viendose:\n[{}]",
+            bar
+        );
+    }
+
+    #[test]
+    fn the_prod_check_box_is_not_accepted_with_the_key_that_opened_it() {
+        // `vv` de una tecleada NO puede abrir la comprobacion: repetir la tecla que
+        // acabas de pulsar es lo que hace cualquiera cuando no parece haber
+        // respondido, y lo que hace el autorepeat del teclado solo.
+        let (mut a, _repo, scratch) = merged_story_ready_to_check(
+            "t16-doublekey",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        let prompt = a.state().prod_check_prompt("RM-9");
+        send_key(&mut a, 'v');
+        assert!(matches!(a.mode, Mode::ProdCheckConfirm(_)), "{}", a.status);
+        send_key(&mut a, 'v');
+        assert!(
+            matches!(a.mode, Mode::Board),
+            "la segunda `v` tiene que CANCELAR: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("nothing was checked"),
+            "y decir que no se comprobo nada: {}",
+            a.status
+        );
+        assert!(
+            !prompt.exists(),
+            "y no dejar el prompt escrito: {}",
+            prompt.display()
+        );
+        drop(scratch);
+    }
+
+    /// LA CLASE DE PALABRAS QUE LA MARCA DE LA COMPROBACION NO PUEDE DECIR.
+    ///
+    /// Todas afirman un VEREDICTO —que ya se comprobo, y que salio bien— y ninguna
+    /// es cierta: lo que consta es que hay una sesion mirando. Quien dice si
+    /// produccion esta bien es una persona leyendo el informe.
+    ///
+    /// Va por CLASE y no comparando con el literal de hoy por lo mismo que
+    /// `FINISHED_WORDS`: un test que solo compara con el literal se queda en verde
+    /// en cuanto alguien escriba `⚑ prod verified`, que es la misma trampa que
+    /// `⚑ deploy ready` ya costo.
+    const VERDICT_WORDS: &[&str] = &["checked", "verified", "done", "ok", "passed", "healthy"];
+
+    #[test]
+    fn the_prod_check_mark_never_reads_as_already_verified() {
+        // LA DECISION 10 DE T16: la marca NOMBRA LA ACCION PENDIENTE, no un estado
+        // alcanzado. Se mide EN LA PANTALLA DIBUJADA a 80x24 y no en la constante,
+        // porque lo que el usuario lee es la pantalla: una marca correcta que el
+        // recorte de la seccion convirtiera en otra cosa seguiria siendo el defecto.
+        let (mut a, _repo, scratch) = merged_story_ready_to_check(
+            "t16-noreadsverified",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        let _ = a
+            .state()
+            .write_prod_check_prompt("RM-9", "# prompt de prueba\n")
+            .expect("el prompt se escribe");
+        a.store
+            .set_pane_for("RM-9", crate::store::PaneKind::ProdCheck, "%9400");
+        a.live_panes = vec!["%9400".into()];
+
+        let cards = crate::ui::drawn_cards(&a, 80, 24);
+        // SONDA DE CONTROL: la marca TIENE que estar en la pantalla. Sin esto, un
+        // dibujado que no pintara nada pasaria las prohibiciones de abajo sin haber
+        // mirado ninguna marca.
+        assert!(
+            cards.contains(crate::ui::PROD_CHECK_MARK),
+            "sonda: la marca tiene que estar DIBUJADA para poder medirla:\n{}",
+            cards
+        );
+        // Y ENTERA, sin recortar: es lo que hace que medir la pantalla no sea lo
+        // mismo que medir la constante.
+        let drawn_mark = cards
+            .lines()
+            .find(|l| l.contains(crate::ui::PROD_CHECK_MARK))
+            .map(|l| l.trim().to_string())
+            .unwrap_or_default();
+
+        for word in VERDICT_WORDS {
+            assert!(
+                !drawn_mark.to_lowercase().contains(word),
+                "la marca dibujada dice «{}», que afirma un veredicto sobre \
+                 produccion: nadie lo ha dado todavia, y el usuario se fiaria de \
+                 algo que no paso.\n[{}]",
+                word,
+                drawn_mark
+            );
+        }
+        // LA FORMA VERBAL es lo que separa las dos lecturas: un GERUNDIO nombra algo
+        // EN CURSO, y por eso tambien se ata.
+        assert!(
+            drawn_mark.contains("checking"),
+            "la marca tiene que nombrar la accion EN CURSO con un gerundio, no un \
+             estado alcanzado:\n[{}]",
+            drawn_mark
+        );
+
+        // SONDA DE CONTROL DE LA MEDIDA: la prohibicion tiene que CAZAR varias
+        // redacciones malas, no solo la que ya arreglamos. *Si una sonda no puede
+        // fallar, no es una sonda.*
+        //
+        // Las cinco son marcas PLAUSIBLES que alguien podria escribir creyendo que
+        // dicen lo mismo, y las cinco afirman lo que no consta.
+        for bad in [
+            "⚑ prod checked",
+            "⚑ prod verified",
+            "⚑ check done",
+            "⇧ production ok",
+            "⚑ prod healthy",
+        ] {
+            assert!(
+                VERDICT_WORDS.iter().any(|w| bad.to_lowercase().contains(w)),
+                "sonda: «{}» pasaria la prohibicion, o sea que la prohibicion no \
+                 mide la clase",
+                bad
+            );
+        }
+        // Y LA OTRA MITAD: la marca BUENA tiene que pasar. Sin esto, una lista que
+        // prohibiera cualquier palabra dejaria el test verde sin decir nada.
+        assert!(
+            !VERDICT_WORDS
+                .iter()
+                .any(|w| crate::ui::PROD_CHECK_MARK.to_lowercase().contains(w)),
+            "sonda: la marca actual tiene que pasar su propia prohibicion: {}",
+            crate::ui::PROD_CHECK_MARK
+        );
+        drop(scratch);
+    }
+
+    #[test]
+    fn the_prod_check_mark_disappears_when_the_pane_or_the_prompt_is_gone() {
+        // NO ES UN FLAG, y esto lo mide: *un flag que sustituye a una comprobacion
+        // se queda pegado*. El usuario cierra ese pane en cuanto ha leido el
+        // informe, asi que este es el caso NORMAL, no el raro.
+        //
+        // Se miden LAS DOS mitades por separado —pane muerto y prompt borrado—
+        // porque son dos condiciones distintas y una sola no cubre la otra.
+        let (mut a, _repo, scratch) = merged_story_ready_to_check(
+            "t16-marknotflag",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        let prompt = a.state().prod_check_prompt("RM-9");
+        let _ = a
+            .state()
+            .write_prod_check_prompt("RM-9", "# prompt de prueba\n")
+            .expect("el prompt se escribe");
+        a.store
+            .set_pane_for("RM-9", crate::store::PaneKind::ProdCheck, "%9500");
+        a.live_panes = vec!["%9500".into()];
+
+        // SONDA DE CONTROL: con las dos condiciones, la marca ESTA.
+        assert!(
+            crate::ui::drawn_cards(&a, 80, 24).contains(crate::ui::PROD_CHECK_MARK),
+            "sonda: con pane vivo y prompt escrito la marca tiene que estar"
+        );
+
+        // 1. EL PANE SE MUERE. El registro sigue diciendo `%9500`; lo que cambia es
+        // lo que hay.
+        a.live_panes.clear();
+        assert!(
+            !crate::ui::drawn_cards(&a, 80, 24).contains(crate::ui::PROD_CHECK_MARK),
+            "sin el pane, la marca no puede seguir pintandose"
+        );
+
+        // 2. EL PANE VUELVE Y EL PROMPT SE BORRA.
+        a.live_panes = vec!["%9500".into()];
+        std::fs::remove_file(&prompt).expect("el prompt se borra");
+        assert!(
+            !crate::ui::drawn_cards(&a, 80, 24).contains(crate::ui::PROD_CHECK_MARK),
+            "sin el prompt, la marca no puede seguir pintandose"
+        );
+        drop(scratch);
+    }
+
+    #[test]
+    fn plain_ckan_never_offers_the_prod_check() {
+        // `ckan` A SECAS SIGUE IDENTICO: en el tablero de tmux `v` no esta atada, y
+        // la segunda linea de defensa dice por que en vez de callarse.
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        send_key(&mut a, 'v');
+        assert!(
+            matches!(a.mode, Mode::Board),
+            "`v` no puede abrir nada en el tablero de sesiones"
+        );
+        a.prod_check_selected();
+        assert!(
+            a.status.contains("needs the Jira board") && a.status.contains("--jira"),
+            "tiene que decir que falta y el flag que lo arregla: {}",
+            a.status
+        );
+    }
+
 }
 

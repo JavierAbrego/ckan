@@ -1,6 +1,6 @@
 //! Dibujado del tablero.
 
-use crate::app::{App, Cleanup, Col, Merge, Mode, Prepare, Source, Start, StoryPane};
+use crate::app::{App, Cleanup, Col, Merge, Mode, Prepare, ProdCheck, Source, Start, StoryPane};
 use crate::store::{fmt_dur, now, N_LANES};
 use crate::tmux::State;
 use ratatui::prelude::*;
@@ -264,6 +264,44 @@ pub(crate) const MERGE_UNCONFIRMED_MARK: &str = "⚑ merge unconfirmed";
 /// texto cambiara aqui.
 pub(crate) const DEPLOY_READY_MARK: &str = "⚑ ready to deploy";
 
+/// Marca de una story con la comprobacion de produccion ABIERTA y esperando al
+/// usuario.
+///
+/// FAMILIA `⚑` y no `⇧`, como las demas que piden accion: lo que espera es que el
+/// usuario entre en el pane y LEA lo que la sesion reporta. `⇧` es para lo que
+/// informa de un desenlace y no pide nada, y aqui todavia no hay desenlace.
+///
+/// # NOMBRA LA ACCION PENDIENTE, NO UN ESTADO ALCANZADO
+///
+/// Y esto es LA decision de la marca. Lo que consta es que hay un prompt escrito y
+/// una sesion mirando produccion; NO consta que produccion este bien, ni que nadie
+/// haya terminado de mirar. Por eso NO dice `checked`, `verified`, `done` ni `ok`:
+/// las cuatro se leen como *"ya se comprobo y estaba correcto"*, que es
+/// exactamente la clase de afirmacion que el usuario ya rechazo una vez —*"si veo
+/// una marca que parece «desplegado» y no lo esta, me fio de algo que no paso"*—.
+///
+/// `checking prod` es un GERUNDIO: nombra algo EN CURSO, que es lo unico cierto.
+/// La prohibicion se mide POR CLASE en
+/// `the_prod_check_mark_never_reads_as_already_verified`, que prohibe la familia
+/// de palabras en vez de comparar con el literal nuevo: *un test que solo compara
+/// con el literal no impide que el siguiente lo vuelva a romper*.
+///
+/// # LO QUE HAY DETRAS NO ES UN FLAG
+///
+/// La pinta `App::prod_check_open`, que MIRA el disco (el prompt sigue escrito) y
+/// el pane (sigue vivo). Un `bool` guardado se quedaria pegado en cuanto el
+/// usuario cerrara el pane, que es como termina este flujo.
+///
+/// MEDIDO EN LA PANTALLA DIBUJADA a 80x24: 15 columnas, 17 con el `⟳ ` de
+/// continuous delante. No cambia el peor caso, que sigue siendo
+/// `⚑ merge unconfirmed` con 19 (21 con el `⟳ `). Se mide con las demas en
+/// `every_review_mark_fits_the_narrowest_section`.
+///
+/// Es `pub(crate)` por lo mismo que las otras: la prueba que la mide EN LA PANTALLA
+/// vive en `app.rs`, que es el unico sitio con el montaje capaz de llevar una story
+/// hasta aqui. Un literal copiado alli seguiria en verde si el texto cambiara.
+pub(crate) const PROD_CHECK_MARK: &str = "⚑ checking prod";
+
 /// Ancho de la seccion mas estrecha que llega a dibujarse, en columnas.
 ///
 /// A 80x24, que es el minimo que soportamos y el tamano tipico de un pane de
@@ -398,6 +436,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::MergeConfirm(m) => draw_merge_confirm(f, area, m),
         Mode::CleanupConfirm(c) => draw_cleanup_confirm(f, area, c),
         Mode::PrepareConfirm(p) => draw_prepare_confirm(f, area, p),
+        Mode::ProdCheckConfirm(c) => draw_prod_check_confirm(f, area, c),
         Mode::Help => draw_help(f, area, app),
         Mode::Board => {}
     }
@@ -1204,6 +1243,32 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
         ));
         return out;
     }
+    // LA COMPROBACION DE PRODUCCION GANA AL DESPLIEGUE PREPARADO, por lo mismo que
+    // aquel gana al merge: es un paso MAS ADELANTE en el mismo recorrido. El
+    // recorrido es preparar -> desplegar -> comprobar, asi que una story con la
+    // comprobacion abierta ya paso por la preparacion, y `⚑ ready to deploy`
+    // esconderia lo que esta pasando AHORA.
+    //
+    // Los dos panes viven a la vez —por eso el registro los separa con
+    // `store::PaneKind`— asi que este orden no es teorico: es el caso normal.
+    //
+    // Y por eso es `⚑` y no `⇧`: lo que espera es que el usuario lea el informe.
+    // La frase es un GERUNDIO —algo EN CURSO— y no "checked" ni "verified", que se
+    // leerian como "ya se comprobo y estaba bien". Ver `PROD_CHECK_MARK`.
+    //
+    // Sigue perdiendo contra el bloqueo de la sesion, igual que todas: eso es lo
+    // que esta parado AHORA.
+    //
+    // SE DECIDE MIRANDO EL DISCO Y EL PANE (`App::prod_check_open`), no un flag.
+    if app.prod_check_open(key) {
+        out.push(Span::styled(
+            PROD_CHECK_MARK,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        return out;
+    }
     // EL DESPLIEGUE PREPARADO GANA AL MERGE, y es la unica marca que lo hace.
     //
     // El motivo es el mismo por el que el merge gana a las cuatro de review: es un
@@ -1526,14 +1591,18 @@ const TMUX_BOARD_KEYS: &str = concat!(
 /// —solo despues de mergear—, asi que es la que puede cederle el sitio a las
 /// demas cuando el estado se come el presupuesto.
 ///
-/// `p` va JUSTO ANTES que `w` y no entre las frecuentes: como `w`, solo tiene
-/// sentido despues de mergear, asi que es de las primeras que pueden cederle el
-/// sitio. Y como todas las que la barra descarta, esta documentada en la ayuda —lo
-/// ata `every_key_the_bars_drop_is_in_the_help`—: la barra RECUERDA y la ayuda
-/// REFERENCIA.
+/// `p` y `v` van JUSTO ANTES que `w` y no entre las frecuentes: como `w`, solo
+/// tienen sentido despues de mergear, asi que son de las primeras que pueden
+/// cederle el sitio. Y como todas las que la barra descarta, estan documentadas en
+/// la ayuda —lo ata `every_key_the_bars_drop_is_in_the_help`—: la barra RECUERDA y
+/// la ayuda REFERENCIA.
+///
+/// `v` va DETRAS de `p` porque es el paso siguiente del recorrido: se prepara el
+/// despliegue, se despliega, y despues se comprueba. El orden de la barra sigue el
+/// orden en que el usuario los necesita.
 const JIRA_BOARD_KEYS: &str = concat!(
     "[?] help  [q]uit  ",
-    "[←→↑↓] nav  [s]tart  [m]erge  [c]ont  [r]eload  [p]repare  [w]orktree"
+    "[←→↑↓] nav  [s]tart  [m]erge  [c]ont  [r]eload  [p]repare  [v]erify  [w]orktree"
 );
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
@@ -1578,6 +1647,9 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         // literales iguales escritos aparte, cambiar la tecla en un sitio dejaba al
         // otro anunciando la vieja.
         (Mode::PrepareConfirm(_), _) => PREPARE_CONFIRM_KEYS,
+        // LA CONFIRMACION DE LA COMPROBACION, por lo mismo que las otras tres y con
+        // LA MISMA CONSTANTE que pinta el cuadro.
+        (Mode::ProdCheckConfirm(_), _) => PROD_CHECK_CONFIRM_KEYS,
         _ => "[esc] cancel",
     };
     let line = Line::from(vec![
@@ -1607,6 +1679,7 @@ const JIRA_HELP: &str = "\
    s           start the selected story
    m           merge its pull request (asks first)
    p           prepare its deployment once merged (asks first)
+   v           check it in production, read only (asks first)
    w           remove its worktree once merged (asks first)
    c           keep its session going (continuous mode)
    r           reload the stories from Jira
@@ -1957,6 +2030,59 @@ const JIRA_HELP: &str = "\
    p on a story that is not merged offers nothing and says
    so. Pressing it twice reuses the same pane and rewrites
    the same file: no second session, no second prompt.
+
+ CHECKING PRODUCTION
+   v opens a READ ONLY check of a merged story in
+   production. It is the last step of the trip: start,
+   publish, review, merge, clean up, prepare the deploy,
+   deploy it yourself — and then look.
+
+   CKAN NEVER TOUCHES PRODUCTION. Not one request, not even
+   to look. It writes a prompt file, opens a tmux pane and
+   writes one comment on the Jira card. That is the whole
+   list. The only thing ckan talks to over the network in
+   this flow is Jira, the same as everywhere else.
+
+   The session in that pane is the one that looks, and its
+   prompt tells it in the first line to read and never
+   write: no POST, no login with real credentials, no form,
+   no command that changes data, no deploy, no rollback.
+
+   Read that distinction once, because it matters: ckan not
+   touching production is STRUCTURAL — there is no code in
+   it that could. The session obeying the read-only rule is
+   an INSTRUCTION to a Claude, which is a much weaker thing.
+   ckan does not promise the second one.
+
+   WHERE PRODUCTION IS comes from prod_url in that project's
+   [[mapping]] block, next to jira_project and repo. It is
+   OPTIONAL and no existing config has it, so if it is
+   missing the box and the prompt both SAY SO and name the
+   key to add — neither invents one. A guessed URL would
+   send the session to look at somebody else's site and call
+   your production fine.
+
+   The box shows what you are about to open: where
+   production is, which branch got deployed, the repo, and
+   the path of the prompt on its own line. Only y opens it.
+
+   The card then reads ⚑ checking prod, a gerund on purpose:
+   it means a session is looking RIGHT NOW, not that
+   anything was verified or found correct. Nobody has said
+   that yet — you say it, after reading what the session
+   reports. Like the deploy mark it is not a stored flag:
+   ckan looks at the disk and at the pane every time it
+   draws.
+
+   v and p do not share a pane. Preparing the deploy and
+   checking production on the same story give you two
+   separate sessions, and pressing each key again reuses its
+   own — the check never overwrites the deployment sitting
+   next to it.
+
+   ONE COMMENT is written on the Jira card saying the check
+   was opened, so the trail does not depend on anyone
+   reading a prompt. It says opened, not passed.
 
  CLEANING UP
    w removes the worktree of the selected story and its
@@ -3399,6 +3525,187 @@ fn draw_prepare_confirm(f: &mut Frame, area: Rect, p: &Prepare) {
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
+/// LAS TECLAS DEL CUADRO DE LA COMPROBACION, en UN solo sitio.
+///
+/// Mismo patron que `PREPARE_CONFIRM_KEYS` y por la misma razon: lo pintan el pie
+/// del cuadro y la barra de estado, y dos literales iguales escritos aparte dejan
+/// expresable que uno anuncie una tecla y el otro otra.
+///
+/// Dice `y` porque `y` es lo que acepta `main.rs`, y NO la `v` que abrio el cuadro.
+///
+/// Y dice `check`, no `verify` ni `test`: la tecla que se nombra tiene que decir
+/// lo que hace de verdad, y lo que hace es abrir una sesion que MIRA.
+pub(crate) const PROD_CHECK_CONFIRM_KEYS: &str = "[y] check · any other key cancels";
+
+/// Lo que dice el cuadro de la comprobacion justo antes de aceptar.
+///
+/// # DICE LAS DOS COSAS, Y LA SEGUNDA ES LA QUE NADIE MAS DICE
+///
+/// Que ckan NO toca produccion —ni para mirar—, y que quien la mira es la sesion
+/// del pane, en solo lectura. La primera es la propiedad del producto; la segunda
+/// le dice al usuario QUE va a pasar en ese pane.
+///
+/// # Y NO PROMETE QUE LA SESION OBEDEZCA
+///
+/// Deliberadamente: el solo-lectura de CKAN es estructural —no hay una sola
+/// llamada de red hacia produccion en todo el camino, y `jira.rs` es el unico
+/// modulo con HTTP— mientras que el de la SESION depende de que un Claude cumpla
+/// una instruccion. Escribir aqui "nothing will be written" seria prometer lo
+/// segundo, que es *prometer que se cubre*. Por eso el sujeto de la frase es ckan.
+///
+/// MEDIDO EN LA PANTALLA DIBUJADA a 80x24: 58 columnas para las 60 del interior.
+/// Lo ata `the_prod_check_box_says_ckan_never_touches_production`.
+const PROD_CHECK_CLOSING: &str = "ckan never touches production. That pane only reads.";
+
+/// Lo que la fila de la url dice cuando no consta.
+///
+/// Una frase, no un hueco: un dato que falta se DICE. Y NOMBRA EL ARREGLO —la
+/// clave y el bloque del `config.toml`— porque el usuario esta a un `y` de abrir
+/// una sesion que no va a saber donde mirar, y aqui es donde puede evitarlo.
+///
+/// No se inventa ninguna: componerla desde el nombre del proyecto daria una url
+/// plausible y equivocada, y la sesion daria por buena la produccion de otro. Es
+/// la misma decision que `PREPARE_NO_URL` y que `orchestrator::NO_PROD_URL`; el
+/// texto es mas corto que el del prompt porque la fila tiene etiqueta y menos
+/// presupuesto.
+///
+/// MEDIDO: 44 columnas, para las 47 que deja la etiqueta a 80x24.
+const PROD_CHECK_NO_URL: &str = "not recorded — add prod_url to [[mapping]]";
+
+/// Confirmacion antes de abrir la COMPROBACION DE PRODUCCION de una story.
+///
+/// # QUE SE ACEPTA AQUI, Y QUE NO
+///
+/// Se acepta escribir un fichero, abrir un pane y comentar el hito en Jira. **NO
+/// se acepta que ckan hable con produccion**: no lo hace por ningun camino, y
+/// `PROD_CHECK_CLOSING` lo dice ANTES de aceptar.
+///
+/// # LA URL DE PRODUCCION VA ARRIBA DEL TODO
+///
+/// Porque es el dato que decide si lo que la sesion reporte SIRVE: apuntando al
+/// sitio equivocado, un informe impecable no dice nada de la produccion del
+/// usuario. Va antes que la rama y que el repo por eso.
+///
+/// Y RECORTADA POR EL MEDIO (`clip_middle`), como la url del Pull Request en el
+/// cuadro de `p`: lo que distingue dos entornos suele estar AL FINAL
+/// (`…/staging` contra `…/prod`), asi que un recorte por la cola dibujaria dos
+/// urls identicas.
+///
+/// # LA RUTA DEL PROMPT, EN SU PROPIA FILA
+///
+/// Mismo patron que en los cuadros de `w` y `p`, por lo mismo: es donde va a
+/// quedar escrito lo que la sesion hara, y su unica via de entrada si el pane no
+/// llega a abrirse. Se le da el ancho ENTERO del interior y se recorta por el
+/// medio, que es donde vive lo que distingue un prompt de otro.
+fn draw_prod_check_confirm(f: &mut Frame, area: Rect, c: &ProdCheck) {
+    let a = centered(area, 78, PROD_CHECK_CONFIRM_HEIGHT);
+    f.render_widget(Clear, a);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        // AMARILLO como el de `p` y no rojo: no destruye nada. Es la familia de
+        // color de la marca `⚑` que esto acaba poniendo en la tarjeta.
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(Span::styled(
+            // "Check … in production", y READ ONLY en el titulo: es lo primero que
+            // se lee, y aqui la propiedad que define la accion es que solo mira.
+            format!(" Check {} in production? (read only) ", c.story_key),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            format!(" {} ", PROD_CHECK_CONFIRM_KEYS),
+            Style::default().fg(DIM),
+        ));
+    let inner = block.inner(a);
+    f.render_widget(block, a);
+
+    let label =
+        |t: &str| Span::styled(format!("{:<w$}", t, w = CONFIRM_LABEL), Style::default().fg(FAINT));
+    // El presupuesto sale del ancho QUE HAY y no de una constante para 80
+    // columnas: el ancho del cuadro es un PORCENTAJE. Mismo criterio que en los
+    // otros cuadros.
+    let budget = confirm_value_for(inner.width);
+    let value = |t: String| Span::styled(clip_value(&t, budget), Style::default().fg(TEXT));
+    let full = inner.width as usize;
+
+    // LA URL, con su ausencia DICHA en vez de omitida. Una fila que desapareciera
+    // dejaria un cuadro que parece completo, y el usuario aceptaria sin saber que
+    // la sesion no tiene sitio al que mirar.
+    let (url, url_color) = match &c.prod_url {
+        Some(u) => (u.clone(), TEXT),
+        None => (PROD_CHECK_NO_URL.to_string(), FAINT),
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            label("story"),
+            value(format!("{}  {}", c.story_key, c.summary)),
+        ]),
+        // La frase de "no consta" NO se recorta por el medio: no es un
+        // identificador, es una explicacion, y cortarla por el medio la haria
+        // ilegible. El brazo se elige con el `Option`, que es donde consta cual de
+        // las dos cosas es.
+        Line::from(vec![
+            label("production"),
+            Span::styled(
+                match &c.prod_url {
+                    Some(_) => clip_middle(&url, budget),
+                    None => clip_value(&url, budget),
+                },
+                Style::default().fg(url_color),
+            ),
+        ]),
+        Line::from(vec![label("deployed"), value(c.branch.clone())]),
+        Line::from(vec![
+            label("repo"),
+            value(c.repo.display().to_string()),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled("writes the prompt to", Style::default().fg(FAINT))),
+        Line::from(Span::styled(
+            clip_middle(&c.path_display(), full),
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            clip_value(PROD_CHECK_CLOSING, full),
+            Style::default().fg(Color::Yellow),
+        )),
+    ];
+
+    // EL SOBRANTE SE DICE, igual que en los otros cuadros: por debajo del minimo
+    // declarado seguiria cayendose algo por abajo, y lo que se caeria seria justo
+    // la frase que dice que ckan no toca produccion.
+    let visible = inner.height as usize;
+    if lines.len() > visible && visible > 0 {
+        let hidden = lines.len() - visible + 1;
+        lines.truncate(visible.saturating_sub(1));
+        lines.push(Line::from(Span::styled(
+            clip_value(
+                &format!(
+                    "… {} more {} cut off · ckan writes nothing to production",
+                    hidden,
+                    plural_rows(hidden)
+                ),
+                full,
+            ),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    // SIN `wrap`, por lo mismo que los otros cuadros.
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+/// Alto del cuadro de la comprobacion, en porcentaje del area.
+///
+/// El mismo 45 que los otros tres y por el mismo motivo: la poblacion de filas es
+/// FIJA —no crece con la story— y un cuadro mas alto dejaria un hueco que hace
+/// pesar menos lo escrito.
+const PROD_CHECK_CONFIRM_HEIGHT: u16 = 45;
+
 fn draw_help(f: &mut Frame, area: Rect, app: &App) {
     let a = centered(area, HELP_BOX.0, HELP_BOX.1);
     f.render_widget(Clear, a);
@@ -3964,6 +4271,7 @@ mod tests {
                 token: crate::config::Secret::new("t"),
             }),
             repos: std::collections::HashMap::new(),
+            prod_urls: std::collections::HashMap::new(),
             mappings: Vec::new(),
             assignments: crate::store::Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -4674,6 +4982,7 @@ mod tests {
                 token: crate::config::Secret::new("t"),
             }),
             repos: std::collections::HashMap::new(),
+            prod_urls: std::collections::HashMap::new(),
             mappings: Vec::new(),
             assignments: crate::store::Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -5116,6 +5425,10 @@ mod tests {
             // MEDIDO: 17 columnas, 19 con el `⟳ `, asi que no mueve el peor caso —
             // que sigue siendo `⚑ merge unconfirmed` con 21.
             DEPLOY_READY_MARK,
+            // Y la de la comprobacion de produccion, que entra el dia que nace por
+            // la misma razon que las demas. MEDIDO: 15 columnas, 17 con el `⟳ `,
+            // asi que tampoco mueve el peor caso.
+            PROD_CHECK_MARK,
         ] {
             let worst = format!("⟳ {}", mark);
             assert!(
@@ -5170,6 +5483,7 @@ mod tests {
                 token: crate::config::Secret::new("t"),
             }),
             repos: std::collections::HashMap::new(),
+            prod_urls: std::collections::HashMap::new(),
             mappings: Vec::new(),
             assignments: crate::store::Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -5401,6 +5715,7 @@ mod tests {
                 token: crate::config::Secret::new("t"),
             }),
             repos: std::collections::HashMap::new(),
+            prod_urls: std::collections::HashMap::new(),
             mappings: Vec::new(),
             assignments: crate::store::Assignments::default(),
             gh: crate::github::Gh::unusable(),
@@ -7923,4 +8238,267 @@ mod tests {
             clip_value(&too_long, inner)
         );
     }
+
+    // ---- T16: el cuadro de la comprobacion de produccion --------------------
+
+    /// La ruta REAL del prompt de comprobacion, con la clave LARGA del usuario.
+    ///
+    /// Medir con `prodcheck-RM-9.md` mediria el caso mas corto, que no es el que el
+    /// usuario tiene.
+    const REAL_CHECK_PATH: &str = "/home/ubuntu/.local/state/ckan/prodcheck-PROJECT-1234.md";
+
+    fn prod_check_mode(prod_url: Option<&str>) -> ProdCheck {
+        ProdCheck {
+            story_key: "PROJECT-1234".into(),
+            summary: "Arreglar el reproductor de audio en Safari".into(),
+            repo: std::path::PathBuf::from("/home/ubuntu/me/revolucionmusic.com"),
+            branch: "feat/project-1234".into(),
+            prod_url: prod_url.map(|s| s.to_string()),
+            prompt_path: std::path::PathBuf::from(REAL_CHECK_PATH),
+        }
+    }
+
+    #[test]
+    fn the_prod_check_confirmation_shows_the_url_and_the_prompt_path_at_80x24() {
+        // LOS DOS DATOS QUE EL USUARIO TIENE QUE LEER ANTES DE ACEPTAR, medidos EN
+        // LA PANTALLA DIBUJADA: *un texto que no se renderiza no existe*, y el
+        // modelo puede llevarlos con la pantalla sin ensenarlos.
+        //
+        // A 80x24, que es el minimo declarado y donde ckan vive de verdad.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::ProdCheckConfirm(prod_check_mode(Some(
+            "https://revolucionmusic.com",
+        )));
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains("https://revolucionmusic.com"),
+            "la url de produccion tiene que verse a 80x24:\n{}",
+            screen
+        );
+        // La COLA de la ruta, que es lo que distingue un prompt de otro: `clip_middle`
+        // la conserva a proposito.
+        assert!(
+            screen.contains("prodcheck-PROJECT-1234.md"),
+            "la ruta del prompt tiene que verse, y con su cola:\n{}",
+            screen
+        );
+        // Y LA RAMA Y EL REPO, que son los otros dos datos del prompt.
+        assert!(
+            screen.contains("feat/project-1234"),
+            "la rama desplegada tiene que verse:\n{}",
+            screen
+        );
+        assert!(
+            screen.contains("revolucionmusic.com"),
+            "y el repo:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn the_prod_check_box_says_ckan_never_touches_production() {
+        // DONDE EL USUARIO DECIDE ES DONDE TIENE QUE LEERLO. Esta es la ultima
+        // pantalla antes de aceptar, y lo que dice es la propiedad que define la
+        // tecla: ckan no toca produccion, y lo que va a mirar es el pane.
+        //
+        // Se lee de la PANTALLA DIBUJADA a 80x24 y no de la constante: el cuadro
+        // recorta cada fila al interior y no hace scroll, o sea que una frase
+        // correcta que no quepa desaparece SIN MARCA.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::ProdCheckConfirm(prod_check_mode(Some(
+            "https://revolucionmusic.com/es/artistas",
+        )));
+        let screen = render_board(&a, 80, 24);
+
+        assert!(
+            screen.contains("ckan never touches production"),
+            "el cuadro tiene que decir que ckan NO toca produccion, a 80x24:\n{}",
+            screen
+        );
+        assert!(
+            screen.contains("That pane only reads"),
+            "y que lo que mira es el pane, en solo lectura:\n{}",
+            screen
+        );
+        // Y LA FRASE ENTERA, sin recortar: `clip_value` corta por el final, asi que
+        // media frase seguiria conteniendo la primera mitad y pasaria lo de arriba
+        // mientras el usuario pierde la mitad que importa.
+        assert!(
+            screen.contains(PROD_CHECK_CLOSING),
+            "la frase de cierre no se dibuja ENTERA ({} columnas) a 80x24:\n{}",
+            columns(PROD_CHECK_CLOSING),
+            screen
+        );
+        // Y EL TITULO DICE READ ONLY: es lo primero que se lee.
+        assert!(
+            screen.contains("read only"),
+            "el titulo tiene que decir que es solo lectura:\n{}",
+            screen
+        );
+
+        // SONDA DE CONTROL: la comprobacion de arriba PUEDE fallar. Una frase mas
+        // larga que el interior se recorta y deja de encontrarse — que es el modo de
+        // fallo que este test vigila, no una hipotesis.
+        let inner = screen
+            .lines()
+            .filter(|l| l.contains('\u{2551}'))
+            .map(|l| {
+                columns(
+                    &l.chars()
+                        .skip_while(|c| *c != '\u{2551}')
+                        .skip(1)
+                        .take_while(|c| *c != '\u{2551}')
+                        .collect::<String>(),
+                )
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            inner > 0,
+            "sonda: el cuadro tiene que estar dibujado para medir su interior:\n{}",
+            screen
+        );
+        assert!(
+            columns(PROD_CHECK_CLOSING) <= inner,
+            "sonda: la frase mide {} columnas y el interior son {}",
+            columns(PROD_CHECK_CLOSING),
+            inner
+        );
+        let too_long = format!(
+            "{}{}",
+            PROD_CHECK_CLOSING, " · and the rest of the sentence, which does not fit"
+        );
+        assert!(
+            columns(&too_long) > inner,
+            "sonda: la frase de control ({} columnas) tiene que pasarse del interior ({})",
+            columns(&too_long),
+            inner
+        );
+        assert!(
+            !clip_value(&too_long, inner).contains("does not fit"),
+            "sonda: `clip_value` tiene que PERDER el final de una frase que no cabe, \
+             o encontrar la de verdad en la pantalla no probaria nada: [{}]",
+            clip_value(&too_long, inner)
+        );
+    }
+
+    #[test]
+    fn a_prod_check_box_without_the_url_says_so_and_names_the_fix() {
+        // LO QUE FALTA SE DICE, y aqui ademas se dice DONDE SE ARREGLA: el usuario
+        // esta a un `y` de abrir una sesion que no va a saber donde mirar, y esta es
+        // la pantalla donde puede evitarlo.
+        //
+        // Medido a 80x24 y ENTERO: una explicacion cortada a media palabra se lee
+        // peor que ninguna.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::ProdCheckConfirm(prod_check_mode(None));
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains(PROD_CHECK_NO_URL),
+            "la frase de «no consta» ({} columnas) tiene que dibujarse ENTERA a \
+             80x24:\n{}",
+            columns(PROD_CHECK_NO_URL),
+            screen
+        );
+        // LA FILA SIGUE ESTANDO: un cuadro al que le desaparece una fila parece
+        // completo, y el usuario aceptaria sin enterarse.
+        assert!(
+            screen.contains("production"),
+            "la fila de produccion no puede desaparecer:\n{}",
+            screen
+        );
+        // Y NO SE INVENTA NINGUNA URL.
+        assert!(
+            !screen.contains("http"),
+            "sin url no puede aparecer ninguna inventada:\n{}",
+            screen
+        );
+
+        // SONDA DE CONTROL: CON la url, el cuadro SI dibuja una y NO dice que falte.
+        // Sin ella, un cuadro que nunca pintara la url pasaria lo de arriba.
+        let mut b = board_with_assigned_pane("%261", true);
+        b.mode = crate::app::Mode::ProdCheckConfirm(prod_check_mode(Some(
+            "https://revolucionmusic.com",
+        )));
+        let with = render_board(&b, 80, 24);
+        assert!(with.contains("https://revolucionmusic.com"), "{}", with);
+        assert!(
+            !with.contains(PROD_CHECK_NO_URL),
+            "con url no se puede decir ademas que no consta:\n{}",
+            with
+        );
+    }
+
+    #[test]
+    fn the_prod_check_box_fits_its_rows_at_80x24_with_the_longest_data() {
+        // EL CUADRO NO HACE SCROLL: lo que no cabe DESAPARECE, y lo primero que se
+        // cae es lo ultimo, o sea la frase que dice que ckan no toca produccion.
+        //
+        // Se mide con los datos MAS LARGOS que el cuadro puede recibir —clave larga,
+        // summary largo, url larga, rutas reales— que es el caso que empuja filas
+        // fuera.
+        let mut a = board_with_assigned_pane("%260", true);
+        let mut c = prod_check_mode(Some(
+            "https://revolucionmusic.com/es/artistas/un-nombre-bastante-largo/discografia",
+        ));
+        c.summary = "Arreglar el reproductor de audio en Safari y en los navegadores \
+                     basados en WebKit de iOS"
+            .into();
+        a.mode = crate::app::Mode::ProdCheckConfirm(c);
+        let screen = render_board(&a, 80, 24);
+        // NINGUNA fila se cae: si alguna lo hiciera, el cuadro lo DIRIA con la linea
+        // de sobrante, y encontrarla es el fallo.
+        assert!(
+            !screen.contains("more rows cut off") && !screen.contains("more row cut off"),
+            "con los datos mas largos el cuadro pierde filas a 80x24:\n{}",
+            screen
+        );
+        // Y LA FRASE DE CIERRE —la ultima, o sea la primera en caerse— sigue ahi.
+        assert!(
+            screen.contains(PROD_CHECK_CLOSING),
+            "la frase de cierre es la primera que se cae, y tiene que seguir:\n{}",
+            screen
+        );
+    }
+
+    #[test]
+    fn the_prod_check_bar_announces_the_key_that_accepts_it() {
+        // LA BARRA Y EL CUADRO NO PUEDEN CONTRADECIRSE sobre el mismo momento: los
+        // dos pintan LA MISMA constante, y esto lo mide en la pantalla.
+        //
+        // Y LA TECLA QUE SE ANUNCIA TIENE QUE EXISTIR: se lee `main.rs` en vez de
+        // fiarse de que el brazo este.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::ProdCheckConfirm(prod_check_mode(Some(
+            "https://revolucionmusic.com",
+        )));
+        let screen = render_board(&a, 80, 24);
+        assert!(
+            screen.contains(PROD_CHECK_CONFIRM_KEYS),
+            "la barra tiene que anunciar las teclas del cuadro:\n{}",
+            screen
+        );
+        let main_rs = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+        )
+        .expect("main.rs se lee");
+        let arm = main_rs
+            .split("Mode::ProdCheckConfirm(c) => match k.code {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("el brazo `ProdCheckConfirm` tiene que existir en main.rs");
+        assert!(
+            arm.contains("KeyCode::Char('y')"),
+            "el cuadro anuncia `y`, asi que `y` tiene que aceptar en main.rs: {}",
+            arm
+        );
+        // Y NO LA `v` QUE LO ABRIO: repetir la tecla que acabas de pulsar es lo que
+        // hace el autorepeat solo.
+        assert!(
+            !arm.contains("KeyCode::Char('v')"),
+            "el cuadro NO se puede aceptar con la tecla que lo abrio: {}",
+            arm
+        );
+    }
+
 }

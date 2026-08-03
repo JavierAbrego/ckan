@@ -40,6 +40,19 @@ const BOARD_NAME: &str = "board.json";
 /// reescribiera el prompt que el primer pane todavia no ha leido.
 const DEPLOY_PROMPT_PREFIX: &str = "deploy-";
 
+/// Prefijo del fichero con el prompt de COMPROBACION DE PRODUCCION de una story.
+///
+/// Vive donde el del despliegue, y por las MISMAS dos razones —`w` borra el
+/// worktree, `/tmp` se lo lleva el sistema—: es la colision que T15 ya descubrio y
+/// pago.
+///
+/// Y es un prefijo DISTINTO, no el mismo fichero: sobre una misma story pueden
+/// existir a la vez el prompt del despliegue y el de la comprobacion, con
+/// contenidos que dicen cosas opuestas ("prepara un despliegue" contra "no escribas
+/// nada"). Compartir nombre haria que `v` sobrescribiera el prompt que el pane de
+/// `p` todavia no ha leido.
+const PROD_CHECK_PROMPT_PREFIX: &str = "prodcheck-";
+
 /// Extension del fichero del prompt. Es markdown porque lo que lleva dentro son
 /// instrucciones para una sesion de Claude, que es quien lo lee.
 const DEPLOY_PROMPT_EXT: &str = ".md";
@@ -304,7 +317,24 @@ pub struct Store {
     /// resolvio).
     #[serde(default)]
     pub merge_unconfirmed: Vec<String>,
-    /// `story_key` -> pane en el que se PREPARO el despliegue de esa story.
+    /// `(story_key, PaneKind)` -> pane que ckan abrio para esa story y ese uso.
+    ///
+    /// # DOS PANES CON VIDAS DISTINTAS SOBRE LA MISMA STORY
+    ///
+    /// El despliegue (`p`) y la comprobacion de produccion (`v`) abren cada uno el
+    /// suyo, y los dos existen a la vez sobre la misma story: el recorrido normal
+    /// es preparar, desplegar y DESPUES comprobar. Con un solo mapa por
+    /// `story_key`, la comprobacion PISARIA al despliegue —el segundo `set` borra
+    /// el primero— y `p` daria por preparado el pane que abrio `v`.
+    ///
+    /// # POR QUE UN ENUM EN LA CLAVE Y NO DOS MAPAS HERMANOS
+    ///
+    /// Porque el COMPILADOR EXIGE decir de que pane se habla. Con dos mapas,
+    /// olvidarse de uno —en `clear_published`, en la poda, en un lector nuevo—
+    /// COMPILA y el defecto sale en produccion; con la clave compuesta, olvidarse
+    /// del `PaneKind` no compila. *Cerrar la raiz es mejor que documentar la
+    /// trampa*, y esto es la raiz de la clase de defecto que ya costo un ciclo con
+    /// las dos colas de review.
     ///
     /// # ES UN REGISTRO, NO UN FLAG DE "YA ESTA PREPARADO"
     ///
@@ -324,8 +354,30 @@ pub struct Store {
     /// el la idempotencia — `p` volveria a abrir un pane sobre una story ya
     /// preparada. Se retira con `clear_published`, que es cuando la preparacion
     /// deja de describir el trabajo que hay.
-    #[serde(default)]
-    pub deploy_panes: HashMap<String, String>,
+    ///
+    /// # EL FORMATO EN DISCO Y SUS DOS DIRECCIONES
+    ///
+    /// Se sigue llamando `deploy_panes` en el JSON A PROPOSITO, y por la direccion
+    /// que ocurre a TODOS los usuarios en cada release: el board escrito HOY leido
+    /// por la version de MAÑANA —o por la de AYER, si el usuario vuelve atras—.
+    /// Con la clave dentro del valor, un ckan anterior lee el mismo campo y saca
+    /// un objeto que no encaja en su `HashMap<String, String>`; ese `Err` tumbaria
+    /// el `Deserialize` del `Store` ENTERO y `Store::load` lo degrada a
+    /// `unwrap_or_default()`, o sea que se llevaria lanes, notas y prompts por
+    /// delante.
+    ///
+    /// Por eso el objeto de disco conserva la forma `story_key -> pane_id` para el
+    /// despliegue —que es lo que la version anterior escribia y sabe leer— y los
+    /// panes de la comprobacion viajan en un campo HERMANO (`prod_check_panes`),
+    /// que las versiones anteriores IGNORAN sin enterarse (serde tira los campos
+    /// desconocidos). Lo que se pierde al volver atras es el registro de los panes
+    /// de `v`, que es un precio acotado —se abre uno nuevo— y no el board entero.
+    ///
+    /// El `PaneKind` vive en la CLAVE EN MEMORIA, que es donde impide el defecto:
+    /// el disco es un detalle de serializacion y la costura la ata
+    /// `PaneRegistry`.
+    #[serde(default, flatten)]
+    pub panes_by_kind: PaneRegistry,
     /// POR DONDE EMPIEZA el ciclo de review, para que el corte del presupuesto se
     /// reparta entre ARRANQUES y no solo dentro de uno.
     ///
@@ -528,6 +580,126 @@ fn dropped_published_in(raw: &str) -> Dropped {
     }
 }
 
+/// PARA QUE abrio ckan un pane sobre una story.
+///
+/// # POR QUE ES UN ENUM Y NO DOS MAPAS HERMANOS
+///
+/// Porque son DOS PANES CON VIDAS DISTINTAS sobre la MISMA story —el del
+/// despliegue (`p`) y el de la comprobacion de produccion (`v`)— y el registro
+/// decide cual se reutiliza. Con dos mapas sueltos, olvidarse de uno COMPILA:
+/// una poda que solo mire el primero, un `clear_published` que solo borre el
+/// primero, un lector nuevo que solo lea el primero. Con el `PaneKind` en la
+/// clave, olvidarse de decir DE QUE PANE se habla NO COMPILA.
+///
+/// *Cerrar la raiz es mejor que documentar la trampa.*
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaneKind {
+    /// El pane donde se PREPARO el despliegue (T15, tecla `p`).
+    Deploy,
+    /// El pane donde se COMPRUEBA produccion en solo lectura (T16, tecla `v`).
+    ProdCheck,
+}
+
+/// Registro de los panes que ckan abrio, indexado por story Y por uso.
+///
+/// # LO QUE ESTE TIPO IMPIDE
+///
+/// Que un pane de un uso responda a la pregunta de otro. La API entera pide el
+/// `PaneKind`, asi que no hay forma de preguntar "el pane de RM-9" a secas: hay
+/// que decir cual.
+///
+/// # EL LECTOR ES TOLERANTE ENTRADA A ENTRADA
+///
+/// `deploy_panes` YA ESTA EN DISCO en los boards de todos los usuarios de T15, y
+/// sus entradas son exactamente lo que hoy es `PaneKind::Deploy` — se leen como
+/// tales, que es lo que ERAN. Un valor de forma rara dentro del objeto se
+/// descarta SOLO EL, sin llevarse los hermanos ni el board: *un
+/// `unwrap_or_default()` sobre un struct entero convierte un error de UN campo en
+/// la perdida de TODOS*.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneRegistry {
+    /// El campo que YA ESCRIBIA T15, con su nombre y su forma intactos: una
+    /// version anterior de ckan lo sigue leyendo sin enterarse de nada.
+    #[serde(default, deserialize_with = "pane_map_compat")]
+    deploy_panes: HashMap<String, String>,
+    /// El campo NUEVO. Va aparte en el JSON —y no como una clave dentro del
+    /// anterior— porque las versiones anteriores IGNORAN los campos que no
+    /// conocen y en cambio TUMBAN los que conocen con otra forma. Ver el doc de
+    /// `Store::panes_by_kind`.
+    #[serde(default, deserialize_with = "pane_map_compat")]
+    prod_check_panes: HashMap<String, String>,
+}
+
+/// Lee un mapa `story_key -> pane_id` tolerando entradas de forma desconocida.
+///
+/// Entrada a entrada, y no `from_value` sobre el objeto: con la conversion en
+/// bloque UN valor raro devuelve `Err`, ese `Err` tumba el `Deserialize` del
+/// `Store` COMPLETO y `Store::load` lo degrada con `unwrap_or_default()`. El
+/// precio de una entrada mala seria el board entero —lanes, notas y prompts—, que
+/// es el defecto que `published_compat` ya pago una vez.
+///
+/// Cualquier forma que no sea un objeto degrada a vacio: se pierde el registro de
+/// los panes, que es acotado (se abre uno nuevo), y sobrevive el resto.
+fn pane_map_compat<'de, D>(d: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Object(o) => Ok(o
+            .into_iter()
+            .filter_map(|(k, v)| match v {
+                serde_json::Value::String(s) => Some((k, s)),
+                _ => None,
+            })
+            .collect()),
+        _ => Ok(HashMap::new()),
+    }
+}
+
+impl PaneRegistry {
+    /// EL UNICO indice: se pide la story Y el uso. No hay forma de preguntar sin
+    /// decir cual.
+    fn map(&self, kind: PaneKind) -> &HashMap<String, String> {
+        match kind {
+            PaneKind::Deploy => &self.deploy_panes,
+            PaneKind::ProdCheck => &self.prod_check_panes,
+        }
+    }
+
+    fn map_mut(&mut self, kind: PaneKind) -> &mut HashMap<String, String> {
+        match kind {
+            PaneKind::Deploy => &mut self.deploy_panes,
+            PaneKind::ProdCheck => &mut self.prod_check_panes,
+        }
+    }
+
+    /// El pane de esa story para ese uso, si consta alguno.
+    pub fn get(&self, story_key: &str, kind: PaneKind) -> Option<&str> {
+        self.map(kind).get(story_key).map(|s| s.as_str())
+    }
+
+    /// Anota el pane de esa story para ese uso, sustituyendo al anterior si lo
+    /// habia: si el de antes murio, el que vale es el nuevo.
+    pub fn set(&mut self, story_key: &str, kind: PaneKind, pane_id: &str) {
+        self.map_mut(kind)
+            .insert(story_key.to_string(), pane_id.to_string());
+    }
+
+    /// Retira TODO lo que consta de esa story, sea cual sea el uso.
+    ///
+    /// Existe porque hay un llamante —`clear_published`— cuyo hecho ("el Pull
+    /// Request que estos panes describen ya no es el que hay") es cierto para los
+    /// DOS, y escribirlo como dos llamadas dejaria expresable olvidarse de una
+    /// cuando llegue un `PaneKind` mas. Recorre las variantes, asi que una nueva
+    /// entra sola.
+    pub fn remove_all(&mut self, story_key: &str) {
+        for kind in [PaneKind::Deploy, PaneKind::ProdCheck] {
+            self.map_mut(kind).remove(story_key);
+        }
+    }
+}
+
 /// Que se perdio al leer el `published` de un board de otra version.
 ///
 /// No es un `usize` porque hay un caso en el que el numero NO SE SABE, y en un
@@ -565,7 +737,7 @@ impl Default for Store {
             merged: Vec::new(),
             polling_stopped: Vec::new(),
             merge_unconfirmed: Vec::new(),
-            deploy_panes: HashMap::new(),
+            panes_by_kind: PaneRegistry::default(),
             // Por el principio: es lo que hacia antes de persistirse, y sigue
             // siendo lo correcto para un board que nunca ha corrido un ciclo.
             review_cursor: 0,
@@ -649,14 +821,32 @@ impl StateDir {
     /// reconoce como suyo — y esta ruta se le ENSENA antes de aceptar, asi que
     /// tiene que poder leerla y verificarla.
     pub fn deploy_prompt(&self, story_key: &str) -> PathBuf {
+        self.prompt_file(DEPLOY_PROMPT_PREFIX, story_key)
+    }
+
+    /// Ruta del fichero con el prompt de la COMPROBACION DE PRODUCCION de una
+    /// story: `<state>/ckan/prodcheck-<KEY>.md`. Composicion PURA, como `file()`.
+    ///
+    /// Prefijo propio y no el del despliegue: los dos prompts pueden existir a la
+    /// vez sobre la misma story y dicen cosas opuestas. Ver
+    /// `PROD_CHECK_PROMPT_PREFIX`.
+    pub fn prod_check_prompt(&self, story_key: &str) -> PathBuf {
+        self.prompt_file(PROD_CHECK_PROMPT_PREFIX, story_key)
+    }
+
+    /// La composicion —y el SANEADO— de la ruta de un prompt, en UN solo sitio.
+    ///
+    /// Vive aparte porque hay DOS clases de prompt y el saneado es lo que impide
+    /// que una clave con `../` escriba fuera del directorio de estado. Copiado en
+    /// cada una, olvidarselo en la siguiente compilaria: *cerrar la raiz es mejor
+    /// que documentar la trampa*.
+    fn prompt_file(&self, prefix: &str, story_key: &str) -> PathBuf {
         let safe: String = story_key
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
             .collect();
-        self.dir().join(format!(
-            "{}{}{}",
-            DEPLOY_PROMPT_PREFIX, safe, DEPLOY_PROMPT_EXT
-        ))
+        self.dir()
+            .join(format!("{}{}{}", prefix, safe, DEPLOY_PROMPT_EXT))
     }
 
     /// Escribe el prompt de despliegue de una story y devuelve DONDE quedo.
@@ -671,8 +861,24 @@ impl StateDir {
     /// el fichero no esta, quien llama tiene que decirlo en vez de mandar al pane a
     /// leer algo que no existe.
     pub fn write_deploy_prompt(&self, story_key: &str, text: &str) -> Option<PathBuf> {
+        self.write_prompt(self.deploy_prompt(story_key), text)
+    }
+
+    /// Escribe el prompt de la COMPROBACION DE PRODUCCION y devuelve DONDE quedo.
+    ///
+    /// Mismas propiedades que el del despliegue —atomica, `None` si no se pudo— y
+    /// por las mismas razones. Lo que cambia es el fichero.
+    pub fn write_prod_check_prompt(&self, story_key: &str, text: &str) -> Option<PathBuf> {
+        self.write_prompt(self.prod_check_prompt(story_key), text)
+    }
+
+    /// La escritura ATOMICA de un prompt, en UN solo sitio.
+    ///
+    /// Vive aparte porque hay DOS clases de prompt y la atomicidad —`.tmp` y
+    /// `rename`— es lo que impide que una sesion lea instrucciones cortadas. Con la
+    /// escritura copiada, la segunda podia salir a medias sin que nada lo dijera.
+    fn write_prompt(&self, p: PathBuf, text: &str) -> Option<PathBuf> {
         self.ensure_dir();
-        let p = self.deploy_prompt(story_key);
         let tmp = p.with_extension("md.tmp");
         std::fs::write(&tmp, text).ok()?;
         match std::fs::rename(&tmp, &p) {
@@ -909,26 +1115,34 @@ impl Store {
         //
         // Va DENTRO y no en una linea al lado por lo mismo que `clear_reviews`
         // agrupa las suyas: con dos llamadas, olvidarse de esta compilaria.
-        self.deploy_panes.remove(story_key);
+        //
+        // Y se van LOS DOS USOS: el de la comprobacion de produccion habla del
+        // MISMO Pull Request que este llamante acaba de declarar sustituido, asi
+        // que dejarlo puesto haria que `v` diera por comprobada una produccion
+        // cuyo prompt describe otro despliegue.
+        self.panes_by_kind.remove_all(story_key);
     }
 
-    /// El pane en el que se preparo el despliegue de una story, si consta alguno.
+    /// El pane que ckan abrio para esa story y ese uso, si consta alguno.
     ///
-    /// `None` es "ckan no ha preparado ninguno", que NO es "el pane ya no esta":
-    /// lo segundo se decide preguntandole a tmux por este id. Ver `deploy_panes`.
-    pub fn deploy_pane(&self, story_key: &str) -> Option<&str> {
-        self.deploy_panes.get(story_key).map(|s| s.as_str())
+    /// `None` es "ckan no ha abierto ninguno", que NO es "el pane ya no esta": lo
+    /// segundo se decide preguntandole a tmux por este id. Ver `panes_by_kind`.
+    ///
+    /// PIDE EL `PaneKind` y no lo adivina: el despliegue y la comprobacion tienen
+    /// cada uno el suyo sobre la misma story, y responder con "el pane de RM-9" a
+    /// secas es justo lo que este tipo existe para impedir.
+    pub fn pane_for(&self, story_key: &str, kind: PaneKind) -> Option<&str> {
+        self.panes_by_kind.get(story_key, kind)
     }
 
-    /// Anota en que pane se preparo el despliegue de una story.
+    /// Anota en que pane abrio ckan ese uso sobre esa story.
     ///
     /// Idempotente por construccion —es un mapa por clave— igual que
     /// `set_published`: preparar dos veces la misma story no puede dejar dos
     /// entradas. Preparar OTRA vez SI actualiza el pane, que es lo correcto: si el
     /// anterior murio, el que vale es el nuevo.
-    pub fn set_deploy_pane(&mut self, story_key: &str, pane_id: &str) {
-        self.deploy_panes
-            .insert(story_key.to_string(), pane_id.to_string());
+    pub fn set_pane_for(&mut self, story_key: &str, kind: PaneKind, pane_id: &str) {
+        self.panes_by_kind.set(story_key, kind, pane_id);
     }
 
     /// El id del ultimo review de esa story que ya se proceso, si hay alguno.
@@ -1672,6 +1886,133 @@ mod tests {
                 }
             )],
             "el polling necesita el worktree y la rama, no solo la clave"
+        );
+    }
+
+    #[test]
+    fn the_deploy_pane_and_the_prod_check_pane_of_one_story_never_overwrite_each_other() {
+        // LO QUE EL `PaneKind` EXISTE PARA IMPEDIR: dos panes con vidas distintas
+        // sobre la MISMA story. Con un solo mapa por `story_key`, el segundo `set`
+        // borraba el primero y `p` daba por preparado el pane que abrio `v`.
+        let mut s = Store::default();
+        s.set_pane_for("RM-9", PaneKind::Deploy, "%10");
+        s.set_pane_for("RM-9", PaneKind::ProdCheck, "%11");
+        assert_eq!(s.pane_for("RM-9", PaneKind::Deploy), Some("%10"));
+        assert_eq!(s.pane_for("RM-9", PaneKind::ProdCheck), Some("%11"));
+
+        // Y CADA UNO SE REEMPLAZA SOLO A SI MISMO: volver a preparar el despliegue
+        // no puede tocar el pane de la comprobacion.
+        s.set_pane_for("RM-9", PaneKind::Deploy, "%20");
+        assert_eq!(s.pane_for("RM-9", PaneKind::Deploy), Some("%20"));
+        assert_eq!(
+            s.pane_for("RM-9", PaneKind::ProdCheck),
+            Some("%11"),
+            "reabrir el despliegue no puede pisar el pane de la comprobacion"
+        );
+
+        // Y AL REPUBLICAR SE VAN LOS DOS: el Pull Request que los dos prompts
+        // describen ya no es el que hay.
+        s.clear_published("RM-9");
+        assert_eq!(s.pane_for("RM-9", PaneKind::Deploy), None);
+        assert_eq!(s.pane_for("RM-9", PaneKind::ProdCheck), None);
+    }
+
+    #[test]
+    fn a_board_written_by_t15_keeps_every_deploy_pane_and_reads_them_as_deploy() {
+        // LA MIGRACION, y es la direccion que le pasa a TODOS los usuarios en esta
+        // release: `deploy_panes` YA ESTA EN DISCO. Sus entradas son lo que hoy es
+        // `PaneKind::Deploy` —es lo que ERAN— y no se puede descartar NINGUNA: con
+        // el registro perdido, `p` abriria un SEGUNDO pane sobre una story ya
+        // preparada.
+        //
+        // El JSON es el que escribia T15, palabra por palabra, con lo demas del
+        // usuario dentro para comprobar que tampoco se lo lleva por delante.
+        let raw = r#"{"lane_names":["a","","","","","","","",""],
+            "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],"pane_lane":{},"notes":{},
+            "continuous":["%17"],"published":{},
+            "deploy_panes":{"RM-9":"%40","VT-104":"%41"}}"#;
+        let st: Store = serde_json::from_str(raw).expect("un board de T15 se lee");
+        assert_eq!(
+            st.pane_for("RM-9", PaneKind::Deploy),
+            Some("%40"),
+            "las entradas viejas son panes de DESPLIEGUE"
+        );
+        assert_eq!(st.pane_for("VT-104", PaneKind::Deploy), Some("%41"));
+        // NINGUNA se descarta: las dos siguen ahi.
+        assert_eq!(
+            st.panes_by_kind.map(PaneKind::Deploy).len(),
+            2,
+            "no se puede perder ni un pane de los que ya constaban"
+        );
+        // Y no se leen como panes de comprobacion, que seria adivinar: T15 no
+        // abrio ninguno.
+        assert_eq!(st.pane_for("RM-9", PaneKind::ProdCheck), None);
+        // Y LO DEL USUARIO, INTACTO.
+        assert_eq!(st.lane_names.first().map(|s| s.as_str()), Some("a"));
+        assert_eq!(st.continuous, vec!["%17".to_string()]);
+    }
+
+    #[test]
+    fn the_board_this_version_writes_is_still_readable_by_the_previous_one() {
+        // LA OTRA DIRECCION, la que se olvida: el board escrito HOY leido por la
+        // ckan de AYER. Es lo que le pasa a un usuario que vuelve atras, y aqui
+        // decidio el nombre del campo en disco.
+        //
+        // Se representa el lector ANTERIOR con su tipo exacto —el `HashMap<String,
+        // String>` que T15 tenia en `Store::deploy_panes`— y se comprueba que el
+        // JSON de hoy sigue encajando en el. Si los panes de la comprobacion
+        // hubieran entrado DENTRO de `deploy_panes`, aqui saldria `Err`, y ese
+        // `Err` tumba el `Deserialize` del `Store` entero: `Store::load` lo degrada
+        // con `unwrap_or_default()` y el usuario pierde lanes, notas y prompts.
+        #[derive(Deserialize)]
+        struct T15Store {
+            lane_names: Vec<String>,
+            #[serde(default)]
+            deploy_panes: HashMap<String, String>,
+        }
+        let mut s = Store::default();
+        s.lane_names[0] = "a".into();
+        s.set_pane_for("RM-9", PaneKind::Deploy, "%40");
+        s.set_pane_for("RM-9", PaneKind::ProdCheck, "%50");
+        let raw = serde_json::to_string(&s).expect("el board de hoy se serializa");
+
+        let old: T15Store =
+            serde_json::from_str(&raw).expect("la version ANTERIOR tiene que seguir leyendo esto");
+        assert_eq!(
+            old.deploy_panes.get("RM-9").map(|s| s.as_str()),
+            Some("%40"),
+            "el pane de despliegue le llega a la version anterior tal cual"
+        );
+        assert_eq!(
+            old.lane_names.first().map(|s| s.as_str()),
+            Some("a"),
+            "y lo demas del usuario tambien"
+        );
+        // Y LA VUELTA COMPLETA: hoy -> ayer -> HOY. Lo que esta version escribe lo
+        // vuelve a leer ella misma con los dos usos separados.
+        let back: Store = serde_json::from_str(&raw).expect("y esta version se relee");
+        assert_eq!(back.pane_for("RM-9", PaneKind::Deploy), Some("%40"));
+        assert_eq!(back.pane_for("RM-9", PaneKind::ProdCheck), Some("%50"));
+    }
+
+    #[test]
+    fn one_bad_pane_entry_never_costs_the_others_nor_the_board() {
+        // TOLERANTE ENTRADA A ENTRADA. Un `unwrap_or_default()` sobre el struct
+        // entero convertiria un error de UNA entrada en la perdida de TODO: el
+        // `Err` de un campo tumba el `Deserialize` del `Store` completo y
+        // `Store::load` lo degrada a vacio.
+        let raw = r#"{"lane_names":["a","","","","","","","",""],
+            "lane_order":[0,1,2,3,4,5,6,7,8],"prompts":[],"pane_lane":{},"notes":{},
+            "deploy_panes":{"RM-9":"%40","VT-104":{"pane":"%41"}},
+            "prod_check_panes":{"RM-9":"%50"}}"#;
+        let st: Store = serde_json::from_str(raw).expect("una entrada rara no tumba el board");
+        assert_eq!(st.pane_for("RM-9", PaneKind::Deploy), Some("%40"));
+        assert_eq!(st.pane_for("VT-104", PaneKind::Deploy), None);
+        assert_eq!(st.pane_for("RM-9", PaneKind::ProdCheck), Some("%50"));
+        assert_eq!(
+            st.lane_names.first().map(|s| s.as_str()),
+            Some("a"),
+            "y el resto del board sobrevive, que es lo que este lector existe para impedir"
         );
     }
 
