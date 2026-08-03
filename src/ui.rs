@@ -7641,6 +7641,236 @@ mod tests {
         "starting a story needs the Jira board — run ckan --jira",
     ];
 
+    /// El estado MAS CORTO que el producto pinta, y por tanto el que deja MAS
+    /// sitio a las teclas: es el estado inicial del tablero. Si una tecla no cabe
+    /// con este, no cabe con ninguno.
+    const SHORTEST_STATUS: &str = "ready";
+
+    /// Un estado REALISTA, no el mas corto: el que el usuario ve mientras trabaja.
+    /// *Mide los anchos con los datos reales del usuario, no con el caso mas
+    /// corto* — con este quedan 52 columnas para las teclas, no 69.
+    const REALISTIC_STATUS: &str = "continuous off · 0:2.1";
+
+    /// Las columnas que le quedan a las TECLAS con un estado dado, MEDIDAS sobre
+    /// la composicion real de `draw_status`: `" {status} "` + `" {keys}"`. O sea
+    /// que las teclas empiezan en la columna `1 + status + 1 + 1`.
+    ///
+    /// Existe porque **medir las teclas a solas contra las 77 de la LINEA ENTERA
+    /// ya costo un ciclo**: el presupuesto de las teclas NO es una constante, sale
+    /// de restarle el estado a la linea.
+    fn key_budget_for(status: &str) -> usize {
+        DRAWN_STATUS_COLS.saturating_sub(columns(status) + 3)
+    }
+
+    /// LAS TECLAS QUE SE DIBUJAN ENTERAS con el estado mas corto, MEDIDAS sobre la
+    /// pantalla. Es el ancho de la barra ATADO A UN NUMERO: si la constante crece,
+    /// la cuenta baja y el test de abajo se pone rojo.
+    ///
+    /// NO es una aspiracion, es lo que HOY se ve — y lo que se ve HOY no incluye
+    /// `[v]erify` ni `[w]orktree`, que es el defecto abierto de este ciclo. El
+    /// numero esta aqui para que **nadie pueda empeorarlo en silencio** mientras se
+    /// decide como arreglarlo: el hueco no se tapa, se acota.
+    const JIRA_KEYS_DRAWN_WITH_SHORTEST_STATUS: usize = 7;
+
+    /// Lo mismo para la barra de tmux — *la clase, no la instancia*: este defecto
+    /// llego hasta aqui por arreglar una barra y no mirar la hermana.
+    const TMUX_KEYS_DRAWN_WITH_SHORTEST_STATUS: usize = 6;
+
+    /// LA ULTIMA TECLA QUE SE DIBUJA ENTERA en cada barra, con el estado mas corto.
+    ///
+    /// Contar teclas NO BASTA, y lo descubri MIDIENDO: alargar `[s] send` en la
+    /// barra de tmux dejaba la cuenta en 6 —la etiqueta crecida seguia cabiendo— y
+    /// el test en VERDE. *Comprueba que tu prueba mide*: una cuenta es insensible a
+    /// que la barra crezca por dentro del corte.
+    ///
+    /// Fijar cual es la ultima entera cierra los crecimientos que MUEVEN el corte,
+    /// pero NO los cierra todos: la misma mutacion de `[s] send` dejaba tambien
+    /// `[c]ont` como ultima. Quien cubre el resto es `KEY_COLUMNS` — **estas tres
+    /// medidas se necesitan las tres**, y ninguna sobra.
+    const LAST_KEY_DRAWN: [(&str, &str); 2] = [("jira", "[r]eload"), ("tmux", "[c]ont")];
+
+    /// LAS COLUMNAS QUE MIDE CADA CONSTANTE DE TECLAS, fijadas al valor medido.
+    ///
+    /// Es la unica medida que NINGUN crecimiento puede esquivar. Las otras dos
+    /// —cuantas se dibujan y cual es la ultima— son sensibles al CORTE, y un
+    /// crecimiento que se coma justo la holgura sobrante deja las dos igual:
+    /// medido, alargar `[s] send` a `[s] send something` mantenia la cuenta en 6
+    /// **y** `[c]ont` como ultima. *Comprueba que tu prueba mide*, y cuando no
+    /// mide, anade la que si.
+    ///
+    /// El numero de Jira (97 contra las 69 que deja `ready`) es el defecto abierto
+    /// escrito con todas las letras: **28 columnas que no se dibujan**.
+    const KEY_COLUMNS: [(&str, usize); 2] = [("jira", 97), ("tmux", 141)];
+
+    /// Las teclas de la barra que la PANTALLA dibuja ENTERAS, con su etiqueta. Se
+    /// cuenta sobre el texto dibujado y no sobre la constante: *un texto que no se
+    /// renderiza NO EXISTE*, y la constante no sabe donde corta el marco.
+    ///
+    /// Un item se da por entero solo si aparece COMPLETO en la barra: asi
+    /// `[p]repare` cortado a `[p]r` no cuenta, que es justamente el caso que
+    /// destapo el defecto.
+    fn keys_drawn_whole(keys: &str, bar: &str) -> usize {
+        keys.split("  ")
+            .filter(|item| !item.is_empty())
+            .filter(|item| bar.contains(*item))
+            .count()
+    }
+
+    #[test]
+    fn the_status_bar_never_draws_fewer_keys_than_it_does_today() {
+        // LO QUE ESTE TEST ATA, y lo que NINGUN test ataba antes.
+        //
+        // `the_discovery_keys_survive_in_both_bars_with_a_long_status` ata que
+        // `[?] help` y `[q]uit` SOBREVIVEN —poniendolas las primeras— pero NO ata
+        // NADA del ancho de la barra ENTERA. Con eso, la constante puede crecer sin
+        // limite y el unico sintoma es que las teclas del final dejan de dibujarse,
+        // en silencio y con la suite verde.
+        //
+        // MEDIDO en este ciclo con el binario recompilado, a 80 columnas y con el
+        // estado `ready`: `JIRA_BOARD_KEYS` mide 97 columnas y la linea compuesta
+        // 105, contra las 77 que se dibujan. Se pierden `[p]repare` a medias y
+        // `[v]erify` y `[w]orktree` ENTERAS — o sea que **la tecla que T16 anade no
+        // se ve nunca**. Es el defecto que T14b arreglo, reintroducido.
+        //
+        // ESTE TEST NO CIERRA ESE DEFECTO: lo ACOTA. Cerrarlo pide una decision de
+        // producto que no es del coder —las 9 teclas no caben con etiqueta en las
+        // 69 columnas que deja `ready`, ni acortandolas al maximo— y hasta que se
+        // tome, lo que no puede pasar es que la cuenta EMPEORE sin que nadie se
+        // entere. Se mide en COLUMNAS y sobre la PANTALLA DIBUJADA, con el estado
+        // mas corto Y con uno realista.
+        for (name, keys, floor, mut app) in [
+            (
+                "jira",
+                JIRA_BOARD_KEYS,
+                JIRA_KEYS_DRAWN_WITH_SHORTEST_STATUS,
+                board_with_assigned_pane("%260", false),
+            ),
+            (
+                "tmux",
+                TMUX_BOARD_KEYS,
+                TMUX_KEYS_DRAWN_WITH_SHORTEST_STATUS,
+                tmux_board(),
+            ),
+        ] {
+            app.status = SHORTEST_STATUS.to_string();
+            let bar = drawn_status_bar(&app);
+            let drawn = keys_drawn_whole(keys, &bar);
+            assert_eq!(
+                drawn, floor,
+                "la barra de `{}` dibuja {} teclas enteras con el estado mas corto y \
+                 la constante dice {}: si BAJO, alguien alargo la barra y hay teclas \
+                 que ya no se ven; si SUBIO, actualiza el numero.\n[{}]",
+                name, drawn, floor, bar
+            );
+
+            // Y LA LINEA COMPUESTA NUNCA PASA DE LO QUE SE DIBUJA. Es la sonda de
+            // que estamos leyendo la PANTALLA: sin esto, un `drawn_status_bar` roto
+            // que devolviera la constante entera contaria todas las teclas.
+            assert!(
+                columns(bar.trim_end()) <= DRAWN_STATUS_COLS,
+                "la barra de `{}` mide {} columnas para las {} que hay:\n[{}]",
+                name,
+                columns(bar.trim_end()),
+                DRAWN_STATUS_COLS,
+                bar
+            );
+
+            // Y CUAL ES LA ULTIMA ENTERA, porque la CUENTA sola es insensible a que
+            // la barra crezca por dentro del corte — medido: alargar `[s] send`
+            // dejaba la cuenta de tmux en 6 y el test en verde.
+            let last = keys
+                .split("  ")
+                .filter(|item| !item.is_empty())
+                .filter(|item| bar.contains(*item))
+                .last()
+                .unwrap_or("");
+            let expected = LAST_KEY_DRAWN
+                .iter()
+                .find(|(b, _)| *b == name)
+                .map(|(_, k)| *k)
+                .unwrap_or("");
+            assert_eq!(
+                last, expected,
+                "la ultima tecla entera de la barra de `{}` es «{}» y se esperaba \
+                 «{}»: la barra cambio de ancho.\n[{}]",
+                name, last, expected, bar
+            );
+
+            // Y EL ANCHO DE LA CONSTANTE, en COLUMNAS. Es la medida que no se puede
+            // esquivar: cualquier letra que se anada a la barra la mueve, quepa o no
+            // quepa en la pantalla.
+            let expected_cols = KEY_COLUMNS
+                .iter()
+                .find(|(b, _)| *b == name)
+                .map(|(_, c)| *c)
+                .unwrap_or(0);
+            assert_eq!(
+                columns(keys),
+                expected_cols,
+                "la barra de `{}` mide {} columnas de teclas y la constante dice {}: \
+                 con el estado mas corto solo se dibujan {}.\n[{}]",
+                name,
+                columns(keys),
+                expected_cols,
+                key_budget_for(SHORTEST_STATUS),
+                keys
+            );
+
+            // CON UN ESTADO REALISTA SE DIBUJAN MENOS, no las mismas: *mide con los
+            // datos reales del usuario, no con el caso mas corto*. Sin esta segunda
+            // medida, el suelo de arriba se leeria como "la barra cabe", que es
+            // exactamente la lectura que trajo hasta aqui.
+            app.status = REALISTIC_STATUS.to_string();
+            let realistic = keys_drawn_whole(keys, &drawn_status_bar(&app));
+            assert!(
+                realistic < drawn,
+                "con el estado realista la barra de `{}` dibuja {} teclas y con el \
+                 mas corto {}: un estado mas largo tiene que dejar MENOS sitio",
+                name,
+                realistic,
+                drawn
+            );
+        }
+    }
+
+    #[test]
+    fn the_key_budget_shrinks_when_the_status_grows() {
+        // SONDA DE CONTROL del test de arriba: hay que demostrar que la medida PUEDE
+        // fallar, o "cabe" no significa nada.
+        //
+        // 1. Una barra UNA COLUMNA mas larga de lo que cabe tiene que NO caber. Sin
+        //    esto, un `key_budget_for` que devolviera `usize::MAX` dejaria el test
+        //    de arriba pasando con cualquier constante.
+        let budget = key_budget_for(SHORTEST_STATUS);
+        let fits: String = std::iter::repeat_n('x', budget).collect();
+        let over: String = std::iter::repeat_n('x', budget + 1).collect();
+        assert!(columns(&fits) <= budget, "sonda: {} columnas caben", budget);
+        assert!(
+            columns(&over) > budget,
+            "sonda: {} columnas NO caben, o la comprobacion de arriba no puede fallar",
+            budget + 1
+        );
+
+        // 2. Y EL PRESUPUESTO DEPENDE DEL ESTADO, que es el error que costo un
+        //    ciclo: las teclas no tienen 77 columnas para ellas solas, comparten la
+        //    linea con el estado.
+        assert!(
+            key_budget_for(REALISTIC_STATUS) < key_budget_for(SHORTEST_STATUS),
+            "un estado mas largo tiene que dejar MENOS sitio a las teclas: {} contra {}",
+            key_budget_for(REALISTIC_STATUS),
+            key_budget_for(SHORTEST_STATUS)
+        );
+
+        // 3. LOS ESTADOS SON DE PRODUCCION, atados contra `app.rs` como hace el test
+        //    de la cabeza: un literal copiado deja de medir el caso real en cuanto
+        //    alguien reescribe el mensaje.
+        assert!(
+            include_str!("app.rs").contains("continuous off · "),
+            "«continuous off · » ya no existe en `app.rs`: este test estaria midiendo \
+             el ancho de un estado que el usuario no ve"
+        );
+    }
+
     /// COLUMNAS DE ESTADO POR ENCIMA DE LAS CUALES NI LA CABEZA CABE, y hay que
     /// decirlo con el numero real en vez de prometer que se ve siempre.
     ///
@@ -7855,6 +8085,139 @@ mod tests {
                 "sonda: `{}` no puede documentar `z`, o la comprobacion de arriba no \
                  podria fallar nunca",
                 name
+            );
+        }
+    }
+
+    /// Las teclas que `main.rs` ata en un brazo, LEIDAS DEL FUENTE. Es la fuente
+    /// INDEPENDIENTE de la poblacion: lo que el binario hace de verdad, y no lo
+    /// que la barra dice que hace.
+    ///
+    /// Fuera los ALIAS DE NAVEGACION (`h/j/k/l`): la barra los anuncia como
+    /// `[←→↑↓] nav` y no como letras sueltas, asi que exigirlos con su propio
+    /// `[x]` seria pedirle a la barra algo que nunca ha dicho.
+    fn keys_bound_in(func: &str) -> Vec<char> {
+        let arm = key_arm(func);
+        let mut found: Vec<char> = arm
+            .split("KeyCode::Char('")
+            .skip(1)
+            .filter_map(|s| s.chars().next())
+            .filter(|c| !matches!(c, 'h' | 'j' | 'k' | 'l'))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// Todas las teclas que un texto de barra NOMBRA, en cualquiera de sus formas:
+    /// `[s]tart`, `[J/K] swimlane` y `[1-9] lane`. `announced_keys` solo coge los
+    /// `[x]` de UNA letra —es lo que necesita quien busca teclas de `Char` sueltas—
+    /// y con eso una barra que anunciara `J` solo dentro de `[J/K]` pareceria no
+    /// nombrarla. Aqui la pregunta es otra: *¿puede el usuario DESCUBRIRLA?*, y
+    /// para eso `[J/K]` cuenta.
+    fn keys_named_by(text: &str) -> Vec<char> {
+        text.split('[')
+            .skip(1)
+            .filter_map(|s| s.split_once(']'))
+            .flat_map(|(k, _)| k.chars().collect::<Vec<_>>())
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '?')
+            .collect()
+    }
+
+    #[test]
+    fn the_bars_name_every_key_that_main_binds() {
+        // EL HUECO QUE CIERRA, y por que el test de al lado no lo tapaba.
+        //
+        // `every_key_the_bars_drop_is_in_the_help` DERIVA SU POBLACION DE LA PROPIA
+        // CONSTANTE que quiere proteger, asi que una tecla RETIRADA de la constante
+        // sale tambien de la poblacion y no queda nada que comprobar: la cota
+        // `checked >= 6` la absorbe. MEDIDO en este ciclo — borrar `[v]erify` de
+        // `JIRA_BOARD_KEYS` dejaba los 682 tests VERDES, y borrar `[p]repare`
+        // tambien. *Una sonda que deriva su poblacion de lo que quiere proteger no
+        // protege nada.*
+        //
+        // Aqui la poblacion sale de `main.rs`, que es INDEPENDIENTE de la barra: si
+        // el binario ata una tecla, la barra tiene que nombrarla. Retirar una tecla
+        // de la constante sin desatarla del binario TUMBA este test.
+        //
+        // Es el reverso exacto de `every_key_the_jira_board_names_really_exists`
+        // —que va de la barra al codigo— y hacen falta LOS DOS: aquel caza teclas
+        // INVENTADAS, este caza teclas PERDIDAS.
+        //
+        // LAS DOS BARRAS, porque *cerrar un defecto en una poblacion obliga a mirar
+        // las hermanas*: este defecto es T14b reintroducido, y llego hasta aqui
+        // justamente por arreglar una barra y no la otra.
+        for (name, func, keys) in [
+            ("jira", "fn on_jira_board_key", JIRA_BOARD_KEYS),
+            ("tmux", "fn on_tmux_board_key", TMUX_BOARD_KEYS),
+        ] {
+            let bound = keys_bound_in(func);
+            assert!(
+                bound.len() >= 6,
+                "`{}` solo declaro {} teclas: si el parseo de `main.rs` se rompe, \
+                 este test pasa sin medir nada",
+                func,
+                bound.len()
+            );
+            let named = keys_named_by(keys);
+            for c in &bound {
+                assert!(
+                    named.contains(c),
+                    "`main.rs` ata `{}` en `{}` y la barra de `{}` NO la nombra: una \
+                     tecla que el usuario no puede descubrir no existe para el.\n[{}]",
+                    c,
+                    func,
+                    name,
+                    keys
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_population_of_the_bars_is_read_from_an_independent_source() {
+        // SONDA DE CONTROL del test de arriba: hay que demostrar que PUEDE fallar,
+        // porque su valor entero esta en cazar la tecla que se cae de la constante.
+        //
+        // Se retira una tecla de una COPIA de la constante y se comprueba que la
+        // poblacion leida de `main.rs` la echa de menos. Sin esto, un
+        // `keys_bound_in` que devolviera la lista vacia dejaria el test de arriba
+        // pasando sin mirar nada — que es exactamente el fallo que este ciclo
+        // cierra, repetido un nivel mas abajo.
+        for (name, func, keys, dropped) in [
+            ("jira", "fn on_jira_board_key", JIRA_BOARD_KEYS, 'v'),
+            ("tmux", "fn on_tmux_board_key", TMUX_BOARD_KEYS, 'y'),
+        ] {
+            let bound = keys_bound_in(func);
+            assert!(
+                bound.contains(&dropped),
+                "`main.rs` tiene que atar `{}` en `{}`, o esta sonda no mide nada",
+                dropped,
+                func
+            );
+            // La constante SIN esa tecla: lo que quedaria si alguien la borrase.
+            let mutated: String = keys
+                .split("  ")
+                .filter(|part| !part.starts_with(&format!("[{}]", dropped)))
+                .collect::<Vec<_>>()
+                .join("  ");
+            let named = keys_named_by(&mutated);
+            assert!(
+                !named.contains(&dropped),
+                "la mutacion de `{}` no llego a quitar `{}`: la sonda estaria \
+                 midiendo la constante intacta.\n[{}]",
+                name,
+                dropped,
+                mutated
+            );
+            assert!(
+                bound.iter().any(|c| !named.contains(c)),
+                "con `{}` fuera de la barra de `{}`, la poblacion de `main.rs` \
+                 tendria que echar en falta algo — y no lo echa: la fuente no es \
+                 independiente.\n[{}]",
+                dropped,
+                name,
+                mutated
             );
         }
     }
