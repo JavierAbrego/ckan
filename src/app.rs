@@ -4170,7 +4170,7 @@ impl App {
     /// 2. **¿Hay repo mapeado?** Es de donde salio lo desplegado y el `cwd` del
     ///    pane.
     /// 3. **¿Consta el Pull Request?** De ahi sale la rama, que es lo que dice QUE
-    ///    se desplegó. Adivinarla mandaria a comprobar otra cosa.
+    ///    se desplego. Adivinarla mandaria a comprobar otra cosa.
     ///
     /// La url de produccion SI puede faltar y eso NO es una puerta: es el estado de
     /// todos los `config.toml` que ya existen, asi que el prompt se escribe igual y

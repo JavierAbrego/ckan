@@ -2718,7 +2718,7 @@ const NO_PROD_URL: &str =
 ///
 /// # LOS CUATRO DATOS
 ///
-/// Clave de la story, URL de produccion, QUE se desplegó (la rama) y el repo. Los
+/// Clave de la story, URL de produccion, QUE se desplego (la rama) y el repo. Los
 /// cuatro van SIEMPRE, y la url tambien cuando no consta: lo que cambia es lo que
 /// dice, no si esta. *Una linea que desaparece deja un prompt que parece
 /// completo.*
