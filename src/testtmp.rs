@@ -136,6 +136,13 @@ fn is_alive(pid: u32) -> bool {
 /// cuatro servidores de la suite tenian el mismo defecto, y arreglar solo el que
 /// se vio fallar seria arreglar la instancia y dejar la clase.
 ///
+/// Y LA CLASE NO ACABA AQUI: esto arregla los fixtures, o sea NUESTRO lado del
+/// cable. El cliente de verdad tenia el mismo agujero y por el salia el mismo
+/// `os error 4`, pero convertido en `lost contact with …` en la barra del
+/// usuario. Lo cierra `jira::Uninterrupted`, que es este mismo reintento puesto
+/// en el transporte de `ureq`. Arreglar solo esta mitad habria dejado el defecto
+/// vivo justo en el codigo que se ejecuta en produccion.
+///
 /// `EINTR` se reintenta; cualquier otro error si es el final.
 pub fn read_uninterrupted(sock: &mut impl std::io::Read, buf: &mut [u8]) -> usize {
     loop {
