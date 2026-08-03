@@ -221,13 +221,27 @@ pub(crate) const MERGE_UNCONFIRMED_MARK: &str = "⚑ merge unconfirmed";
 /// dispare el despliegue. Es lo contrario de `⇧ merged`, que informa de un
 /// desenlace y no pide nada.
 ///
-/// # DICE "READY", NO "DEPLOYED"
+/// # NOMBRA LA ACCION PENDIENTE, NO UN ESTADO ALCANZADO
 ///
 /// Y no es una preferencia de redaccion: **ckan no despliega**. Lo que consta es
 /// que hay un prompt escrito y una sesion abierta con el delante. El usuario fue
 /// explicito al respecto: *"si veo una marca que parece «desplegado» y no lo esta,
 /// me fio de algo que no paso"*. Tampoco dice "deploying", que afirmaria un
 /// despliegue en curso que nadie ha lanzado.
+///
+/// LA FORMA VERBAL ES LO QUE DECIDE, y esto costo un hallazgo de auditoria. El
+/// texto anterior era `⚑ deploy ready`, que admite DOS lecturas: *"listo para
+/// desplegar"* (la correcta) y *"listo, ya esta"* (falsa). Y sobre una tarjeta cuyo
+/// PR ya esta mergeado la segunda es la mas natural, porque el usuario viene de leer
+/// `⇧ merged` y el paso siguiente en su cabeza es el despliegue. `ready to deploy`
+/// solo tiene una lectura: el infinitivo nombra algo que TODAVIA no ha pasado.
+///
+/// Que la marca sea de la familia `⚑` lo mitigaba en parte —pide accion— pero **el
+/// texto contradecia al simbolo, y el texto es lo que se lee**. Lo ata
+/// `the_deploy_mark_never_reads_as_already_deployed`, que prohibe la CLASE de
+/// palabras (`deployed`, `done`, `finished`, `complete`) en vez de comparar con el
+/// literal nuevo: un test que solo compara con el literal no impide que el siguiente
+/// lo vuelva a romper.
 ///
 /// # LO QUE HAY DETRAS NO ES UN FLAG
 ///
@@ -236,10 +250,10 @@ pub(crate) const MERGE_UNCONFIRMED_MARK: &str = "⚑ merge unconfirmed";
 /// cerrara el pane, que es como termina este flujo. Ver la decision 11 de T15.
 ///
 /// Vive junto a las otras porque su longitud es el mismo supuesto fragil: tiene que
-/// caber en la seccion mas estrecha (23 columnas de texto a 80x24). MEDIDO: 14
-/// columnas, 16 con el `⟳ ` de continuous delante. No cambia el peor caso, que
-/// sigue siendo `⚑ merge unconfirmed` con 19. Se mide con las demas en
-/// `every_review_mark_fits_the_narrowest_section`.
+/// caber en la seccion mas estrecha (23 columnas de texto a 80x24). MEDIDO EN LA
+/// PANTALLA DIBUJADA a 80x24: 17 columnas, 19 con el `⟳ ` de continuous delante. No
+/// cambia el peor caso, que sigue siendo `⚑ merge unconfirmed` con 19 (21 con el
+/// `⟳ `). Se mide con las demas en `every_review_mark_fits_the_narrowest_section`.
 ///
 /// NO lleva la tecla dentro, igual que `⚑ polling stopped`: no cabe, y ademas aqui
 /// lo que hay que hacer no es pulsar una tecla de ckan sino entrar en el pane.
@@ -248,7 +262,7 @@ pub(crate) const MERGE_UNCONFIRMED_MARK: &str = "⚑ merge unconfirmed";
 /// PANTALLA vive en `app.rs`, que es el unico sitio con el montaje capaz de llevar
 /// una story hasta la preparacion. Un literal copiado alli seguiria en verde si el
 /// texto cambiara aqui.
-pub(crate) const DEPLOY_READY_MARK: &str = "⚑ deploy ready";
+pub(crate) const DEPLOY_READY_MARK: &str = "⚑ ready to deploy";
 
 /// Ancho de la seccion mas estrecha que llega a dibujarse, en columnas.
 ///
@@ -316,6 +330,30 @@ pub fn drawn_cards(app: &App, w: u16, h: u16) -> String {
     let full = drawn_screen(app, w, h);
     let lines: Vec<&str> = full.lines().collect();
     lines[..lines.len().saturating_sub(2)].join("\n")
+}
+
+/// SOLO LA BARRA DE ESTADO del tablero dibujado a `w`x`h`, sin el marco ni el
+/// espacio de apertura: lo que el usuario LEE, en columnas.
+///
+/// Es hermana de `drawn_cards` y vive aqui por lo mismo: el unico modulo con el
+/// montaje capaz de llevar una story hasta la PREPARACION del despliegue es
+/// `app.rs`, y sin esto tendria que medir el ancho sobre `App::status` —la cadena
+/// de entrada— en vez de sobre la pantalla. *Un texto que no se renderiza no
+/// existe*, y la barra no hace wrap: lo que no cabe se descarta EN SILENCIO.
+///
+/// La barra es la penultima fila (la ultima es el borde inferior del bloque
+/// exterior), igual que asume `drawn_cards` al quitar dos.
+#[cfg(test)]
+pub fn drawn_bar(app: &App, w: u16, h: u16) -> String {
+    let screen = drawn_screen(app, w, h);
+    let lines: Vec<&str> = screen.lines().collect();
+    let bar = lines
+        .get(lines.len().saturating_sub(2))
+        .copied()
+        .unwrap_or_default();
+    // Fuera el `│` de cada lado y el espacio de apertura del `Span`.
+    let inner: String = bar.chars().skip(2).collect();
+    inner.trim_end_matches('│').to_string()
 }
 
 pub fn draw(f: &mut Frame, app: &App) {
@@ -1176,10 +1214,12 @@ fn pane_mark(app: &App, key: &str, dev: bool, sel: bool, color: Color) -> Vec<Sp
     // pago contra `⇧ approved`.
     //
     // Y por eso es `⚑` y no `⇧`: el `⚑` significa "algo espera por ti", y aqui lo
-    // que espera es el usuario. La palabra es "deploy ready" y NO "deployed" ni
-    // "deploying": nada se ha desplegado y ckan no va a desplegar nada. El usuario
-    // fue explicito — *"si veo una marca que parece «desplegado» y no lo esta, me
-    // fio de algo que no paso"*.
+    // que espera es el usuario. La frase es "ready to deploy" —un infinitivo, o sea
+    // algo que TODAVIA no ha pasado— y NO "deployed", "deploying" ni el "deploy
+    // ready" que tenia antes, que se leia igual de bien como "listo, ya esta". Nada
+    // se ha desplegado y ckan no va a desplegar nada. El usuario fue explicito —
+    // *"si veo una marca que parece «desplegado» y no lo esta, me fio de algo que no
+    // paso"*. Ver `DEPLOY_READY_MARK`.
     //
     // Sigue perdiendo contra el bloqueo de la sesion, igual que todas: eso es lo
     // que esta parado AHORA.
@@ -1905,11 +1945,12 @@ const JIRA_HELP: &str = "\
    normal order is merge, clean up, then deploy — a prompt
    in there would be gone exactly when you need it.
 
-   The card then reads ⚑ deploy ready. It carries the ⚑ of
-   'needs you' because that is what it means: the session is
-   sitting there waiting on you. It says ready and not
-   deployed, because nothing was deployed. That mark is not
-   a stored flag — ckan looks at the disk and at the pane
+   The card then reads ⚑ ready to deploy. It carries the ⚑
+   of 'needs you' because that is what it means: the session
+   is sitting there waiting on you. It names what is still
+   PENDING and never says deployed, because ckan does not
+   deploy — YOU fire it, from that pane. That mark is not a
+   stored flag — ckan looks at the disk and at the pane
    every time it draws, so it disappears by itself when you
    close the pane or delete the prompt.
 
@@ -3187,12 +3228,23 @@ pub(crate) const PREPARE_CONFIRM_KEYS: &str = "[y] prepare · any other key canc
 
 /// Lo que dice el cuadro justo antes de aceptar.
 ///
-/// Dice EXPLICITAMENTE que no se despliega nada, porque es lo que el usuario pidio
-/// leer: *"si veo una marca que parece «desplegado» y no lo esta, me fio de algo
-/// que no paso"*. La frase que va debajo del boton es donde ese aviso vale.
+/// # DICE LAS DOS COSAS: QUE CKAN NO DESPLIEGA, Y QUE EL DISPARO ES DEL USUARIO
 ///
-/// MEDIDO: 58 columnas, que caben en las 59 del interior a 80x24.
-const PREPARE_CLOSING: &str = "Nothing is deployed. The session waits for you.";
+/// Lo primero porque es lo que el usuario pidio leer: *"si veo una marca que parece
+/// «desplegado» y no lo esta, me fio de algo que no paso"*. Lo segundo porque sin
+/// ello no sabe QUE HACER DESPUES — y **aqui es donde decide**, que es donde un
+/// aviso vale. La version anterior decia *"Nothing is deployed. The session waits
+/// for you."*: afirmaba el estado de AHORA sin decir que ckan no va a desplegar
+/// nunca, y dejaba el disparo sin dueno. La unica frase que nombraba al dueno
+/// —*"the person at this terminal fires the deployment"*— vive dentro del fichero
+/// del prompt, que lee el Claude del pane y NO el usuario.
+///
+/// El cuadro del merge y el de `w` ya llevan su frase de cierre; esta es la de este.
+///
+/// MEDIDO EN LA PANTALLA DIBUJADA a 80x24: 57 columnas para las 60 del interior, y
+/// el cuadro sale con sus NUEVE filas —las que hay— asi que no empuja a ninguna
+/// fuera. Lo ata `the_prepare_box_says_ckan_will_not_deploy_before_accepting`.
+const PREPARE_CLOSING: &str = "ckan does NOT deploy. You fire the deploy from that pane.";
 
 /// Lo que la fila de la url dice cuando no consta.
 ///
@@ -3212,8 +3264,9 @@ const PREPARE_NO_URL: &str = "not recorded — published by an older ckan";
 /// # QUE SE ACEPTA AQUI, Y QUE NO
 ///
 /// Se acepta escribir un fichero y abrir un pane. **NO se acepta desplegar**: ckan
-/// no habla con Jenkins por ningun camino, y el pie del cuadro lo dice con todas
-/// las letras. El disparo real lo da el usuario despues, dentro de esa sesion.
+/// no habla con Jenkins por ningun camino, y `PREPARE_CLOSING` lo dice con todas
+/// las letras ANTES de aceptar —y dice tambien de quien es el disparo, que es lo que
+/// el usuario no sabia—. El disparo real lo da el, despues, dentro de esa sesion.
 ///
 /// # LA RUTA DEL PROMPT VA EN SU PROPIA FILA
 ///
@@ -5060,7 +5113,8 @@ mod tests {
             MERGE_UNCONFIRMED_MARK,
             // Y la del despliegue preparado, que entra el dia que nace por la misma
             // razon que las dos de arriba: su longitud es el mismo supuesto fragil.
-            // MEDIDO: 14 columnas, 16 con el `⟳ `, asi que no mueve el peor caso.
+            // MEDIDO: 17 columnas, 19 con el `⟳ `, asi que no mueve el peor caso —
+            // que sigue siendo `⚑ merge unconfirmed` con 21.
             DEPLOY_READY_MARK,
         ] {
             let worst = format!("⟳ {}", mark);
@@ -6416,6 +6470,13 @@ mod tests {
             APPROVED_MARK,
             CHANGES_MARK,
             POLLING_STOPPED_MARK,
+            // La del despliegue preparado entra en la lista por la MISMA razon que
+            // las otras cinco, y este ciclo enseño por que hacia falta: al cambiar su
+            // texto, la ayuda se quedo describiendo `⚑ deploy ready` —la redaccion
+            // que el arreglo RETIRO por leerse como "ya esta"— y nada lo detectaba.
+            // *Una marca que la ayuda explica con otro texto es peor que una sin
+            // explicar*: manda a buscar algo que no se pinta.
+            DEPLOY_READY_MARK,
         ] {
             assert!(
                 JIRA_HELP.contains(mark),
@@ -7532,11 +7593,14 @@ mod tests {
             "y el principio de la ruta, para saber DONDE queda:\n{}",
             screen
         );
-        // LA FRASE QUE DICE QUE AQUI NO SE DESPLIEGA NADA, dibujada. Es lo que el
-        // usuario pidio poder leer antes de aceptar.
+        // LA FRASE QUE DICE QUE CKAN NO DESPLIEGA, dibujada. Es lo que el usuario
+        // pidio poder leer antes de aceptar. Sale de la CONSTANTE y no de un literal
+        // copiado: reescribirla aqui dejaria este test verde buscando una frase que
+        // el cuadro ya no pinta. Lo que ATA su contenido es
+        // `the_prepare_box_says_ckan_will_not_deploy_before_accepting`.
         assert!(
-            screen.contains("Nothing is deployed"),
-            "el cuadro tiene que decir que no se despliega nada:\n{}",
+            screen.contains(PREPARE_CLOSING),
+            "el cuadro tiene que decir que ckan no despliega:\n{}",
             screen
         );
         // Y NINGUNA PALABRA QUE AFIRME UN DESPLIEGUE.
@@ -7726,7 +7790,10 @@ mod tests {
             "pull request",
             "repo",
             "writes the prompt to",
-            "Nothing is deployed",
+            // La frase de cierre ENTERA y no un trozo: es la que dice que ckan no
+            // despliega y de quien es el disparo, o sea justo lo que se perderia si
+            // el cuadro empujara una fila fuera.
+            PREPARE_CLOSING,
         ] {
             assert!(
                 screen.contains(needle),
@@ -7761,6 +7828,99 @@ mod tests {
             "las filas del cuadro no miden todas el interior ({:?}):\n{}",
             widths,
             screen
+        );
+    }
+
+    #[test]
+    fn the_prepare_box_says_ckan_will_not_deploy_before_accepting() {
+        // DONDE EL USUARIO DECIDE ES DONDE TIENE QUE LEERLO. El cuadro se dibuja
+        // ANTES de aceptar, asi que esta es la ultima pantalla en la que puede
+        // enterarse de dos cosas que hasta esta ronda no le decia NADIE:
+        //
+        //   1. que ckan NO va a desplegar —la frase que lo explicaba vivia dentro
+        //      del fichero del prompt, que lee la maquina y no el—, y
+        //   2. que el disparo es SUYO.
+        //
+        // Se lee de la PANTALLA DIBUJADA a 80x24 y no de la constante: el cuadro
+        // recorta cada fila al interior y no hace scroll, o sea que una frase
+        // correcta que no quepa desaparece SIN MARCA.
+        let mut a = board_with_assigned_pane("%260", true);
+        a.mode = crate::app::Mode::PrepareConfirm(prepare_mode(Some(
+            "https://github.com/revoluciontech/revolucionmusic.com/pull/128",
+        )));
+        let screen = render_board(&a, 80, 24);
+
+        // 1. QUE CKAN NO DESPLIEGA, con el nombre del producto dentro: "nothing is
+        // deployed" a secas describe el instante y no promete nada del siguiente.
+        assert!(
+            screen.contains("ckan does NOT deploy"),
+            "el cuadro tiene que decir que ckan NO despliega, a 80x24:\n{}",
+            screen
+        );
+        // 2. Y DE QUIEN ES EL DISPARO.
+        assert!(
+            screen.contains("You fire the deploy"),
+            "y de quien es el disparo:\n{}",
+            screen
+        );
+        // Y LA FRASE ENTERA, sin recortar: `clip_value` corta por el final, asi que
+        // media frase seguiria conteniendo la primera mitad y pasaria lo de arriba
+        // mientras el usuario pierde la instruccion. Es *un recorte que deja la frase
+        // incompleta es peor que no decirla*.
+        assert!(
+            screen.contains(PREPARE_CLOSING),
+            "la frase de cierre no se dibuja ENTERA ({} columnas) a 80x24:\n{}",
+            columns(PREPARE_CLOSING),
+            screen
+        );
+
+        // SONDA DE CONTROL: la comprobacion de arriba PUEDE fallar. Una frase mas
+        // larga que el interior se recorta y deja de encontrarse — que es el modo de
+        // fallo que este test vigila, no una hipotesis.
+        let inner = screen
+            .lines()
+            .filter(|l| l.contains('\u{2551}'))
+            .map(|l| {
+                columns(
+                    &l.chars()
+                        .skip_while(|c| *c != '\u{2551}')
+                        .skip(1)
+                        .take_while(|c| *c != '\u{2551}')
+                        .collect::<String>(),
+                )
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            inner > 0,
+            "sonda: el cuadro tiene que estar dibujado para medir su interior:\n{}",
+            screen
+        );
+        assert!(
+            columns(PREPARE_CLOSING) <= inner,
+            "sonda: la frase mide {} columnas y el interior son {}",
+            columns(PREPARE_CLOSING),
+            inner
+        );
+        // Y el recorte que la dibujaria PIERDE el final de una frase que no cabe. Es
+        // el mismo `clip_value` que usa el cuadro, con el mismo presupuesto:
+        // demuestra que la busqueda literal de arriba caza el caso malo en vez de
+        // pasar sola. El sufijo se dimensiona contra el interior MEDIDO, no contra
+        // un numero cableado que se quedaria obsoleto si el cuadro cambiara de ancho.
+        let ending = " · and the rest of the sentence, which does not fit";
+        let too_long = format!("{}{}", PREPARE_CLOSING, ending);
+        assert!(
+            columns(&too_long) > inner,
+            "sonda: la frase de control ({} columnas) tiene que pasarse del interior \
+             ({})",
+            columns(&too_long),
+            inner
+        );
+        assert!(
+            !clip_value(&too_long, inner).contains("does not fit"),
+            "sonda: `clip_value` tiene que PERDER el final de una frase que no cabe, \
+             o encontrar la de verdad en la pantalla no probaria nada: [{}]",
+            clip_value(&too_long, inner)
         );
     }
 }

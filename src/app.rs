@@ -287,6 +287,31 @@ impl Prepare {
     }
 }
 
+/// LO QUE LA BARRA DICE DESPUES DE PREPARAR: que el disparo es del usuario.
+///
+/// # POR QUE ESTA FRASE EXISTE
+///
+/// Porque sin ella el usuario no sabe QUE HACER DESPUES. ckan abre el pane, escribe
+/// el prompt y se aparta, y hasta esta ronda la unica frase que decia de quien es el
+/// disparo —*"the person at this terminal fires the deployment"*— vivia DENTRO del
+/// fichero del prompt, que lee el Claude del pane y no el usuario. *Un aviso vale
+/// donde el usuario ya esta mirando*, y justo despues de aceptar lo que mira es la
+/// barra.
+///
+/// # EL ANCHO
+///
+/// MEDIDO en columnas contra las 77 de la LINEA ENTERA (el estado y las teclas
+/// comparten presupuesto) y con `VT-104`, la clave larga del usuario: el estado
+/// completo mide 55 columnas en su brazo mas largo. Por encima de 59 no cabe
+/// NINGUNA tecla, asi que quien alargue esta frase cuatro columnas mas deja al
+/// usuario sin `[?] help` ni `[q]uit`. Lo mide
+/// `the_prepare_status_says_who_fires_and_keeps_the_keys`.
+///
+/// Dice "there" y no "from the pane" por eso mismo: el segmento anterior YA nombra
+/// el pane (`deploy pane ready` / `deploy pane reused`), asi que repetirlo costaba
+/// ocho columnas para no decir nada nuevo.
+pub(crate) const PREPARE_STATUS_TAIL: &str = "you fire the deploy there";
+
 /// El merge que espera confirmacion.
 ///
 /// Lleva TODO resuelto —clave, rama, PR y destino— y no la posicion de la tarjeta:
@@ -3898,21 +3923,41 @@ impl App {
             server.as_ref().map(|(s, w)| (s.as_str(), w.as_str())),
         ) {
             Ok(done) => {
-                // LO QUE CKAN HIZO VA DELANTE y la ruta —el campo de longitud
-                // libre— detras, que es la regla de la barra.
+                // LO QUE CKAN HIZO VA DELANTE —la clave y el pane— y el texto de
+                // longitud libre detras, que es la regla de la barra.
                 //
-                // Dice "prepared" y NO "deployed": nada se ha desplegado, y una
-                // barra que afirmara lo segundo haria que el usuario se fiara de
-                // algo que no paso. La misma palabra que la marca de la tarjeta.
+                // # POR QUE LA COLA DICE QUE EL DISPARO ES DEL USUARIO
+                //
+                // Porque en NINGUNA otra cosa que el usuario mire se lo decimos. La
+                // frase que lo explica —*"the person at this terminal fires the
+                // deployment"*— vive dentro del FICHERO DEL PROMPT, y ese fichero lo
+                // lee el Claude del pane, no el usuario. *Un aviso vale donde el
+                // usuario ya esta mirando*, y despues de aceptar lo que mira es esta
+                // barra.
+                //
+                // # Y POR QUE YA NO LLEVA LA RUTA
+                //
+                // La llevaba, y MEDIDA en columnas con la clave larga del usuario
+                // daba 96 para las 77 de la linea entera: se comia las teclas
+                // ENTERAS y ademas se cortaba a si misma. No es informacion perdida
+                // en silencio —la ruta se ENSENA en el cuadro justo antes de
+                // aceptar, con su propia fila y recortada por el medio— y el pane
+                // que la lee esta abierto delante. En los brazos de ERROR si sigue,
+                // porque alli es el unico rastro que queda.
+                //
+                // MEDIDO en columnas sobre la pantalla dibujada, con `VT-104` —la
+                // clave larga del usuario— y el brazo mas largo: 55 columnas, por
+                // debajo de las 59 a partir de las cuales no cabe ninguna tecla. Lo
+                // ata `the_prepare_status_says_who_fires_and_keeps_the_keys`.
                 self.status = format!(
-                    "{} · {} · nothing deployed · {}",
+                    "{} · {} · {}",
                     key,
                     if done.reused_pane {
                         "deploy pane reused"
                     } else {
                         "deploy pane ready"
                     },
-                    done.prompt_path.display()
+                    PREPARE_STATUS_TAIL
                 );
                 // El registro del pane, para que el segundo `p` no abra otro.
                 self.store.set_deploy_pane(&key, &done.pane_id);
@@ -18725,6 +18770,71 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         (a, repo, scratch)
     }
 
+    /// Igual, pero con la CLAVE DEL PROYECTO y la de la story elegibles.
+    ///
+    /// Existe porque *los anchos se miden con los datos REALES del usuario, no con
+    /// el caso mas corto*: `RM-9` son cuatro columnas y `VT-104` son seis, y en T12
+    /// esa diferencia costo un bloqueante —un aviso cabia con la clave corta y se
+    /// cortaba con la larga—. Los tests de ancho de la barra piden la larga.
+    fn merged_story_ready_to_prepare_keyed(
+        name: &str,
+        pr_url: Option<&str>,
+        project: &str,
+        key: &str,
+    ) -> (ScratchApp, std::path::PathBuf, crate::testtmp::Scratch) {
+        use crate::jira::Story;
+        use crate::jira_board::ProjectLane;
+        let scratch = crate::testtmp::Scratch::new(name);
+        let repo = scratch.join("revolucionmusic.com");
+        std::fs::create_dir_all(&repo).expect("el repo de mentira");
+        let repo_for_app = repo.clone();
+        let project_for_app = project.to_string();
+        let board = JiraBoard {
+            lanes: vec![ProjectLane::new(
+                project.to_string(),
+                "revolucionmusic".into(),
+                vec![Story {
+                    key: key.to_string(),
+                    summary: "Arreglar el reproductor".into(),
+                    status: "In Review".into(),
+                    status_category: "new".into(),
+                    attachments: Vec::new(),
+                    description: String::new(),
+                    description_truncated: false,
+                }],
+            )],
+        };
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board,
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: "https://example.atlassian.net".into(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::from([(project_for_app, repo_for_app)]),
+                    mappings: Vec::new(),
+                    assignments: Assignments::default(),
+                    gh: crate::github::Gh::unusable(),
+                }),
+            )
+        });
+        let slug = crate::worktree::slug_for_key(key);
+        a.store.set_published(
+            key,
+            &format!("/wt/{}", slug),
+            &crate::worktree::branch_for_slug(&slug),
+            pr_url,
+        );
+        // LA PUERTA: sin la marca del merge, `p` no ofrece nada.
+        a.store.set_merged(key);
+        a.select_story(key);
+        assert_eq!(story_key_selected(&a), key, "el cursor tiene que estar en {}", key);
+        (a, repo, scratch)
+    }
+
     /// Si la skill `jenkins` esta instalada de verdad en esta maquina.
     ///
     /// La necesitan los tests de la tecla que NO sustituyen `App::deploy_skill`, o
@@ -18806,10 +18916,17 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "el cuadro tiene que ENSENAR la ruta del prompt a 80x24:\n{}",
             box_screen
         );
-        // Y el cuadro dice que aqui no se despliega nada.
+        // Y el cuadro dice, ANTES de aceptar, que ckan NO va a desplegar y que el
+        // disparo es del usuario. Las dos cosas: la primera evita que se fie de algo
+        // que no paso, la segunda le dice que hacer despues.
         assert!(
-            box_screen.contains("Nothing is deployed"),
-            "el cuadro tiene que decir que no se despliega:\n{}",
+            box_screen.contains("ckan does NOT deploy"),
+            "el cuadro tiene que decir que ckan NO despliega:\n{}",
+            box_screen
+        );
+        assert!(
+            box_screen.contains("You fire the deploy"),
+            "y de quien es el disparo:\n{}",
             box_screen
         );
 
@@ -18873,9 +18990,18 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
         // Y LA BARRA NO PUEDE DECIR QUE SE DESPLEGO NADA.
         assert!(
-            !status.to_lowercase().contains("deployed")
-                || status.contains("nothing deployed"),
+            !status.to_lowercase().contains("deployed"),
             "la barra no puede afirmar un despliegue: {}",
+            status
+        );
+        // Y SI TIENE QUE DECIR QUE EL DISPARO ES DEL USUARIO. Es lo unico que se lo
+        // dice donde ya esta mirando: la frase que lo explicaba vivia dentro del
+        // fichero del prompt, que lee el Claude del pane. Leido del estado que el
+        // click-path acaba de dejar, no de un literal copiado.
+        assert!(
+            status.contains(PREPARE_STATUS_TAIL),
+            "la barra tiene que decir que el disparo es del usuario («{}»): {}",
+            PREPARE_STATUS_TAIL,
             status
         );
     }
@@ -18962,6 +19088,140 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "CERO invocaciones a `jenkins.sh` en todo el click-path: ckan PREPARA y \
              no despliega. Log: {:?}",
             after
+        );
+    }
+
+    /// Columnas de la LINEA ENTERA de la barra, medidas dibujando a 80x24.
+    ///
+    /// Es el presupuesto que el estado COMPARTE con las teclas (`" {status} "` +
+    /// `" {keys}"`), no el de las teclas a solas: medirlas por separado contra este
+    /// numero fue el error que ya costo un ciclo. El gemelo vive en
+    /// `ui::tests::DRAWN_STATUS_COLS` con la medicion que lo fija.
+    const DRAWN_BAR_COLS: usize = 77;
+
+    /// Columnas de estado por encima de las cuales NO CABE NINGUNA TECLA, ni la
+    /// cabeza `[?] help  [q]uit`. MEDIDO dibujando en
+    /// `ui::tests::the_head_survives_exactly_up_to_the_documented_status_width`,
+    /// que barre los dos lados del umbral.
+    const STATUS_COLS_THAT_STILL_SHOW_THE_KEYS: usize = 59;
+
+    #[test]
+    fn the_prepare_status_says_who_fires_and_keeps_the_keys() {
+        // EL HALLAZGO QUE ESTE TEST CIERRA: despues de preparar, en NADA de lo que el
+        // usuario veia se le decia que el disparo era suyo. La frase que lo explica
+        // —*"the person at this terminal fires the deployment"*— vive dentro del
+        // fichero del prompt, que lee el Claude del pane y NO el usuario.
+        //
+        // Se mide POR LA TECLA y sobre la PANTALLA DIBUJADA, con `VT-104` —la clave
+        // LARGA del usuario, no la corta—: en T12 esa misma diferencia de dos
+        // columnas costo un bloqueante.
+        if !jenkins_skill_installed() {
+            return;
+        }
+        let Some(srv) = disposable_tmux_server("preparebar") else {
+            return;
+        };
+        let (mut a, _repo, scratch) = merged_story_ready_to_prepare_keyed(
+            "t15-preparebar",
+            Some("https://github.com/me/repo/pull/42"),
+            "VT",
+            "VT-104",
+        );
+        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+
+        // SONDA DE CONTROL: antes de la tecla la barra NO dice nada de esto. Sin
+        // ella, encontrarlo despues no distingue "lo puso la tecla" de "estaba".
+        let before_bar = crate::ui::drawn_bar(&a, 80, 24);
+        assert!(
+            !before_bar.contains(PREPARE_STATUS_TAIL),
+            "sonda: la barra no puede decirlo ANTES de preparar:\n[{}]",
+            before_bar
+        );
+
+        // EL USUARIO PULSA `p` Y ACEPTA CON `y`, las dos por el despachador real.
+        assert!(press_p(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
+        let bar = crate::ui::drawn_bar(&a, 80, 24);
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        // 1. LO DICE, LEIDO DE LA PANTALLA. Y sobre la linea DIBUJADA, que es donde
+        // el recorte silencioso ocurre: la barra no hace wrap.
+        assert!(
+            bar.contains(PREPARE_STATUS_TAIL),
+            "la barra tiene que decir que el disparo es del usuario:\n[{}]\nestado: {}",
+            bar,
+            status
+        );
+        // 2. Y LO QUE CKAN HIZO VA DELANTE: la clave primero, la frase libre detras.
+        // Si el orden se invirtiera, un recorte se comeria la clave — que es el
+        // rastro de la operacion.
+        let (head, tail) = status
+            .split_once(PREPARE_STATUS_TAIL)
+            .unwrap_or((status.as_str(), ""));
+        assert!(
+            head.starts_with("VT-104 ") && tail.is_empty(),
+            "lo que ckan HIZO va delante y el texto libre detras: {}",
+            status
+        );
+
+        // 3. EL ANCHO, EN COLUMNAS, CONTRA LA LINEA ENTERA. Y por debajo del umbral
+        // a partir del cual no cabe NINGUNA tecla, que es lo que decide si el usuario
+        // conserva `[?] help` y `[q]uit`.
+        let cols = status.chars().count();
+        assert!(
+            cols <= STATUS_COLS_THAT_STILL_SHOW_THE_KEYS,
+            "el estado mide {} columnas y por encima de {} no cabe ninguna tecla: {}",
+            cols,
+            STATUS_COLS_THAT_STILL_SHOW_THE_KEYS,
+            status
+        );
+        // 4. Y LAS TECLAS SE VEN DE VERDAD, leidas de la pantalla. El umbral de
+        // arriba es un numero; esto es el hecho.
+        for needle in ["[?] help", "[q]uit"] {
+            assert!(
+                bar.contains(needle),
+                "«{}» NO se ve en la barra con el estado de la preparacion ({} \
+                 columnas):\n[{}]",
+                needle,
+                cols,
+                bar
+            );
+        }
+        // 5. Y LA LINEA COMPUESTA NO SE PASA DE LO QUE SE DIBUJA. Es la sonda de que
+        // estamos leyendo la PANTALLA: sin esto, un `drawn_bar` roto que devolviera
+        // la cadena entera pasaria todo lo de arriba sin medir nada.
+        assert!(
+            bar.trim_end().chars().count() <= DRAWN_BAR_COLS,
+            "la barra mide {} columnas para las {} que hay:\n[{}]",
+            bar.trim_end().chars().count(),
+            DRAWN_BAR_COLS,
+            bar
+        );
+    }
+
+    #[test]
+    fn the_prepare_status_probe_can_actually_fail() {
+        // DEMUESTRA QUE LA MEDIDA DE ARRIBA PUEDE FALLAR: el estado que este ciclo
+        // RETIRO —el que llevaba la ruta del prompt detras— se pasa del umbral con la
+        // clave larga del usuario, y por tanto habria dejado al usuario sin ninguna
+        // tecla. Sin esta sonda, "cabe" no distingue una frase medida de una frase
+        // corta por casualidad.
+        let retired = format!(
+            "VT-104 · deploy pane reused · nothing deployed · {}",
+            "/home/ubuntu/.local/state/ckan/deploy-VT-104.md"
+        );
+        assert!(
+            retired.chars().count() > STATUS_COLS_THAT_STILL_SHOW_THE_KEYS,
+            "esta sonda existe para demostrar que el umbral muerde: el estado \
+             retirado media {} columnas",
+            retired.chars().count()
+        );
+        // Y ADEMAS se pasaba de la LINEA ENTERA, o sea que se cortaba a si mismo.
+        assert!(
+            retired.chars().count() > DRAWN_BAR_COLS,
+            "y ademas no cabia entero en la barra: {} columnas",
+            retired.chars().count()
         );
     }
 
@@ -19229,6 +19489,105 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
         drop(scratch);
     }
+
+    /// Las palabras que NO puede llevar una marca que solo dice "esto sigue
+    /// pendiente". Son formas de PASADO o de COMPLETITUD: todas afirman un desenlace.
+    ///
+    /// Es la CLASE y no la instancia, que es lo que hace que este test valga algo. Un
+    /// test que solo comparara con el literal nuevo pasaria en verde el dia que
+    /// alguien escribiera `⚑ deploy done` — y el defecto que cerramos es exactamente
+    /// ese: `⚑ deploy ready` se leia como "listo, ya esta" sobre una tarjeta que
+    /// venia de `⇧ merged`.
+    const FINISHED_WORDS: &[&str] = &["deployed", "done", "finished", "complete"];
+
+    #[test]
+    fn the_deploy_mark_never_reads_as_already_deployed() {
+        // EL REQUISITO LITERAL DEL USUARIO: *"si veo una marca que parece
+        // «desplegado» y no lo esta, me fio de algo que no paso"*. Se mide EN LA
+        // PANTALLA DIBUJADA a 80x24 y no en la constante, porque lo que el usuario
+        // lee es la pantalla: una marca correcta que el recorte de la seccion
+        // convirtiera en otra cosa seguiria siendo el defecto.
+        let (mut a, _repo, scratch) = merged_story_ready_to_prepare(
+            "t15-noreadsdeployed",
+            Some("https://github.com/me/repo/pull/42"),
+        );
+        let _ = a
+            .state()
+            .write_deploy_prompt("RM-9", "# prompt de prueba\n")
+            .expect("el prompt se escribe");
+        a.store.set_deploy_pane("RM-9", "%9300");
+        a.live_panes = vec!["%9300".into()];
+
+        let cards = crate::ui::drawn_cards(&a, 80, 24);
+        // SONDA DE CONTROL: la marca TIENE que estar en la pantalla. Sin esto, un
+        // dibujado que no pintara nada pasaria las prohibiciones de abajo sin haber
+        // mirado ninguna marca — *un falso fuera del camino del producto registra 0
+        // pase lo que pase*.
+        assert!(
+            cards.contains(crate::ui::DEPLOY_READY_MARK),
+            "sonda: la marca tiene que estar DIBUJADA para poder medirla:\n{}",
+            cards
+        );
+        // Y ENTERA, sin recortar: es lo que hace que medir la pantalla no sea lo
+        // mismo que medir la constante.
+        let drawn_mark = cards
+            .lines()
+            .find(|l| l.contains(crate::ui::DEPLOY_READY_MARK))
+            .map(|l| l.trim().to_string())
+            .unwrap_or_default();
+
+        for word in FINISHED_WORDS {
+            assert!(
+                !drawn_mark.to_lowercase().contains(word),
+                "la marca dibujada dice «{}», que afirma un desenlace: ckan NO \
+                 despliega, y el usuario se fiaria de algo que no paso.\n[{}]",
+                word,
+                drawn_mark
+            );
+        }
+        // LA FORMA VERBAL es lo que separa las dos lecturas, y por eso tambien se
+        // ata: `deploy` a secas admite "listo, ya esta"; con el `to` delante solo
+        // puede leerse como algo que todavia no ha pasado.
+        assert!(
+            drawn_mark.contains("to deploy"),
+            "la marca tiene que nombrar la ACCION PENDIENTE con un infinitivo, no un \
+             estado alcanzado:\n[{}]",
+            drawn_mark
+        );
+        drop(scratch);
+    }
+
+    #[test]
+    fn the_finished_words_probe_can_actually_fail() {
+        // DEMUESTRA QUE LA SONDA DE ARRIBA PUEDE FALLAR. Un "no contiene ninguna de
+        // estas palabras" solo vale si se ha visto la comprobacion cazar el caso
+        // malo: sin esto, una lista de palabras mal escrita —o vacia— dejaria el test
+        // hermano en verde para siempre sin medir nada.
+        //
+        // Se prueban las CUATRO redacciones que el defecto habria producido, cada una
+        // con su palabra, para que la sonda cubra la lista entera y no su primera
+        // fila.
+        for bad in ["⚑ deployed", "⚑ deploy done", "⚑ deploy finished", "⚑ complete"] {
+            assert!(
+                FINISHED_WORDS
+                    .iter()
+                    .any(|w| bad.to_lowercase().contains(w)),
+                "esta sonda existe para demostrar que la prohibicion mide: «{}» \
+                 tendria que cazarse",
+                bad
+            );
+        }
+        // Y AL REVES: la marca REAL no puede caer en la prohibicion, o el test
+        // hermano estaria pasando por casualidad sobre una lista que prohibe todo.
+        assert!(
+            !FINISHED_WORDS
+                .iter()
+                .any(|w| crate::ui::DEPLOY_READY_MARK.to_lowercase().contains(w)),
+            "la marca vigente «{}» cae en la prohibicion: la lista prohibe demasiado",
+            crate::ui::DEPLOY_READY_MARK
+        );
+    }
+
 
     #[test]
     fn plain_ckan_never_offers_the_deploy_preparation() {
