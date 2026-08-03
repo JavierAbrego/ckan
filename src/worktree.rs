@@ -2389,5 +2389,453 @@ mod tests {
         assert!(s.contains("128"));
         assert!(s.contains("boom"));
     }
+
+    // ---- T14b: la limpieza tras el merge ----
+
+    /// Un worktree recien creado con la rama YA MERGEADA en la principal, que es
+    /// el estado en el que la limpieza se ofrece de verdad.
+    ///
+    /// El merge es REAL (`git merge --no-ff`) y no simulado: `branch -d` se niega
+    /// mirando el grafo de commits, asi que una rama que solo *diga* estar mergeada
+    /// mediria el caso contrario al que el test cree medir.
+    fn merged_worktree(name: &str) -> Option<(ScratchRepo, Worktree)> {
+        let repo = scratch_repo(name);
+        let wt = ensure_for_key(&repo, "RM-9").ok()?;
+        // Un commit dentro del worktree, para que la rama tenga algo que mergear.
+        std::fs::write(wt.path.join("hecho.txt"), "trabajo\n").ok()?;
+        let git_in = |dir: &Path, args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git_in(&wt.path, &["add", "hecho.txt"]) {
+            return None;
+        }
+        if !git_in(&wt.path, &["commit", "-q", "-m", "trabajo"]) {
+            return None;
+        }
+        // Y se mergea EN LA PRINCIPAL, que es lo que hace que `branch -d` acepte.
+        if !git_in(&repo, &["merge", "-q", "--no-ff", "-m", "merge", &wt.branch]) {
+            return None;
+        }
+        Some((repo, wt))
+    }
+
+    #[test]
+    fn a_worktree_with_uncommitted_work_survives_the_cleanup_and_says_how_many() {
+        // EL CRITERIO QUE NO SE PUEDE FINGIR.
+        //
+        // El worktree esta sucio DE VERDAD —un fichero escrito EN DISCO, no una
+        // bandera simulada— y lo que se comprueba es que el directorio SIGUE
+        // EXISTIENDO despues de pedir la limpieza. Con un flag simulado, un
+        // `remove_for_key` que borrara siempre y solo mirara el flag pasaria este
+        // test sin que nada protegiera al usuario.
+        let Some((repo, wt)) = merged_worktree("wt-cleanup-dirty") else {
+            // Sin git utilizable no hay nada que medir.
+            return;
+        };
+        // SONDA DE CONTROL DEL FIXTURE: antes de ensuciarlo esta limpio. Sin esto,
+        // un `uncommitted_changes` que contara siempre >0 pasaria el test de abajo
+        // sin haber mirado el fichero que el test escribe.
+        assert_eq!(
+            uncommitted_changes(&wt.path),
+            Some(0),
+            "el fixture tenia que arrancar limpio"
+        );
+
+        // SUCIO DE VERDAD: dos ficheros, escritos en disco.
+        std::fs::write(wt.path.join("a_medias.txt"), "trabajo sin commitear\n")
+            .expect("el test escribe su fichero");
+        std::fs::write(wt.path.join("otro.txt"), "mas trabajo\n")
+            .expect("el test escribe su fichero");
+
+        // EL NUMERO, que es lo que la confirmacion ensena: "2", no "hay cambios".
+        assert_eq!(
+            uncommitted_changes(&wt.path),
+            Some(2),
+            "el usuario pidio leer el NUMERO de cambios, no un generico"
+        );
+
+        let out = remove_for_key(&repo, &wt.path, &wt.branch);
+        let Err(e) = out else {
+            panic!(
+                "con trabajo sin commitear dentro NO se borra: {} sigue teniendo \
+                 ficheros del usuario",
+                wt.path.display()
+            );
+        };
+        // LA CAUSA, tipada: sucio no es lo mismo que "no lo se" ni que "ya no
+        // esta", y el rojo tiene que distinguirlos.
+        let Err::<(), _>(CleanupError::Dirty { changes, ref path }) = Err(e) else {
+            panic!("la causa tiene que ser `Dirty`, no otra");
+        };
+        assert_eq!(changes, 2, "y con el numero dentro");
+        assert_eq!(path, &wt.path, "y con la ruta EXACTA");
+
+        // LO QUE DE VERDAD IMPORTA: el directorio SIGUE AHI, y su contenido
+        // tambien. Un mensaje correcto sobre un worktree ya borrado no vale nada.
+        assert!(
+            wt.path.exists(),
+            "el worktree NO puede haberse borrado: {}",
+            wt.path.display()
+        );
+        assert!(
+            wt.path.join("a_medias.txt").exists(),
+            "y el trabajo sin commitear sigue dentro"
+        );
+        // Y la rama tampoco: quedarse con el worktree y borrarle la rama seria
+        // media decision aplicada.
+        assert!(
+            branch_exists(&repo, &wt.branch).unwrap_or(false),
+            "la rama tampoco se toca cuando la limpieza se niega"
+        );
+        // El mensaje dice EL NUMERO y LA RUTA, que son los dos datos que el usuario
+        // pidio leer.
+        let msg = CleanupError::Dirty {
+            path: wt.path.clone(),
+            changes: 2,
+        }
+        .to_string();
+        assert!(msg.contains('2'), "el mensaje dice el numero: {}", msg);
+        assert!(
+            msg.contains(&wt.path.display().to_string()),
+            "y la ruta exacta: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn a_clean_merged_worktree_really_is_removed_from_disk() {
+        // LA SONDA DE CONTROL del test de arriba.
+        //
+        // Sin esta mitad, "no se borro" no distingue "no borro porque estaba
+        // sucio" de "no borra NUNCA": un `remove_for_key` que devolviera `Dirty`
+        // siempre dejaria aquel test en verde y la tecla no serviria para nada.
+        //
+        // Se comprueba con `Path::exists()` sobre LA RUTA EXACTA, no con el codigo
+        // de salida de git: un codigo no prueba un efecto.
+        let Some((repo, wt)) = merged_worktree("wt-cleanup-clean") else {
+            return;
+        };
+        assert!(wt.path.exists(), "sonda: el worktree existe antes");
+        assert_eq!(uncommitted_changes(&wt.path), Some(0), "y esta limpio");
+
+        let done = remove_for_key(&repo, &wt.path, &wt.branch)
+            .unwrap_or_else(|e| panic!("un worktree limpio y mergeado SI se borra: {}", e));
+
+        assert!(
+            !wt.path.exists(),
+            "el directorio tenia que desaparecer del disco: {}",
+            wt.path.display()
+        );
+        assert_eq!(done.path, wt.path, "y por la ruta EXACTA que se pidio");
+        // LA RAMA LOCAL SE BORRA: esta mergeada, asi que `-d` acepta.
+        assert!(
+            done.branch_deleted,
+            "la rama local de una story mergeada se borra: {:?}",
+            done.branch_kept
+        );
+        assert!(
+            !branch_exists(&repo, &wt.branch).unwrap_or(true),
+            "y ya no esta en el repo"
+        );
+    }
+
+    #[test]
+    fn an_unmerged_branch_is_kept_and_the_reason_is_named() {
+        // LA SEGUNDA NEGATIVA DE GIT, medida: `branch -d` se niega si la rama no
+        // esta mergeada, y ckan NO la anula con `-D`. El worktree si se va —esta
+        // limpio— pero la rama se queda, y el usuario tiene que ENTERARSE de por
+        // que: sin la causa, se queda una rama viva en su repo sin saberlo.
+        let repo = scratch_repo("wt-cleanup-unmerged");
+        let Ok(wt) = ensure_for_key(&repo, "RM-9") else {
+            return;
+        };
+        // Un commit que NO se mergea en ningun sitio.
+        std::fs::write(wt.path.join("solo.txt"), "sin mergear\n")
+            .expect("el test escribe su fichero");
+        for args in [
+            vec!["add", "solo.txt"],
+            vec!["commit", "-q", "-m", "sin mergear"],
+        ] {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&wt.path)
+                .args(&args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !ok {
+                return;
+            }
+        }
+
+        let done = remove_for_key(&repo, &wt.path, &wt.branch)
+            .unwrap_or_else(|e| panic!("el worktree limpio se borra igual: {}", e));
+        assert!(!wt.path.exists(), "el worktree limpio si se va");
+        assert!(
+            !done.branch_deleted,
+            "`-d` tiene que negarse sobre una rama sin mergear: si esto pasa a \
+             `true`, alguien puso `-D` y borro commits del usuario"
+        );
+        let why = done
+            .branch_kept
+            .expect("y la causa tiene que viajar, no un generico");
+        assert!(
+            why.contains("not fully merged"),
+            "la causa es la que git dio, no una inventada: {}",
+            why
+        );
+        assert!(
+            branch_exists(&repo, &wt.branch).unwrap_or(false),
+            "y la rama sigue viva, con sus commits"
+        );
+    }
+
+    #[test]
+    fn removing_a_worktree_that_is_already_gone_is_not_an_ugly_error() {
+        // IDEMPOTENCIA: pulsar la tecla dos veces es lo que hace cualquiera cuando
+        // no esta seguro de si la primera funciono. La segunda vez tiene que decir
+        // "ya no esta", no reventar.
+        let Some((repo, wt)) = merged_worktree("wt-cleanup-twice") else {
+            return;
+        };
+        assert!(remove_for_key(&repo, &wt.path, &wt.branch).is_ok(), "la primera si");
+
+        let second = remove_for_key(&repo, &wt.path, &wt.branch);
+        let Err(CleanupError::Missing { path }) = second else {
+            panic!("la segunda tiene que ser `Missing`, que es 'ya estaba hecho'");
+        };
+        assert_eq!(path, wt.path);
+        let msg = CleanupError::Missing {
+            path: wt.path.clone(),
+        }
+        .to_string();
+        assert!(
+            msg.contains("already gone"),
+            "y el texto lo dice sin sonar a fallo: {}",
+            msg
+        );
+        // LAS TRES CAUSAS SE DISTINGUEN, que es el criterio 8. Se comparan los
+        // TEXTOS porque es lo que el usuario lee: dos variantes tipadas distintas
+        // que redactaran lo mismo no le servirian de nada.
+        let dirty = CleanupError::Dirty {
+            path: wt.path.clone(),
+            changes: 3,
+        }
+        .to_string();
+        let unknown = CleanupError::Unknown {
+            path: wt.path.clone(),
+        }
+        .to_string();
+        assert_ne!(dirty, msg);
+        assert_ne!(unknown, msg);
+        assert_ne!(dirty, unknown);
+        assert!(
+            unknown.contains("cannot tell"),
+            "'no lo se' no puede leerse como 'no hay nada': {}",
+            unknown
+        );
+    }
+
+    #[test]
+    fn the_cleanup_never_passes_force_and_never_deletes_the_remote_branch() {
+        // LAS DOS PROHIBICIONES, medidas contra LA LINEA DE COMANDO que
+        // `remove_for_key` construye —el fuente de produccion— y no contra un
+        // literal copiado a mano, que no ataria nada.
+        let src = include_str!("worktree.rs");
+        let whole = src
+            .split("pub fn remove_for_key")
+            .nth(1)
+            .and_then(|s| s.split("\n/// La razon que git dio").next())
+            .expect("`remove_for_key` tiene que existir");
+        // SIN LOS COMENTARIOS. Lo que se mide es la LINEA DE COMANDO que se
+        // construye, no lo que el texto explica: los comentarios de esta funcion
+        // dicen precisamente *"la rama remota no se toca"*, asi que buscar `push`
+        // sobre el cuerpo entero fallaria por la frase que documenta el invariante
+        // — un test que se rompe con su propia explicacion no mide el codigo.
+        let body: String = whole
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = body.as_str();
+
+        // 1. `worktree remove` SIN `--force`. La bandera es exactamente la que
+        //    anula la red de git, asi que su ausencia es el invariante.
+        assert!(
+            body.contains(r#"&["worktree", "remove", &p]"#),
+            "la limpieza tiene que invocar `worktree remove` con la ruta y nada \
+             mas:\n{}",
+            body
+        );
+        assert!(
+            !body.contains("--force"),
+            "`--force` ANULA la negativa de git, que es la red gratis de esta \
+             operacion. No se pasa NUNCA:\n{}",
+            body
+        );
+        assert!(
+            !body.contains(r#""-f""#),
+            "ni su forma corta:\n{}",
+            body
+        );
+
+        // 2. `branch -d` EN MINUSCULA. `-D` no se niega a nada.
+        assert!(
+            body.contains(r#"&["branch", "-d", branch]"#),
+            "la rama se borra con `-d`:\n{}",
+            body
+        );
+        assert!(
+            !body.contains(r#""-D""#),
+            "`-D` borraria una rama sin mergear, o sea commits del usuario:\n{}",
+            body
+        );
+
+        // 3. LA REMOTA NO SE TOCA: ni `push --delete`, ni `push -d`, ni el remoto.
+        for forbidden in ["push", "--delete", "origin", REMOTE] {
+            assert!(
+                !body.contains(forbidden),
+                "la limpieza no puede nombrar `{}`: la rama remota la comparte el \
+                 usuario con su equipo, y GitHub ya ofrece borrarla al mergear:\n{}",
+                forbidden,
+                body
+            );
+        }
+
+        // SONDA DE CONTROL de las tres de arriba: `remove` —la otra funcion, la que
+        // deshace un arranque fallido— SI pasa `--force` y `-D` a proposito. Si el
+        // `split` de arriba se quedara con el fichero entero, o con la funcion
+        // equivocada, esta sonda lo caza.
+        let other = src
+            .split("pub fn remove(repo: &Path, wt: &Worktree)")
+            .nth(1)
+            .and_then(|s| s.split("\n}").next())
+            .expect("`remove` tiene que existir");
+        assert!(
+            other.contains("--force") && other.contains(r#""-D""#),
+            "esta sonda existe para demostrar que las comprobaciones de arriba \
+             miden el cuerpo que dicen medir:\n{}",
+            other
+        );
+    }
+
+    #[test]
+    fn the_cleanup_leaves_the_remote_branch_alone_on_a_real_remote() {
+        // LA MISMA PROHIBICION, MEDIDA EN EL EFECTO y no leyendo el fuente: se
+        // empuja la rama a un bare local DE VERDAD, se limpia, y se comprueba que
+        // la rama SIGUE en el remoto. Un test que solo lee el codigo no cubre que
+        // git borre la remota por su cuenta —`push.default`, un `remote.push`
+        // configurado— y este proyecto ya midio que la configuracion del usuario
+        // cambia lo que un `git push` hace.
+        let Some((repo, bare)) = scratch_repo_with_bare("wt-cleanup-remote") else {
+            return;
+        };
+        let Ok(wt) = ensure_for_key(&repo, "RM-9") else {
+            return;
+        };
+        std::fs::write(wt.path.join("hecho.txt"), "trabajo\n").expect("el test escribe");
+        let git_in = |dir: &Path, args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git_in(&wt.path, &["add", "hecho.txt"])
+            || !git_in(&wt.path, &["commit", "-q", "-m", "trabajo"])
+        {
+            return;
+        }
+        if push_branch(&wt.path, &wt.branch).is_err() {
+            return;
+        }
+        // SONDA DE CONTROL: la rama esta en el bare ANTES. Sin esto, un bare que
+        // nunca la tuvo pasaria la comprobacion de abajo sin medir nada.
+        let remote_ref = format!("refs/heads/{}", wt.branch);
+        assert!(
+            git_in(&bare, &["show-ref", "--verify", "--quiet", &remote_ref]),
+            "la sonda necesita que la rama HAYA llegado al remoto"
+        );
+        // Y se mergea en la principal para que `-d` acepte borrar la local.
+        if !git_in(&repo, &["merge", "-q", "--no-ff", "-m", "merge", &wt.branch]) {
+            return;
+        }
+
+        let done = remove_for_key(&repo, &wt.path, &wt.branch)
+            .unwrap_or_else(|e| panic!("un worktree limpio se limpia: {}", e));
+        assert!(done.branch_deleted, "la LOCAL si");
+        assert!(
+            git_in(&bare, &["show-ref", "--verify", "--quiet", &remote_ref]),
+            "LA REMOTA NO: {} tenia que seguir en el bare. Esa la comparte el \
+             usuario con su equipo.",
+            wt.branch
+        );
+    }
+
+    #[test]
+    fn a_git_that_cannot_answer_never_reports_a_clean_worktree() {
+        // UN FALLO DE UN COMANDO EXTERNO NO ES UN VALOR DE NEGOCIO. Si `git status`
+        // no contesta, no se sabe si hay trabajo dentro — y colapsar eso en "esta
+        // limpio" borraria el trabajo del usuario por un timeout.
+        //
+        // Se mide sobre una ruta que existe y NO es un repo, que es donde git sale
+        // con codigo != 0.
+        let dir = crate::testtmp::Scratch::new("wt-cleanup-noanswer");
+        let hueco = dir.join("no-es-un-repo");
+        std::fs::create_dir_all(&hueco).expect("el test crea su directorio");
+        assert_eq!(
+            uncommitted_changes(&hueco),
+            None,
+            "un git que no contesta es `None` —no lo se— y NUNCA `Some(0)`"
+        );
+        // Y esa ignorancia BLOQUEA el borrado, que es lo que de verdad protege.
+        let out = remove_for_key(&hueco, &hueco, "feat/rm-9");
+        assert!(
+            matches!(out, Err(CleanupError::Unknown { .. })),
+            "sin saber lo que hay dentro no se destruye nada"
+        );
+        assert!(hueco.exists(), "y el directorio sigue ahi");
+    }
+
+    #[test]
+    fn counting_uncommitted_changes_survives_more_output_than_a_pipe_holds() {
+        // EL CASO DE 64 KB, que aqui NO es teorico: `status --porcelain` escribe
+        // una linea por ruta, y un worktree con miles de ficheros sin seguir
+        // —`node_modules` sin ignorar— pasa del buffer de la tuberia. Sin drenar,
+        // el hijo se bloquea escribiendo, nunca termina, y el tope de un segundo
+        // deja la interfaz muda en el camino que decide un borrado.
+        //
+        // 8.000 ficheros dan ~100 KB de salida, MEDIDO: mas del doble del buffer.
+        let repo = scratch_repo("wt-cleanup-bigpipe");
+        const N: usize = 8_000;
+        for i in 0..N {
+            if std::fs::write(repo.join(format!("f{:05}.txt", i)), "x").is_err() {
+                return;
+            }
+        }
+        let t = Instant::now();
+        let n = uncommitted_changes(&repo);
+        let elapsed = t.elapsed();
+        assert_eq!(
+            n,
+            Some(N),
+            "la cuenta tiene que ser exacta con la tuberia desbordada: si esto \
+             fuera `None`, el hijo se bloqueo escribiendo y el tope lo mato"
+        );
+        // Y sin agotar el tope: si se hubiera bloqueado, esto pasaria del segundo.
+        assert!(
+            elapsed < USABLE_TIMEOUT,
+            "tardo {:?}, o sea que se quedo esperando en vez de drenar",
+            elapsed
+        );
+    }
 }
 
