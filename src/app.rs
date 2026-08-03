@@ -17999,6 +17999,179 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
     }
 
+    /// Un SEGUNDO worktree REAL colgando del mismo repo, en una ruta DISTINTA.
+    ///
+    /// Existe para poder distinguir CUAL de las dos fuentes de
+    /// `registered_worktree` eligio la ruta que se destruye: con una sola ruta en
+    /// disco, las dos ramas de esa funcion apuntan al mismo sitio y la eleccion no
+    /// deja rastro observable. Se crea con `git worktree add` de verdad —no un
+    /// directorio inventado— porque `worktree remove` tiene que poder borrarlo si
+    /// resulta ser el elegido; si no, el test mediria un fallo de git en vez de la
+    /// eleccion.
+    ///
+    /// La rama va MERGEADA en la principal por lo mismo que en
+    /// `merged_story_with_worktree`: es lo que hace que `branch -d` acepte.
+    fn sibling_worktree(
+        repo: &std::path::Path,
+        name: &str,
+    ) -> Option<(std::path::PathBuf, String)> {
+        use std::process::Command;
+        let git = |d: &std::path::Path, args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        // Hermana del repo, como las que crea `worktree::path_for_slug`: la ruta
+        // sale del propio repo y no de `/tmp`, para que el test borre SOLO dentro
+        // del arbol que el mismo ha creado.
+        let path = repo.parent()?.join(name);
+        let branch = format!("feat/{}", name);
+        if !git(repo, &["worktree", "add", "-q", "-b", &branch, &path.to_string_lossy()]) {
+            return None;
+        }
+        std::fs::write(path.join("otro.txt"), "trabajo\n").ok()?;
+        if !git(&path, &["add", "otro.txt"])
+            || !git(&path, &["commit", "-q", "-m", "otro"])
+            || !git(repo, &["merge", "-q", "--no-ff", "-m", "merge", &branch])
+        {
+            return None;
+        }
+        Some((path, branch))
+    }
+
+    #[test]
+    fn pressing_w_removes_the_path_the_assignment_registers_not_the_published_one() {
+        // LA FUENTE QUE MANDA AL ELEGIR QUE DIRECTORIO SE DESTRUYE.
+        //
+        // # El hueco que cierra
+        //
+        // `registered_worktree` tiene DOS fuentes y la de ASIGNACIONES va primero,
+        // a proposito: cuando el pane sigue vivo es la ruta que el usuario esta
+        // mirando. Pero hasta este test TODOS los demas registraban LA MISMA ruta
+        // en las dos, asi que las dos ramas apuntaban al mismo sitio y la eleccion
+        // no dejaba rastro. MEDIDO con la mutacion: borrar la rama de
+        // `Assignments` y dejar solo `published` dejaba la suite ENTERA en verde.
+        //
+        // Y no es un detalle de estilo: esa funcion decide QUE SE BORRA. Si un
+        // refactor invierte la prioridad, cambia el campo o rompe `for_story`, el
+        // borrado apuntaria a otro directorio y nadie se enteraria.
+        //
+        // # Por que las DOS rutas existen en disco
+        //
+        // Porque la sonda es `Path::exists()` sobre las dos: se comprueba que LA
+        // CORRECTA se fue Y que LA OTRA sigue ahi. Con una sola ruta real no se
+        // distingue nada — que es justo como el hueco sobrevivio.
+        //
+        // # Y por que se pulsa la tecla
+        //
+        // Un test que llamara a `registered_worktree` mediria su cuerpo y no la
+        // cadena: si el usuario pulsa una tecla, el test pulsa la tecla.
+        let Some((mut a, assigned, repo)) = merged_story_with_worktree("cleanup-two-sources")
+        else {
+            return;
+        };
+        // LA SEGUNDA RUTA, REAL Y DISTINTA, registrada en `published`. El helper ya
+        // dejo `assigned` en las DOS fuentes; aqui `published` se reescribe para
+        // que apunte a la otra, que es la unica forma de que la eleccion importe.
+        let Some((published, published_branch)) = sibling_worktree(&repo, "cleanup-decoy") else {
+            return;
+        };
+        assert_ne!(
+            assigned, published,
+            "las dos rutas tienen que ser DISTINTAS o el test no mide nada"
+        );
+        a.store
+            .set_published("RM-9", &published.to_string_lossy(), &published_branch);
+        // `set_published` RETIRA la marca del merge —registrar un Pull Request nuevo
+        // invalida lo que se sabia del anterior—, y sin ella `w` no ofrece nada.
+        a.store.set_merged("RM-9");
+        // SONDA DE PARTIDA: las dos estan en disco antes de la tecla. Sin esto, un
+        // "la otra sigue ahi" podria estar midiendo un directorio que nunca existio.
+        assert!(assigned.exists(), "sonda: {} existe antes", assigned.display());
+        assert!(
+            published.exists(),
+            "sonda: {} existe antes",
+            published.display()
+        );
+        // Y EL PANE SIGUE VIVO, que es la condicion bajo la que la asignacion manda:
+        // el registro de asignaciones se poda cuando el pane muere.
+        if let Source::Jira(j) = &a.source {
+            assert!(
+                j.assignments.for_story("RM-9").is_some(),
+                "el montaje pide que la asignacion siga registrada"
+            );
+        }
+
+        // LA RUTA SE LEE TAMBIEN DE LA PANTALLA DIBUJADA a 80x24, porque es la que
+        // el usuario lee ANTES de aceptar: si el cuadro ensenara una y se borrara
+        // otra, el consentimiento seria sobre un directorio distinto del destruido.
+        send_key(&mut a, 'w');
+        let Mode::CleanupConfirm(ref c) = a.mode else {
+            panic!("`w` tiene que abrir la confirmacion: {}", a.status);
+        };
+        assert_eq!(
+            c.worktree_path, assigned,
+            "el cuadro tiene que llevar la ruta de la ASIGNACION, no la de published"
+        );
+        // A 80x24 el cuadro no da para una ruta de `/tmp` entera, asi que
+        // `clip_middle` la recorta POR EL MEDIO conservando la COLA — que es donde
+        // esta el discriminante, y es justo lo que este par de rutas hermanas pone
+        // a prueba. Lo que se comprueba es que la cola que se VE es la de la
+        // asignacion y NO la de `published`: es el dato con el que el usuario
+        // decide, y las dos rutas comparten todo menos ese final.
+        let screen = crate::ui::drawn_screen(&a, 80, 24);
+        let assigned_tail = assigned
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| assigned.to_string_lossy().into_owned());
+        let published_tail = published
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| published.to_string_lossy().into_owned());
+        assert!(
+            screen.contains(&assigned_tail),
+            "la cola de la ruta de la ASIGNACION («{}») tiene que VERSE a 80x24:\n{}",
+            assigned_tail,
+            screen
+        );
+        assert!(
+            !screen.contains(&published_tail),
+            "y la de `published` («{}») NO puede aparecer: el usuario estaria \
+             consintiendo el borrado de otro directorio:\n{}",
+            published_tail,
+            screen
+        );
+
+        send_key(&mut a, 'y');
+
+        // EN DISCO: la de la asignacion se fue Y la de published sigue. Las dos
+        // comprobaciones, porque cada una sola deja pasar la mitad de los fallos.
+        assert!(
+            !assigned.exists(),
+            "se tenia que haber borrado la ruta de la ASIGNACION: {}\n{}",
+            assigned.display(),
+            a.status
+        );
+        assert!(
+            published.exists(),
+            "y la de `published` NO se toca: si desaparece, la prioridad esta \
+             invertida y el borrado apunta al directorio equivocado: {}\n{}",
+            published.display(),
+            a.status
+        );
+        // Y EL MENSAJE nombra la que de verdad se fue: un texto que nombrara la
+        // otra mandaria al usuario a buscar trabajo donde no falta nada.
+        assert!(
+            a.status.contains(&assigned.to_string_lossy().into_owned()),
+            "la barra tiene que nombrar la ruta borrada: {}",
+            a.status
+        );
+    }
+
     #[test]
     fn pressing_w_twice_does_not_fail_the_second_time() {
         // IDEMPOTENCIA POR EL CAMINO DE LA TECLA: pulsar dos veces es lo que hace
