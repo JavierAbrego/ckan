@@ -1377,23 +1377,65 @@ pub fn projects(n: usize) -> String {
     }
 }
 
+/// LA CABEZA QUE COMPARTEN LAS DOS BARRAS.
+///
+/// `?` y `q` son las teclas de DESCUBRIMIENTO y de SALIDA: sin la primera no se
+/// llega a ninguna otra —el repertorio completo vive en la ayuda— y sin la
+/// segunda el usuario no sabe irse. Van LAS PRIMERAS porque la barra CORTA por
+/// la derecha sin marca, asi que el orden decide que se pierde.
+///
+/// MEDIDO antes de moverlas, dibujando a 80 columnas con el estado mas corto
+/// (`ready`, que deja 69 columnas para las teclas):
+///
+/// ```text
+///  ready  [←→↑↓] nav  [J/K] move swimlane  [1-9] assign  [n]ew [e]dit [d]el  [y]
+///  ready  [←→↑↓] nav  [s]tart  [m]erge  [w]orktree  [c]ont  [r]eload  [?] help
+/// ```
+///
+/// O sea que en tmux se perdian `[?]` y `[q]` con el estado mas corto posible, y
+/// en Jira se perdia `[q]uit`. Con un estado realista de continuous —que deja 32
+/// columnas— se perdia todo salvo la navegacion.
+///
+/// `concat!` solo acepta literales, asi que las dos barras la repiten en su
+/// propio literal y un test ata que las DOS empiezan por ella. Es la forma de
+/// que el arreglo no decaiga en una sola barra: el defecto es de la CLASE —las
+/// dos barras cortaban justo estas dos teclas— y cerrarlo en una sola lo
+/// repetiria dentro del mismo ciclo que lo denuncia.
+#[cfg(test)]
+const BAR_HEAD: &str = "[?] help  [q]uit  ";
+
+/// Teclas del tablero de tmux, con `BAR_HEAD` delante. El orden de detras es por
+/// FRECUENCIA: navegar y saltar al pane es lo que se hace a cada rato; renombrar
+/// una swimlane o refrescar a mano, casi nunca. Lo del final es lo que se puede
+/// perder sin dejar al usuario encerrado, y todo ello esta en `TMUX_HELP`.
+const TMUX_BOARD_KEYS: &str = concat!(
+    "[?] help  [q]uit  ",
+    "[←→↑↓] nav  [enter] jump  [s] send  [c]ont  [n]ew [e]dit [d]el  \
+     [y] copy  [1-9] lane  [J/K] swimlane  [R] rename  [r]efresh"
+);
+
+/// Teclas del tablero de Jira, con `BAR_HEAD` delante y el mismo criterio. `w`
+/// va la ultima de las acciones: es la unica destructiva y la menos frecuente
+/// —solo despues de mergear—, asi que es la que puede cederle el sitio a las
+/// demas cuando el estado se come el presupuesto.
+const JIRA_BOARD_KEYS: &str = concat!(
+    "[?] help  [q]uit  ",
+    "[←→↑↓] nav  [s]tart  [m]erge  [c]ont  [r]eload  [w]orktree"
+);
+
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     // En Jira solo se anuncian las teclas que hacen algo. Prometer [n]ew o
     // [e]dit ahi seria decirle al usuario que puede hacer cosas que no puede.
-    let keys = match (&app.mode, &app.source) {
-        (Mode::Board, Source::Tmux) => "[←→↑↓] nav  [J/K] move swimlane  [1-9] assign  [n]ew [e]dit [d]el  [y] copy  [s] send  [c]ontinuous  [enter] jump  [R] rename  [?] help  [q] quit",
-        // LAS ETIQUETAS SE ACORTARON PARA QUE `w` QUEPA, y no es cosmetica: la
-        // barra CORTA por la derecha —lo que no cabe se descarta, sin marca— y con
-        // las etiquetas largas (`[s] start story`, `[m] merge PR`, `[c]ontinuous`)
-        // la linea ya median 87 columnas para las 77 que se dibujan. MEDIDO con un
-        // estado corto (`ready`): lo ultimo que se veia era `[r] reload`, o sea que
-        // `[?] help` YA se estaba perdiendo — y `[?]` es justo la tecla que lleva
-        // al sitio donde se explican todas las demas.
-        //
-        // Con las cortas la linea mide 76 y entra `w` ADEMAS de `[?]`. Lo que se
-        // pierde es texto de la etiqueta, no una tecla: `[s]tart` sigue diciendo
-        // cual es la tecla y que hace.
-        (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [s]tart  [m]erge  [w]orktree  [c]ont  [r]eload  [?] help  [q]uit",
+    //
+    // LA BARRA ES DESCUBRIMIENTO, NO CATALOGO. Detras de `BAR_HEAD` van las
+    // frecuentes y al final las prescindibles, porque lo que no quepa se
+    // descarta POR EL FINAL. Ninguna tecla cambia de significado ni deja de
+    // funcionar: cambia QUE se anuncia y EN QUE ORDEN.
+    let keys: &str = match (&app.mode, &app.source) {
+        // `r` (refresh) cierra la fila y antes ni se anunciaba; la posicion es la
+        // suya justamente porque el tablero se refresca solo cada pocos segundos.
+        (Mode::Board, Source::Tmux) => TMUX_BOARD_KEYS,
+        (Mode::Board, Source::Jira(_)) => JIRA_BOARD_KEYS,
         // LA CONFIRMACION DEL MERGE TIENE SU PROPIA LINEA, y no el `[esc] cancel`
         // generico. Con aquel, la barra y el cuadro decian cosas distintas del
         // mismo momento: el cuadro nombra la tecla que acepta y la barra anunciaba
@@ -1449,6 +1491,7 @@ const JIRA_HELP: &str = "\
    w           remove its worktree once merged (asks first)
    c           keep its session going (continuous mode)
    r           reload the stories from Jira
+   ?           open this page
    q           quit
 
    This page is longer than the box: j / k scroll it, and
@@ -3105,6 +3148,7 @@ const TMUX_HELP: &str = "\
 
  OTHER
    r           refresh now
+   ?           open this page
    q           quit
 
    This page is longer than the box: j / k scroll it, and
@@ -6096,6 +6140,32 @@ mod tests {
         );
     }
 
+    /// Las teclas de UNA letra que un texto de barra anuncia, en el orden en que
+    /// las anuncia. `[s]tart` y `[←→↑↓] nav` conviven, asi que se cogen solo los
+    /// `[x]` de UN caracter ASCII: las flechas no son teclas de `KeyCode::Char`,
+    /// y `[1-9]`, `[J/K]` y `[enter]` tampoco caben en un `Char` suelto.
+    fn announced_keys(text: &str) -> Vec<char> {
+        text.split('[')
+            .skip(1)
+            .filter_map(|s| s.split_once(']'))
+            .map(|(k, _)| k)
+            .filter(|k| k.chars().count() == 1)
+            .filter_map(|k| k.chars().next())
+            .filter(|c| c.is_ascii())
+            .collect()
+    }
+
+    /// El brazo de `main.rs` que ata las teclas de un tablero. Buscarlas en el
+    /// fichero entero daria por buena una tecla atada SOLO en el otro tablero,
+    /// que es otro juego.
+    fn key_arm(func: &str) -> &'static str {
+        include_str!("main.rs")
+            .split(func)
+            .nth(1)
+            .and_then(|s| s.split("\nfn ").next())
+            .unwrap_or_else(|| panic!("`{}` tiene que existir en main.rs", func))
+    }
+
     #[test]
     fn every_key_the_jira_board_names_really_exists() {
         // LA TECLA QUE SE NOMBRA TIENE QUE EXISTIR, y esto lo comprueba contra la
@@ -6103,72 +6173,102 @@ mod tests {
         // literal copiado que no ata nada.
         //
         // El defecto que cierra es el `Press p` de T12b, que costo un ciclo entero:
-        // un mensaje mandaba pulsar una tecla que no estaba atada. `m` es la tecla
-        // nueva de esta ronda y la nombran el cuadro de confirmacion, la barra, la
-        // ayuda y CUATRO mensajes de error.
-        let main = include_str!("main.rs");
-        // El mapeo del tablero de Jira, que es donde `m` tiene que estar: buscarlo
-        // en el fichero entero lo daria por bueno con la tecla atada SOLO en el
-        // tablero de tmux, que es otro juego.
-        let jira_keys = main
-            .split("fn on_jira_board_key")
-            .nth(1)
-            .and_then(|s| s.split("\nfn ").next())
-            .expect("`on_jira_board_key` tiene que existir en main.rs");
-        for key in ['m', 's', 'c', 'r', 'q', '?', 'w'] {
+        // un mensaje mandaba pulsar una tecla que no estaba atada.
+        //
+        // CUBRE LAS DOS BARRAS, y antes solo cubria la de Jira. Eso es lo que dejo
+        // decaer en silencio la de tmux hasta perder `[?]` y `[q]` con el estado
+        // mas corto que existe: **la clase, no la instancia**. La de tmux ata
+        // ademas mas teclas —crea prompts, mueve swimlanes— asi que un test que
+        // solo mira la de Jira deja fuera justo la barra mas cargada.
+        let boards: [(&str, &str, &str, App); 2] = [
+            (
+                "jira",
+                "fn on_jira_board_key",
+                JIRA_BOARD_KEYS,
+                board_with_assigned_pane("%260", false),
+            ),
+            (
+                "tmux",
+                "fn on_tmux_board_key",
+                TMUX_BOARD_KEYS,
+                tmux_board(),
+            ),
+        ];
+
+        for (name, func, constant, mut app) in boards {
+            let bound = key_arm(func);
+
+            // 1. LAS TECLAS SE LEEN DE LA BARRA DIBUJADA, no de una lista escrita
+            //    a mano: eso ata TODAS las que la barra anuncia, incluidas las que
+            //    alguien añada despues. Se relacionan DOS fuentes independientes
+            //    —lo que el usuario LEE y lo que el binario HACE— en vez de
+            //    comparar una consigo misma.
+            app.status = "ready".into();
+            let bar = drawn_status_bar(&app);
+            let drawn = announced_keys(&bar);
             assert!(
-                jira_keys.contains(&format!("KeyCode::Char('{}')", key)),
-                "el tablero de Jira nombra la tecla `{}` y no esta atada en \
-                 `on_jira_board_key`",
-                key
-            );
-        }
-        // Y LAS TECLAS SE LEEN DE LA BARRA DIBUJADA, no de una lista escrita a
-        // mano. La lista de arriba la escribi yo, asi que solo ata lo que se me
-        // ocurrio; esto ata TODAS las que la barra anuncia, incluidas las que
-        // alguien añada despues. Es la misma idea que el cuadro del merge: se
-        // relacionan DOS fuentes independientes —lo que el usuario LEE y lo que el
-        // binario HACE— en vez de comparar una consigo misma.
-        let mut app = board_with_assigned_pane("%260", false);
-        app.status = "ready".into();
-        let bar = drawn_status_bar(&app);
-        // `[s]tart` y `[←→↑↓] nav` conviven, asi que se cogen solo los `[x]` de UN
-        // caracter que ademas sea ASCII: las flechas no son una tecla de `KeyCode::Char`.
-        let announced: Vec<char> = bar
-            .split('[')
-            .skip(1)
-            .filter_map(|s| s.split_once(']'))
-            .map(|(k, _)| k)
-            .filter(|k| k.chars().count() == 1)
-            .filter_map(|k| k.chars().next())
-            .filter(|c| c.is_ascii())
-            .collect();
-        assert!(
-            announced.contains(&'w'),
-            "la barra tiene que ofrecer `w`, que es la tecla de esta ronda: {}",
-            bar
-        );
-        assert!(
-            announced.contains(&'m'),
-            "y seguir ofreciendo `m`: {}",
-            bar
-        );
-        for c in &announced {
-            assert!(
-                jira_keys.contains(&format!("KeyCode::Char('{}')", c)),
-                "la BARRA anuncia `{}` y `main.rs` NO la ata: una instruccion que no \
-                 funciona es peor que ninguna.\nbarra: {}",
-                c,
+                !drawn.is_empty(),
+                "la barra dibujada de `{}` no declaro ninguna tecla: si el parseo se \
+                 rompe, este test pasa sin medir nada.\nbarra: [{}]",
+                name,
                 bar
             );
+            for c in &drawn {
+                assert!(
+                    bound.contains(&format!("KeyCode::Char('{}')", c)),
+                    "la BARRA de `{}` anuncia `{}` y `main.rs` NO la ata: una \
+                     instruccion que no funciona es peor que ninguna.\nbarra: {}",
+                    name,
+                    c,
+                    bar
+                );
+            }
+
+            // 2. Y TAMBIEN LAS QUE LA BARRA NO LLEGA A PINTAR. La barra corta por
+            //    la derecha, asi que leer solo lo dibujado deja SIN RED todo lo que
+            //    va detras del corte: ahi es donde una tecla inventada pasaria
+            //    desapercibida justo hasta que un estado corto la sacara a la luz.
+            for c in announced_keys(constant) {
+                assert!(
+                    bound.contains(&format!("KeyCode::Char('{}')", c)),
+                    "la barra de `{}` NOMBRA `{}` —aunque el estado la corte— y \
+                     `main.rs` no la ata:\n{}",
+                    name,
+                    c,
+                    constant
+                );
+            }
+
+            // 3. SONDA DE CONTROL: una tecla que NO existe tiene que hacer fallar
+            //    las comprobaciones de arriba. Sin esto, un `bound` vacio las
+            //    pasaria todas.
+            assert!(
+                !bound.contains("KeyCode::Char('z')"),
+                "`z` no esta atada en `{}`, y esta sonda existe para demostrar que \
+                 las comprobaciones de arriba pueden fallar",
+                func
+            );
         }
-        // SONDA DE CONTROL: una tecla que NO existe tiene que hacer fallar la
-        // comprobacion de arriba. Sin esto, un `jira_keys` vacio la pasaria toda.
-        assert!(
-            !jira_keys.contains("KeyCode::Char('p')"),
-            "`p` no esta atada, y esta sonda existe para demostrar que la \
-             comprobacion de arriba puede fallar"
-        );
+
+        // Y LAS TECLAS DE ESTE CICLO SIGUEN ANUNCIADAS. La comprobacion de arriba
+        // relaciona barra y codigo, pero pasaria con una barra VACIA: esto ata que
+        // el repertorio no se ha encogido al reordenarlo.
+        for (name, constant, must) in [
+            ("jira", JIRA_BOARD_KEYS, &['?', 'q', 's', 'm', 'c', 'r', 'w'][..]),
+            ("tmux", TMUX_BOARD_KEYS, &['?', 'q', 's', 'c', 'n', 'e', 'd', 'y', 'R', 'r'][..]),
+        ] {
+            let named = announced_keys(constant);
+            for k in must {
+                assert!(
+                    named.contains(k),
+                    "la barra de `{}` dejo de nombrar `{}`: el arreglo cambia el \
+                     ORDEN, no el repertorio.\n[{}]",
+                    name,
+                    k,
+                    constant
+                );
+            }
+        }
     }
 
     // ---- T14b: el cuadro de la limpieza y la ayuda con scroll ---------------
@@ -6811,6 +6911,260 @@ mod tests {
                  modelo que no coincide con la medicion hace que el scroll pare \
                  donde no toca",
                 h, a.help_viewport, drawn
+            );
+        }
+    }
+
+    // ---- T14b/H2: la barra es DESCUBRIMIENTO, no CATALOGO -------------------
+
+    /// Un tablero de tmux vacio, para medir SU barra. Es la hermana del de Jira y
+    /// tenia el MISMO defecto: cerrar uno solo seria la instancia, no la clase.
+    fn tmux_board() -> App {
+        App::empty(scratch_state(), Source::Tmux)
+    }
+
+    /// Los estados con los que hay que MEDIR la barra, y por que estos.
+    ///
+    /// EL ERROR QUE TRAJO HASTA AQUI fue medir las teclas A SOLAS contra el
+    /// presupuesto de la LINEA ENTERA. `draw_status` compone `" {status} "` +
+    /// `" {keys}"`: las teclas COMPARTEN las 77 columnas con el estado, asi que
+    /// el presupuesto de las teclas depende del estado y no es una constante.
+    /// MEDIDO dibujando:
+    ///
+    /// ```text
+    /// status = "ready"                          -> 69 columnas para las teclas
+    /// status = "continuous off · 0:2.1"         -> 52
+    /// status = "continuous ON · 0:2.1 — I'll…"  -> 32
+    /// ```
+    ///
+    /// Por eso la lista no es solo el camino feliz: **un test de ancho que solo
+    /// mide el caso mas corto no cubre los mensajes largos**, que son los que
+    /// dejan a las teclas sin sitio. Los cuatro ultimos son textos REALES de
+    /// produccion (`toggle_continuous`, `do_send`, `start_selected`), no
+    /// inventados para el test: un estado inventado mide un ancho que el usuario
+    /// no ve nunca.
+    const BAR_STATUSES: &[&str] = &[
+        "ready",
+        "continuous off · 0:2.1",
+        "continuous ON · 0:2.1 — I'll keep it going",
+        "typed into the pane — press Enter there to run it",
+        "starting a story needs the Jira board — run ckan --jira",
+    ];
+
+    /// COLUMNAS DE ESTADO POR ENCIMA DE LAS CUALES NI LA CABEZA CABE, y hay que
+    /// decirlo con el numero real en vez de prometer que se ve siempre.
+    ///
+    /// La cabeza mide 16 columnas. Con un estado de mas de 59 no queda sitio para
+    /// la cabeza ENTERA. Esto NO es un defecto que el orden pueda arreglar: el
+    /// estado lleva **lo que ckan HIZO** —a veces el unico rastro de una operacion
+    /// irreversible— y la regla del proyecto es que eso va delante y no se
+    /// recorta. Lo que el orden arregla es que, mientras quepa ALGO de teclas, lo
+    /// que quepa sean `?` y `q`.
+    ///
+    /// EL 59 ESTA MEDIDO DIBUJANDO, Y NO ES LO QUE DABA MI ARITMETICA. Escribi 58
+    /// razonando contra `DRAWN_STATUS_COLS` (77) y el barrido del test de abajo lo
+    /// desmintio. La razon, leida de la pantalla:
+    ///
+    /// ```text
+    /// n=59  │ xxx…xxx  [?] help  [q]uit│   <- la cabeza ENTERA, pegada al marco
+    /// n=60  │ xxx…xxxx  [?] help  [q]ui│   <- se pierde la `t`
+    /// ```
+    ///
+    /// El interior son 78 columnas —80 del terminal menos los dos `│`— y la linea
+    /// gasta `1 + status + 1 + 1 + 16`. `DRAWN_STATUS_COLS` vale 77 y no 78 porque
+    /// se midio con el estado SOLO, que ahi pierde su espacio de cierre; con
+    /// teclas detras ese espacio es texto y se dibuja. **Aplicar el 77 a esta
+    /// cuenta era un numero correcto usado en la poblacion equivocada.**
+    const STATUS_COLS_THAT_STILL_SHOW_THE_HEAD: usize = 59;
+
+    #[test]
+    fn the_discovery_keys_survive_in_both_bars_with_a_long_status() {
+        // EL DEFECTO QUE CIERRA, medido dibujando a 80 columnas ANTES del arreglo:
+        //
+        //   tmux, status "ready":  … [n]ew [e]dit [d]el  [y]      <- sin [?] ni [q]
+        //   jira, status "ready":  … [c]ont  [r]eload  [?] help    <- sin [q]uit
+        //
+        // O sea que las dos barras cortaban justo las teclas de DESCUBRIMIENTO y de
+        // SALIDA, y las cortaban con el estado MAS CORTO que existe. Con uno
+        // realista de continuous se perdia ademas casi todo lo demas.
+        //
+        // Se mide la LINEA COMPUESTA DIBUJADA —no la constante de teclas a solas,
+        // que es el error que trajo hasta aqui— y con VARIOS estados, incluido uno
+        // largo: es el caso que no se puede fingir.
+
+        // LOS ESTADOS SON DE PRODUCCION, y esto lo ata contra `app.rs` en vez de
+        // fiarse del comentario: un literal copiado deja de medir el caso real en
+        // cuanto alguien reescribe el mensaje, y el test seguiria verde midiendo
+        // un ancho que el usuario ya no ve. Se busca el trozo FIJO de cada
+        // `format!` —lo variable es la localizacion del pane, que aqui va con un
+        // valor realista (`0:2.1`)— y `ready`, que es el estado inicial y no sale
+        // de ningun `format!`, no entra en la comprobacion.
+        let produced = include_str!("app.rs");
+        for fixed in [
+            "continuous off · ",
+            " — I'll keep it going",
+            "typed into the pane — press Enter there to run it",
+            "starting a story needs the Jira board — run ckan --jira",
+        ] {
+            assert!(
+                produced.contains(fixed),
+                "«{}» ya no existe en `app.rs`: este test estaria midiendo el ancho \
+                 de un mensaje que el usuario no ve",
+                fixed
+            );
+        }
+
+        for (name, mut app) in [
+            ("tmux", tmux_board()),
+            ("jira", board_with_assigned_pane("%260", false)),
+        ] {
+            for status in BAR_STATUSES {
+                assert!(
+                    columns(status) <= STATUS_COLS_THAT_STILL_SHOW_THE_HEAD,
+                    "este estado mide {} columnas y por encima de {} no cabe ni la \
+                     cabeza: medir con el no diria nada del ORDEN, que es lo que \
+                     esta ronda arregla.\n[{}]",
+                    columns(status),
+                    STATUS_COLS_THAT_STILL_SHOW_THE_HEAD,
+                    status
+                );
+                app.status = (*status).to_string();
+                let bar = drawn_status_bar(&app);
+                for needle in ["[?] help", "[q]uit"] {
+                    assert!(
+                        bar.contains(needle),
+                        "«{}» NO SE VE en la barra de `{}` con el estado «{}» ({} \
+                         columnas de estado dejan {} para las teclas).\nbarra: [{}]",
+                        needle,
+                        name,
+                        status,
+                        columns(status),
+                        DRAWN_STATUS_COLS.saturating_sub(columns(status) + 3),
+                        bar
+                    );
+                }
+                // Y LA LINEA COMPUESTA NUNCA PASA DE LO QUE SE DIBUJA. Es la sonda
+                // de que estamos leyendo la PANTALLA y no la cadena de entrada:
+                // sin esto, un `drawn_status_bar` roto que devolviera la constante
+                // entera pasaria las comprobaciones de arriba sin medir nada.
+                assert!(
+                    columns(bar.trim_end()) <= DRAWN_STATUS_COLS,
+                    "la barra de `{}` mide {} columnas para las {} que hay:\n[{}]",
+                    name,
+                    columns(bar.trim_end()),
+                    DRAWN_STATUS_COLS,
+                    bar
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_head_survives_exactly_up_to_the_documented_status_width() {
+        // UN NUMERO QUE SE ESCRIBE EN UN DOC-COMMENT HAY QUE MEDIRLO, no deducirlo:
+        // un calculo que da el numero correcto por coincidencia se descuadra en
+        // silencio al primer cambio. Aqui se BARREN los dos lados del umbral
+        // DIBUJANDO, en las DOS barras, asi que si alguien alarga la cabeza o
+        // cambia el marco, la constante deja de mentir porque este test la caza.
+        //
+        // Y ademas es la sonda de que el test de arriba PUEDE fallar: demuestra que
+        // existe un ancho donde la cabeza se pierde, o sea que verla no es gratis.
+        for (name, mut app) in [
+            ("tmux", tmux_board()),
+            ("jira", board_with_assigned_pane("%260", false)),
+        ] {
+            let limit = STATUS_COLS_THAT_STILL_SHOW_THE_HEAD;
+            for n in (limit - 3)..=(limit + 3) {
+                app.status = "x".repeat(n);
+                let bar = drawn_status_bar(&app);
+                let head_visible = bar.contains("[?] help  [q]uit");
+                assert_eq!(
+                    head_visible,
+                    n <= limit,
+                    "en `{}` con un estado de {} columnas la cabeza {} se ve, y la \
+                     constante dice que el limite es {}.\nbarra: [{}]",
+                    name,
+                    n,
+                    if head_visible { "SI" } else { "NO" },
+                    limit,
+                    bar
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn both_bars_lead_with_the_same_discovery_head() {
+        // LA CLASE, NO LA INSTANCIA: las dos barras empiezan por la MISMA cabeza, y
+        // esto lo ata. Sin este test, mover `[?]`/`[q]` en una barra y no en la
+        // otra dejaria el defecto abierto en la hermana —que es exactamente como
+        // llego hasta aqui— y la suite en verde.
+        for (name, keys) in [("tmux", TMUX_BOARD_KEYS), ("jira", JIRA_BOARD_KEYS)] {
+            assert!(
+                keys.starts_with(BAR_HEAD),
+                "la barra de `{}` no empieza por la cabeza de descubrimiento «{}»: \
+                 lo que va al final es lo que se descarta.\n[{}]",
+                name,
+                BAR_HEAD,
+                keys
+            );
+        }
+        // SONDA DE CONTROL: la comprobacion de arriba tiene que poder fallar. Una
+        // barra que anuncie `[?]` y `[q]` AL FINAL —que es como estaban— no la pasa.
+        let old_shape = "[←→↑↓] nav  [s]tart  [?] help  [q]uit";
+        assert!(
+            !old_shape.starts_with(BAR_HEAD),
+            "esta sonda existe para demostrar que la comprobacion de arriba mide: \
+             asi era la barra antes del arreglo"
+        );
+    }
+
+    #[test]
+    fn every_key_the_bars_drop_is_in_the_help() {
+        // UNA TECLA QUE NO ESTA NI EN LA BARRA NI EN LA AYUDA NO EXISTE PARA EL
+        // USUARIO. La decision de producto es que la barra RECUERDA y la ayuda
+        // REFERENCIA, asi que descartar por el final solo es aceptable si lo
+        // descartado se puede encontrar en la ayuda — y eso se ata aqui, no se
+        // confia a que alguien lo recuerde.
+        //
+        // La poblacion se lee de la CONSTANTE de teclas, no de la barra dibujada:
+        // lo que se busca es justamente lo que la barra NO llega a pintar.
+        for (name, keys, help) in [
+            ("tmux", TMUX_BOARD_KEYS, TMUX_HELP),
+            ("jira", JIRA_BOARD_KEYS, JIRA_HELP),
+        ] {
+            let mut checked = 0usize;
+            for key in announced_keys(keys) {
+                // La ayuda documenta cada tecla en una fila `   <tecla>   <que hace>`.
+                // Se busca ese comienzo de linea y no un `contains` suelto: la letra
+                // `s` aparece en cualquier palabra, y un `contains` daria por
+                // documentada una tecla que la ayuda no nombra.
+                let row = format!("\n   {} ", key);
+                assert!(
+                    help.contains(&row),
+                    "la barra de `{}` anuncia `{}` y la ayuda no la documenta: si el \
+                     estado se come esa tecla, el usuario no tiene donde encontrarla",
+                    name,
+                    key
+                );
+                checked += 1;
+            }
+            assert!(
+                checked >= 6,
+                "la barra de `{}` solo declaro {} teclas de una letra: si el parseo \
+                 se rompe, este test pasa sin medir nada",
+                name,
+                checked
+            );
+        }
+        // SONDA DE CONTROL: una tecla que la ayuda NO documenta tiene que fallar la
+        // comprobacion. `z` no esta atada en ningun sitio.
+        for (name, help) in [("TMUX_HELP", TMUX_HELP), ("JIRA_HELP", JIRA_HELP)] {
+            assert!(
+                !help.contains("\n   z "),
+                "sonda: `{}` no puede documentar `z`, o la comprobacion de arriba no \
+                 podria fallar nunca",
+                name
             );
         }
     }
