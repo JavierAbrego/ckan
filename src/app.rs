@@ -11827,61 +11827,193 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         //    entera —el presupuesto se mira ANTES de empezar otra—, y una story
         //    entera es su deadline de Jira mas la peticion en vuelo.
         //
-        //    MAS `LOCAL_WORK`, y esa suma es EL ARREGLO DE UN FLAKY, no una
-        //    holgura para que pase. La cota de arriba modela solo los topes DE
-        //    RED, pero el ciclo hace ademas trabajo LOCAL que ningun tope acota y
-        //    que el modelo se dejaba fuera: por cada story lanza `gh` —un proceso
-        //    nuevo— y lee el worktree del disco. Ese coste no es cero, y depende
-        //    del PLANIFICADOR, no de ckan.
+        //    Y LA COTA SE ESCRIBE CONTRA LO QUE DE VERDAD ENTRO, no contra las 7
+        //    stories. Eso NO es holgura: es que la cota de produccion se enuncia
+        //    asi. El presupuesto corta ANTES de empezar otra, asi que lo que el
+        //    ciclo puede costar es "lo que lleva gastado cuando decide parar" mas
+        //    "la ultima que ya habia empezado" — o sea `budget + per_story`, y ni
+        //    una story mas. Multiplicar por las 7 seria acotar un bucle que este
+        //    codigo justamente impide.
         //
-        //    MEDIDO en la condicion en la que aparece —la suite ENTERA en
-        //    paralelo, con la maquina cargada—: el ciclo tardo 12,312 s contra una
-        //    cota de 12,2 s. Se paso 112 ms de 12,2 s, o sea MENOS DEL 1%, y no
-        //    porque ningun tope fallara —las lecturas siguieron siendo varias y el
-        //    corte ocurrio— sino porque 7 arranques de proceso bajo contencion no
-        //    caben en un modelo que no los cuenta. Un assert de reloj sin margen
-        //    para lo que no es red mide el PLANIFICADOR ademas del arreglo.
+        // # Por que la version anterior de esta cota era un flaky
         //
-        //    El margen se pone por STORY y no como una constante suelta porque es
-        //    lo que crece con el bucle, y NO toca ningun tope real: `budget` y
-        //    `per_story` siguen siendo los mismos. Subir un tope habria convertido
-        //    esto en un flaky mas lento; lo que se corrige es la ARITMETICA de la
-        //    cota, que estaba incompleta.
-        const LOCAL_WORK: Duration = Duration::from_millis(100);
-        let ceiling = budget + per_story + LOCAL_WORK * stories as u32;
+        //    Llevaba un `LOCAL_WORK` de 100 ms POR STORY para el trabajo que
+        //    ningun tope acota —arrancar `gh`, leer el worktree—. La premisa era
+        //    cierta pero el modelo no: ese coste no esta acotado por nada, asi
+        //    que no hay constante que lo cubra. MEDIDO instrumentando el coste de
+        //    cada story dentro de `poll_queue`, suite entera a 24 hilos con 12
+        //    spinners:
+        //
+        //      story sana        3,06 s   (= POLL_READ_TIMEOUT, el modelo)
+        //      story estirada   12,66 s   (la MISMA, sin CPU: 4 veces su tope)
+        //
+        //    Con 12,66 s en una sola story, ninguna suma de 100 ms salva la cota:
+        //    subir la constante solo habria hecho el flaky mas lento y mas raro,
+        //    que es peor. Lo que se corrige es CONTRA QUE se compara.
+        //
+        //    Y el margen que queda es EXPLICITO y dice lo que es: `SCHED_SLACK`
+        //    es cuanto se admite que el planificador estire la UNICA story que el
+        //    corte deja a medias. Se pone una vez, no por story, porque solo
+        //    puede haber UNA a medias — el bucle no empieza otra.
+        //
+        //    El valor NO es una cota dura, y decir que lo fuera seria escribir una
+        //    premisa medible sin medirla: el planificador no respeta ningun
+        //    margen. Lo que SI esta medido es lo que se ha visto estirarse —12,66 s
+        //    frente a 3,06 s de modelo, 9,6 s de exceso en la peor de veinte
+        //    pasadas— y de ahi sale el numero.
+        //
+        //    Y SE ELIGE CON UN TECHO POR ARRIBA, que es lo que impide que este
+        //    margen se coma la prueba: un ciclo que NO cortara costaria
+        //    `per_story * stories` = 21,35 s, asi que la cota tiene que quedarse
+        //    POR DEBAJO de eso o dejaria de cazar la regresion que existe para
+        //    cazar. Con 9,15 + 3,05 + 8 = 20,2 s quedan 1,15 s de distancia. Ese
+        //    hueco es estrecho A PROPOSITO: no se agranda subiendo el margen
+        //    porque entonces la asercion no diria nada, y no hace falta que sea
+        //    ancho porque LA GARANTIA DEL CORTE YA NO VIVE AQUI — la mide el brazo
+        //    de abajo, sin reloj y sin depender de la maquina. A este techo solo
+        //    le queda ser la red contra una regresion grosera.
+        //
+        //    Esta asercion lo comprueba: si alguien sube `SCHED_SLACK` hasta que
+        //    la cota alcance los 21,35 s, el test se cae al construirla.
+        const SCHED_SLACK: Duration = Duration::from_secs(8);
+        let ceiling = budget + per_story + SCHED_SLACK;
+        // EL INVARIANTE DEL MARGEN, MANTENIDO POR ALGUIEN. Un comentario que dice
+        // "la cota se queda por debajo del ciclo sin cortar" no vale nada si nadie
+        // lo comprueba: el dia que alguien suba `SCHED_SLACK` para callar un rojo,
+        // esto se cae aqui y no en una revision.
+        assert!(
+            ceiling < per_story * stories as u32,
+            "la cota {:?} llega a lo que costaria un ciclo SIN cortar ({:?}): con \
+             este margen la asercion de abajo ya no caza la regresion que existe \
+             para cazar. Baja `SCHED_SLACK`, no la subas",
+            ceiling,
+            per_story * stories as u32
+        );
         assert!(
             took <= ceiling,
             "el ciclo tardo {:?}, por encima de su cota {:?} (presupuesto {:?} + \
-             una story {:?}); sin acotar el camino de Jira serian {:?}",
+             una story {:?} + {:?} de planificador); sin acotar el camino de Jira \
+             serian {:?}",
             took,
             ceiling,
             budget,
             per_story,
+            SCHED_SLACK,
             per_story * stories as u32
         );
-        // 2. SONDA DE CONTROL, y es la que caza el defecto de verdad: LA PRIMERA
-        //    STORY NO SE LO COME TODO. Sin el tope del camino de Jira, el ciclo
-        //    entero se iba en una sola —MEDIDO: 1 lectura de `gh` en 60,46 s— y el
-        //    assert del reloj de arriba podria pasar por un presupuesto grande en
-        //    vez de por el corte. Lo que prueba que Jira dejo de mandar es que se
-        //    llegara a preguntar a VARIAS.
+        // 2. SE PREGUNTO A VARIAS Y NO A TODAS. La RELACION, que es la propiedad;
+        //    y se mide SIN CRONOMETRO, que es lo que la hace determinista.
+        //
+        // # El defecto que esto arregla: la poblacion la elegia el RELOJ DE PARED
+        //
+        // Antes estas dos aserciones leian `review_reads`, o sea CUANTAS stories
+        // entraron antes de que el presupuesto de tiempo cortara. Y ese numero no
+        // es una propiedad del producto: es el resultado de una CARRERA entre el
+        // presupuesto y lo que cada peticion tarde de verdad. MEDIDO —suite
+        // entera, 24 hilos, 12 spinners, instrumentando el coste de cada story
+        // dentro de `poll_queue`—:
+        //
+        //   19 pasadas verdes    reads=3 de 7, ciclo 9,3–11,2 s, story 3,06 s
+        //    1 pasada ROJA       reads=1 de 7, ciclo 12,8 s, UNA story 12,66 s
+        //
+        // Los 3,06 s son exactamente `POLL_READ_TIMEOUT`: el modelo. Los 12,66 s
+        // son la MISMA story bajo contencion, cuatro veces su tope, porque el
+        // planificador no le dio CPU. El corte funciono en las veinte: nunca se
+        // preguntaron las 7. Lo que fallaba era que con una story estirada a
+        // 12,66 s solo cabe UNA, y entonces `reads > 1` se cae — midiendo al
+        // PLANIFICADOR y no al presupuesto.
+        //
+        // # Por que el corte por NUMERO mide la misma propiedad
+        //
+        // `review_cut_after` es la MISMA rama del bucle que el presupuesto de
+        // tiempo —se mira en el mismo sitio, antes de empezar otra story— pero en
+        // una moneda que la contencion no falsea. Lo que se afirma sigue siendo
+        // lo de antes: con N stories y un Jira que no contesta, el ciclo pregunta
+        // a MENOS de N y a MAS de cero, o sea que el presupuesto DEL CICLO manda
+        // por encima del de cada story. Con reloj eso era cierto "casi siempre";
+        // con numero es cierto SIEMPRE, que es lo que un test tiene que decir.
+        //
+        // El techo de reloj de arriba NO se sustituye por esto: mide otra cosa
+        // —que el ciclo no se pasa de su periodo— y para eso el reloj es la
+        // moneda correcta. Lo que se retira del reloj es la eleccion de la
+        // POBLACION, que nunca fue suya.
         let reads = review_reads(&repo);
         assert!(
-            reads > 1,
-            "una sola story se comio el ciclo entero: {} lecturas de {} stories, \
-             el camino de Jira no esta acotado: {:?}",
-            reads,
-            stories,
+            reads > 0,
+            "no se pregunto a ninguna: el ciclo no llego a correr: {:?}",
             gh_log(&repo)
         );
-        // 3. Y SE CORTO: no se preguntaron todas, que es lo que dice que el
-        //    presupuesto del ciclo sigue mandando por encima del de cada story.
         assert!(
             reads < stories,
             "no se corto nada: {} lecturas de {} stories",
             reads,
             stories
         );
+        // Y LA RELACION, EN FIRME. Mismo escenario —Jira colgado, `gh` con
+        // veredicto, las mismas 7 stories— pero con el corte en una moneda que no
+        // depende de la maquina: se deja entrar a 3 y se comprueba que entraron 3
+        // y que las otras 4 NO. Un ciclo sin corte preguntaria a las 7 y esto lo
+        // caza en cualquier maquina, cargada o no.
+        {
+            let Some((repo3, _bare3)) = scratch_repo_with_remote("e2e-jira-hang-cut") else {
+                return;
+            };
+            let base3 = a_jira_that_never_answers();
+            let gh3 = crate::github::Gh::at(fake_gh_script("gh-review-changes"));
+            let mut c = publishing_app(&base3, &repo3, "feat/rm-9", gh3);
+            c.poll_reviews_every(Duration::from_millis(0));
+            let path3 = repo3.to_string_lossy().into_owned();
+            for i in 0..stories {
+                c.store
+                    .set_published(&format!("RM-{}", 100 + i), &path3, "feat/rm-9");
+            }
+            c.jira_write_deadline_of(deadline);
+            // El presupuesto de tiempo se deja GENEROSO a proposito: si cortara el
+            // reloj, este brazo volveria a medir la carrera de la que viene
+            // huyendo. Quien corta aqui es el numero, y tiene que ser el unico.
+            c.review_budget_of(Duration::from_secs(3600));
+            let allowed = 3usize;
+            c.review_cut_after(allowed);
+            assert!(c.poll_reviews(), "el ciclo del corte por numero corre");
+            let r3 = review_reads(&repo3);
+            assert_eq!(
+                r3, allowed,
+                "el corte del ciclo tiene que dejar entrar exactamente {} de {} \
+                 stories con Jira colgado, y entraron {}: {:?}",
+                allowed,
+                stories,
+                r3,
+                gh_log(&repo3)
+            );
+            // SONDA DE CONTROL, y es obligatoria: sin ella un `poll_reviews` que
+            // no preguntara NUNCA a nadie pasaria el `assert_eq!` de arriba con
+            // `allowed = 0`, y un corte que cortara SIEMPRE no se distinguiria de
+            // uno que reparte. Se sube el cupo y tienen que entrar mas.
+            let Some((repo4, _bare4)) = scratch_repo_with_remote("e2e-jira-hang-cut-probe") else {
+                return;
+            };
+            let base4 = a_jira_that_never_answers();
+            let gh4 = crate::github::Gh::at(fake_gh_script("gh-review-changes"));
+            let mut d = publishing_app(&base4, &repo4, "feat/rm-9", gh4);
+            d.poll_reviews_every(Duration::from_millis(0));
+            let path4 = repo4.to_string_lossy().into_owned();
+            for i in 0..stories {
+                d.store
+                    .set_published(&format!("RM-{}", 100 + i), &path4, "feat/rm-9");
+            }
+            d.jira_write_deadline_of(deadline);
+            d.review_budget_of(Duration::from_secs(3600));
+            d.review_cut_after(allowed + 2);
+            assert!(d.poll_reviews(), "el ciclo de la sonda corre");
+            assert_eq!(
+                review_reads(&repo4),
+                allowed + 2,
+                "sonda: con mas cupo tienen que entrar mas stories, si no el corte \
+                 no esta repartiendo sino cortando siempre en el mismo sitio"
+            );
+            let _ = std::fs::remove_dir_all(repo3.parent().unwrap_or(&repo3));
+            let _ = std::fs::remove_dir_all(repo4.parent().unwrap_or(&repo4));
+        }
         // 4. LA MARCA LOCAL SE ESCRIBIO IGUAL. Lo local va PRIMERO y por eso no
         //    depende de que Jira conteste: el usuario tiene que ver que le han
         //    pedido cambios aunque la tarjeta no se haya podido mover. Si esto se
@@ -11961,13 +12093,24 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             // LA COTA, con las DOS mitades dentro de una story: el presupuesto del
             // bucle mas `gh` mas el camino de Jira. Es la misma aritmetica de
             // `the_cycle_budget_fits_inside_the_polling_period`, con estos numeros.
-            // Y con el mismo margen de trabajo LOCAL que el brazo de arriba, por
-            // lo mismo y no por si acaso: este ciclo lanza `gh` una vez por story
-            // igual que aquel, asi que su cota arrastraba el MISMO modelo
-            // incompleto. Arreglar solo el brazo que se vio fallar seria arreglar
-            // la instancia y dejar la clase.
+            // Y con el MISMO margen de planificador que el brazo de arriba y
+            // escrito igual —contra UNA story y no contra las 7—, por lo mismo y
+            // no por si acaso: este ciclo tambien corta antes de empezar otra,
+            // asi que su cota arrastraba el MISMO modelo incompleto. Arreglar
+            // solo el brazo que se vio fallar seria arreglar la instancia y
+            // dejar la clase.
             let per_story2 = slow + deadline + crate::jira::poll_read_timeout();
-            let ceiling2 = budget + per_story2 + LOCAL_WORK * stories as u32;
+            let ceiling2 = budget + per_story2 + SCHED_SLACK;
+            // Y EL MISMO INVARIANTE DEL MARGEN, por lo mismo que arriba: una
+            // guarda que solo vigila uno de los dos brazos deja el otro libre
+            // para el mismo error.
+            assert!(
+                ceiling2 < per_story2 * stories as u32,
+                "la cota {:?} llega a lo que costaria un ciclo SIN cortar ({:?}): \
+                 baja `SCHED_SLACK`, no la subas",
+                ceiling2,
+                per_story2 * stories as u32
+            );
             assert!(
                 took2 <= ceiling2,
                 "con `gh` lento Y Jira colgado el ciclo tardo {:?}, por encima de \
@@ -11977,12 +12120,19 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 budget,
                 per_story2
             );
-            // SONDA: se pregunto a varias y se corto, igual que arriba. Sin esto,
-            // un ciclo que no llegara a Jira pasaria la cota por no hacer nada.
+            // SONDA: se pregunto a alguna y se corto. Sin esto, un ciclo que no
+            // llegara a Jira pasaria la cota por no hacer nada.
+            //
+            // `> 0` y no `> 1`, por lo MISMO que arriba y no por relajarlo: con
+            // una story estirada por el planificador cabe UNA sola, y exigir dos
+            // volveria a hacer que el reloj eligiera la poblacion. Que se
+            // pregunte a MENOS de las 7 es lo que dice que el corte ocurre, y lo
+            // que fija cuantas entran exactamente es el brazo del corte por
+            // NUMERO de arriba, que no depende de la maquina.
             let r2 = review_reads(&repo2);
             assert!(
-                r2 > 1 && r2 < stories,
-                "ni una sola ni todas: {} lecturas de {} — {:?}",
+                r2 > 0 && r2 < stories,
+                "ni ninguna ni todas: {} lecturas de {} — {:?}",
                 r2,
                 stories,
                 gh_log(&repo2)
