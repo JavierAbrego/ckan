@@ -193,7 +193,50 @@ pub enum Mode {
     /// primera escritura irreversible del proyecto: si la seleccion cambiara entre
     /// la pregunta y la `m` de confirmar, el merge caeria sobre OTRA story.
     MergeConfirm(Merge),
+    /// Confirmacion antes de BORRAR el worktree y su rama local. Lleva los datos
+    /// ya resueltos por el mismo motivo que los otros dos: un borrado es
+    /// irreversible, y si la seleccion cambiara entre la pregunta y la respuesta
+    /// caeria sobre OTRO directorio.
+    CleanupConfirm(Cleanup),
     Help,
+}
+
+/// La limpieza que espera confirmacion.
+///
+/// # POR QUE LLEVA EL NUMERO DE CAMBIOS Y LA RUTA ENTERA
+///
+/// Porque son los dos datos que el usuario pidio LEER antes de aceptar. El numero
+/// —"3", no "hay cambios"— es lo que le deja calibrar si eso es un descuido o una
+/// tarde de trabajo; la ruta es lo unico que le permite detectar que ckan apunta
+/// al sitio equivocado, que es el fallo que un borrado convierte en irreparable.
+///
+/// `changes` es `Option` porque "no se pudo saber" NO es "no hay nada": un fallo
+/// de git no es un valor de negocio, y si esa respuesta decide destruir algo, el
+/// tipo tiene que distinguir los dos casos. Ver `worktree::uncommitted_changes`.
+pub struct Cleanup {
+    pub story_key: String,
+    pub summary: String,
+    /// El repo desde el que se invoca a git, del `[[mapping]]`.
+    pub repo: PathBuf,
+    /// LA RUTA EXACTA QUE SE VA A BORRAR, tal y como esta REGISTRADA. No se
+    /// compone aqui a partir del slug: lo que se ensena tiene que ser lo que se
+    /// ejecuta, y el registro es el unico sitio donde consta lo que ckan creo.
+    pub worktree_path: PathBuf,
+    /// La rama LOCAL que se intentara borrar. La remota no se toca.
+    pub branch: String,
+    /// Cuantos cambios sin commitear se vieron al preparar la pregunta. `Some(0)`
+    /// es limpio, `Some(n)` sucio, `None` "no se pudo saber".
+    pub changes: Option<usize>,
+}
+
+impl Cleanup {
+    /// La ruta tal y como se ENSENA. Existe para que el dibujado no tenga que
+    /// componerla —`display()` sobre un `PathBuf` prestado no vive lo suficiente
+    /// dentro de una expresion— y para que quede UN solo sitio donde decidir como
+    /// se escribe la ruta que el usuario lee antes de aceptar un borrado.
+    pub fn path_display(&self) -> String {
+        self.worktree_path.display().to_string()
+    }
 }
 
 /// El merge que espera confirmacion.
@@ -373,6 +416,14 @@ pub struct App {
     /// dibujado segun el ancho de pantalla; la navegacion ←→ lo consulta para
     /// moverse entre sub-columnas antes de saltar de seccion.
     pub section_cols: usize,
+    /// Cuantas lineas de la ayuda caben a la vez, segun el terminal de ahora.
+    ///
+    /// Lo fija el bucle antes de dibujar, igual que `section_cols` y por el mismo
+    /// motivo: el cuadro de la ayuda es un PORCENTAJE del area, asi que el numero
+    /// depende del tamaño del terminal y solo `ui.rs` sabe calcularlo. Lo necesita
+    /// el scroll para saber donde para (`help_max_scroll`) y el indicador de
+    /// posicion para no mentir.
+    pub help_viewport: u16,
     /// Hay una recarga de Jira pedida y sin servir.
     ///
     /// La peticion se separa de la ejecucion a proposito: la llamada a la API
@@ -397,6 +448,23 @@ pub struct App {
     /// pintar el aviso, para que el usuario vea `merging RM-9…` en vez de una
     /// interfaz congelada justo despues de aceptar.
     pub merge_pending: Option<Merge>,
+    /// Cuantas lineas lleva desplazada la ayuda.
+    ///
+    /// # POR QUE ESTO EXISTE
+    ///
+    /// Porque `JIRA_HELP` mide ~320 lineas y el cuadro que la dibuja tiene ~16
+    /// filas a 80x24: sin scroll, la INMENSA MAYORIA del texto no se dibujaba
+    /// NUNCA. No es "una linea que se corta": son trescientas que no llegan, o sea
+    /// *un texto que no se renderiza no existe* en su version mas amplia.
+    ///
+    /// Vive en `App` y no dentro de `Mode::Help` porque el modo es una variante
+    /// unitaria que se construye desde tres sitios, y meterle un campo obligaria a
+    /// que cada uno decidiera con que offset se abre — tres sitios donde poder
+    /// equivocarse. Aqui lo pone a cero `open_help`, que es la UNICA puerta.
+    ///
+    /// Es una linea de texto y no una fila de pantalla: `Paragraph::scroll` cuenta
+    /// lineas del contenido.
+    pub(crate) help_scroll: u16,
     /// Cuando se pollearon los reviews por ultima vez.
     ///
     /// Arranca en el instante de construir el `App` y no en "nunca", y eso es lo
@@ -715,9 +783,11 @@ impl App {
             status,
             should_quit: false,
             section_cols: 1,
+            help_viewport: 0,
             jira_reload_pending: false,
             start_pending: None,
             merge_pending: None,
+            help_scroll: 0,
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
             review_budget: REVIEW_BUDGET,
@@ -2494,6 +2564,47 @@ impl App {
         self.persist();
     }
 
+    /// Abre la ayuda POR EL PRINCIPIO.
+    ///
+    /// Es la unica puerta al modo, y por eso el offset se pone a cero aqui: con el
+    /// reset repartido por los sitios que abren la ayuda, cerrarla desplazada y
+    /// volver a abrirla la dejaria empezando por la mitad — un texto que no se
+    /// renderiza no existe, y aqui el que no se renderizaria seria el principio.
+    pub fn open_help(&mut self) {
+        self.help_scroll = 0;
+        self.mode = Mode::Help;
+    }
+
+    /// Desplaza la ayuda, ACOTADA por el final de su texto.
+    ///
+    /// # LA COTA ES LO QUE HACE QUE EL INDICADOR NO MIENTA
+    ///
+    /// Sin ella `j` seguiria subiendo el offset para siempre, y el usuario se
+    /// quedaria mirando un cuadro vacio con un indicador afirmando que hay mas
+    /// abajo. El tope es "la ultima linea del texto queda dibujada", o sea
+    /// `lineas - alto_visible`.
+    ///
+    /// El alto visible lo pasa quien dibujo el ultimo frame (`ui.rs`), porque es
+    /// el unico que lo sabe: el cuadro es un PORCENTAJE del area, no una
+    /// constante. Este modulo no dibuja; solo guarda el numero.
+    pub fn scroll_help(&mut self, delta: i32) {
+        let max = self.help_max_scroll();
+        let next = self.help_scroll as i32 + delta;
+        self.help_scroll = next.clamp(0, max as i32) as u16;
+    }
+
+    /// El offset maximo con el que la ultima linea sigue dibujandose.
+    ///
+    /// Las lineas las cuenta `ui.rs`, que es el dueño del texto, y el alto lo puso
+    /// el ultimo dibujado. Si todavia no se dibujo nada el alto es 0 y el tope es
+    /// el texto entero: mas permisivo que la realidad, pero el frame siguiente lo
+    /// recorta — y equivocarse por arriba solo puede dejar un hueco, mientras que
+    /// equivocarse por abajo escondería texto, que es el defecto que esto arregla.
+    fn help_max_scroll(&self) -> u16 {
+        let lines = crate::ui::help_line_count(&self.source) as u16;
+        lines.saturating_sub(self.help_viewport)
+    }
+
     pub fn persist(&mut self) {
         // Sin respuesta de tmux, `self.panes` esta vacio porque el comando
         // fallo, no porque no haya sesiones: podar con eso borraria las notas de
@@ -3409,6 +3520,184 @@ impl App {
         }
         self.persist();
     }
+
+    /// Prepara la LIMPIEZA de la story seleccionada. NO borra nada: abre la
+    /// confirmacion.
+    ///
+    /// # POR QUE HAY CONFIRMACION, Y POR QUE NO ES AUTOMATICA
+    ///
+    /// El principio del proyecto no admite matiz aqui: lo REVERSIBLE lo hace el
+    /// polling solo, lo IRREVERSIBLE lo confirma el usuario. Borrar un directorio
+    /// del disco del usuario es lo segundo, asi que NUNCA es automatico — ni
+    /// siquiera detras de un merge que ya consta.
+    ///
+    /// # Las puertas, y por que en este orden
+    ///
+    /// 1. **¿Esta mergeada?** Sobre una story no mergeada la tecla no ofrece nada:
+    ///    lo que hay en ese worktree todavia no esta entregado en ningun sitio.
+    /// 2. **¿Hay ruta registrada?** Del REGISTRO, nunca compuesta con el slug: se
+    ///    borra por la ruta EXACTA que consta, sin patrones ni comodines.
+    /// 3. **¿Sigue estando?** Si ya no esta, no hay nada que borrar y se dice —que
+    ///    es la mitad de la idempotencia: la segunda `w` no da un error feo.
+    ///
+    /// El numero de cambios se mide AQUI, para poder ENSENARLO antes de aceptar.
+    /// Se vuelve a medir al ejecutar (`worktree::remove_for_key`), porque entre la
+    /// pregunta y la respuesta el disco puede cambiar.
+    pub fn cleanup_selected(&mut self) {
+        let Source::Jira(j) = &self.source else {
+            // La tecla no esta atada en el tablero de tmux; esto es la segunda
+            // linea de defensa, igual que en `start_selected` y `merge_selected`.
+            self.status = "cleaning up a worktree needs the Jira board — run ckan --jira".into();
+            return;
+        };
+        let Some((lane, i)) = self.selected() else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let Some(story) = j.board.stories(lane, self.col).get(i) else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let key = story.key.clone();
+        let summary = story.summary.clone();
+        // 1. SIN MERGE NO SE OFRECE. Se dice lo que falta, que es lo accionable.
+        if !self.store.is_merged(&key) {
+            self.status = format!("{} · not merged yet · nothing removed", key);
+            return;
+        }
+        let Some(project_key) = j.board.lanes.get(lane).map(|l| l.key.clone()) else {
+            self.status = "no story selected".into();
+            return;
+        };
+        // El repo es desde donde se invoca a git, no lo que se borra.
+        let Some(repo) = j.repos.get(&project_key).cloned() else {
+            self.status = format!(
+                "no repo mapped for {} — add a [[mapping]] block with its repo",
+                project_key
+            );
+            return;
+        };
+        // 2. LA RUTA SALE DEL REGISTRO Y NO DEL SLUG.
+        let Some((worktree_path, branch)) = registered_worktree(j, &self.store, &key) else {
+            self.status = format!("{} · no worktree registered · nothing to remove", key);
+            return;
+        };
+        // 3. Y SE MIRA EL DISCO. Un registro es una afirmacion sobre el pasado; lo
+        // que decide es lo que hay ahora.
+        if !worktree_path.exists() {
+            self.status = format!(
+                "{} · {} is already gone · nothing to remove",
+                key,
+                worktree_path.display()
+            );
+            // El registro se limpia igual: dejar apuntando a un directorio que ya
+            // no existe es guardar una respuesta que miente.
+            self.forget_worktree(&key);
+            self.persist();
+            return;
+        }
+        let changes = crate::worktree::uncommitted_changes(&worktree_path);
+        self.mode = Mode::CleanupConfirm(Cleanup {
+            story_key: key,
+            summary,
+            repo,
+            worktree_path,
+            branch,
+            changes,
+        });
+    }
+
+    /// Ejecuta la limpieza ya confirmada.
+    ///
+    /// # SE EJECUTA EN EL ACTO, sin pasar por un `_pending`
+    ///
+    /// Deliberadamente distinta de `confirm_start` y `confirm_merge`, y el motivo
+    /// esta medido en ellas: aquellas difieren porque bloquean el bucle SEGUNDOS
+    /// —red a Jira y a GitHub— y sin pintar antes el aviso la interfaz parece
+    /// colgada. Esto es git LOCAL y ademas ACOTADO (`USABLE_TIMEOUT`, 1 s), asi
+    /// que el aviso previo se pintaria y se borraria en el mismo frame. Si algun
+    /// dia esto hablara por red, tendria que pasar por un `_pending` como los
+    /// otros dos.
+    pub fn confirm_cleanup(&mut self, c: Cleanup) {
+        self.mode = Mode::Board;
+        let key = c.story_key.clone();
+        match crate::worktree::remove_for_key(&c.repo, &c.worktree_path, &c.branch) {
+            Ok(done) => {
+                // Lo que ckan HIZO va delante y el texto libre detras, que es la
+                // regla de la barra: la ruta es lo largo y lo que se recorta.
+                let branch = if done.branch_deleted {
+                    format!("branch {} deleted", done.branch)
+                } else if let Some(why) = &done.branch_kept {
+                    // LA CAUSA, no un generico: `-d` se niega cuando la rama no
+                    // esta mergeada, y el usuario tiene que saber que le queda una
+                    // rama viva en su repo y por que.
+                    format!("branch {} kept · {}", done.branch, why)
+                } else {
+                    format!("branch {} kept", done.branch)
+                };
+                self.status = format!(
+                    "{} · worktree removed · {} · {}",
+                    key,
+                    branch,
+                    done.path.display()
+                );
+                self.forget_worktree(&key);
+                self.persist();
+            }
+            Err(e) => {
+                // EL ROJO DICE LA CAUSA: sucio, no se sabe, o ya no esta. Cada
+                // variante de `CleanupError` redacta la suya con su dato.
+                self.status = format!("{} · {}", key, e);
+                // Y una ruta que ya no existe SI limpia el registro: no es un
+                // fallo del usuario, es que el trabajo ya estaba hecho. Los otros
+                // brazos NO lo tocan — el worktree sigue ahi y el registro tiene
+                // que seguir sabiendo donde.
+                if matches!(e, crate::worktree::CleanupError::Missing { .. }) {
+                    self.forget_worktree(&key);
+                    self.persist();
+                }
+            }
+        }
+    }
+
+    /// Retira del registro lo que apuntaba a un worktree que ya no existe.
+    ///
+    /// Se limpian LAS DOS fuentes —el registro de asignaciones y el de publicadas—
+    /// porque las dos guardan una ruta, y dejar una viva haria que el polling
+    /// siguiera preguntandole a `gh` desde un directorio borrado: exactamente el
+    /// fallo que `polling_stopped` existe para cortar, pero causado por ckan.
+    ///
+    /// La marca `merged` NO se toca: sigue siendo cierta —el Pull Request esta
+    /// mergeado— y borrarla dejaria la tarjeta ofreciendo `m` otra vez.
+    fn forget_worktree(&mut self, key: &str) {
+        if let Source::Jira(j) = &mut self.source {
+            j.assignments.items.retain(|a| a.story_key != key);
+            j.assignments.save(&self.state);
+        }
+        self.store.clear_published(key);
+    }
+}
+
+/// La ruta y la rama REGISTRADAS de una story, o `None` si no consta ninguna.
+///
+/// # DOS FUENTES, y por que hacen falta las dos
+///
+/// El registro de ASIGNACIONES es el que ckan escribe al crear el worktree, y es
+/// la fuente buena — pero se PODA en cuanto el pane muere, y para cuando una story
+/// esta mergeada el pane suele llevar rato cerrado. El registro de PUBLICADAS
+/// guarda la misma pareja ruta/rama justo para sobrevivir a eso (ver
+/// `store::PublishedPr`), asi que es el que queda en el caso normal.
+///
+/// Las dos son RUTAS EXACTAS REGISTRADAS, no compuestas: aqui no se construye
+/// ninguna ruta con el slug ni se expande ningun patron. Que la de asignaciones
+/// vaya primero no es un empate arbitrario: si las dos constan, la del pane vivo
+/// es la que el usuario esta mirando.
+fn registered_worktree(j: &Jira, store: &Store, key: &str) -> Option<(PathBuf, String)> {
+    if let Some(a) = j.assignments.for_story(key) {
+        return Some((PathBuf::from(&a.worktree_path), a.branch.clone()));
+    }
+    let pr = store.published.get(key)?;
+    Some((PathBuf::from(&pr.worktree_path), pr.branch.clone()))
 }
 
 /// El estado que el tablero tiene de una story, buscandola por CLAVE en todas

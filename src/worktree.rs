@@ -607,6 +607,229 @@ pub fn remove(repo: &Path, wt: &Worktree) -> Result<(), WorktreeError> {
     Ok(())
 }
 
+/// Cuantos cambios sin commitear hay en el worktree, con TOPE DE TIEMPO.
+///
+/// Es un NUMERO y no un booleano porque es lo que la confirmacion ensena: el
+/// usuario pidio leer "3", no "hay cambios". Un generico no le deja decidir —tres
+/// ficheros tocados es un descuido, treinta es una tarde de trabajo— y ademas no
+/// distingue "no hay nada" de "no lo se", que es justo lo que hay que distinguir
+/// antes de DESTRUIR un directorio.
+///
+/// `None` es "no se pudo saber", y NO se colapsa en cero: un fallo de un comando
+/// externo no es un valor de negocio. Que git no conteste no significa "esta
+/// limpio", y quien decide sobre un borrado irreversible con esa respuesta estaria
+/// borrando trabajo por un timeout. Ver `remove_for_key`, que lo trata como
+/// negativa.
+///
+/// Cuenta LINEAS de `status --porcelain`, que es una por ruta afectada e incluye
+/// los ficheros sin seguir — por lo mismo que en `is_clean`: un fichero nuevo que
+/// la sesion escribio y no anadio es trabajo del usuario que un borrado destruye
+/// igual.
+///
+/// # El tope, y por que es EL MISMO que el de `is_usable`
+///
+/// Se pregunta por la MISMA ruta que `is_usable` —el worktree, que es lo que
+/// puede estar en un disco de red— y con la misma urgencia: esto corre bajo una
+/// tecla, y la respuesta decide un borrado. Un git colgado no puede dejar la TUI
+/// muda; agotar el tope es `None`, o sea "no lo se", que aqui BLOQUEA el borrado
+/// en vez de permitirlo.
+pub fn uncommitted_changes(worktree: &Path) -> Option<usize> {
+    let out = output_within(worktree, &["status", "--porcelain"], USABLE_TIMEOUT).ok()?;
+    if !out.ok {
+        return None;
+    }
+    Some(out.stdout.lines().filter(|l| !l.trim().is_empty()).count())
+}
+
+/// Como quedo la limpieza de una story.
+///
+/// Lleva `branch_deleted` aparte de la ruta porque son dos efectos distintos y el
+/// usuario tiene que poder leer cual ocurrio: el worktree se borra siempre que se
+/// llegue aqui, y la rama solo si git acepta borrarla (ver `remove_for_key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cleaned {
+    pub path: PathBuf,
+    pub branch: String,
+    /// Si la rama LOCAL se borro. `false` no es un fallo: `branch -d` se niega
+    /// cuando la rama no esta mergeada, y esa negativa es la red que se quiere.
+    pub branch_deleted: bool,
+    /// Por que NO se borro la rama, cuando no se borro. Es el dato que distingue
+    /// "no hacia falta" de "git dijo que no", y sin el el usuario no sabe que le
+    /// queda una rama viva en su repo.
+    pub branch_kept: Option<String>,
+}
+
+/// Por que NO se limpio.
+///
+/// Son variantes TIPADAS y no un `String` porque quien llama decide cosas
+/// distintas con cada una —y sobre todo porque el rojo tiene que decir LA CAUSA:
+/// sucio, ruta inexistente y fallo de git no son el mismo problema ni se arreglan
+/// igual.
+#[derive(Debug)]
+pub enum CleanupError {
+    /// Hay cambios sin commitear DENTRO. NO SE BORRA, ni aunque el usuario haya
+    /// confirmado: la confirmacion protege de un descuido, no de que el usuario no
+    /// sepa lo que hay dentro.
+    Dirty { path: PathBuf, changes: usize },
+    /// No se pudo saber si estaba limpio (git colgado, mudo, o el worktree ya no
+    /// es utilizable). Tampoco se borra: "no lo se" no es "no hay nada".
+    Unknown { path: PathBuf },
+    /// La ruta registrada ya no existe. No es un fallo del usuario ni hay nada que
+    /// borrar; se dice y se limpia el registro.
+    Missing { path: PathBuf },
+    /// Git se nego a borrar el worktree. Su `stderr` viaja entero: es git quien
+    /// sabe por que.
+    Git(WorktreeError),
+}
+
+impl fmt::Display for CleanupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // Dice EL NUMERO y LA RUTA, que son los dos datos que el usuario pidio:
+            // el numero para calibrar que se juega, y la ruta para detectar que
+            // ckan apunta al sitio equivocado.
+            CleanupError::Dirty { path, changes } => write!(
+                f,
+                "{} uncommitted {} in {} · nothing removed. Commit them, or remove it by hand if you really want it gone.",
+                changes,
+                plural_changes(*changes),
+                path.display()
+            ),
+            CleanupError::Unknown { path } => write!(
+                f,
+                "cannot tell whether {} has uncommitted work · nothing removed. Check it by hand.",
+                path.display()
+            ),
+            CleanupError::Missing { path } => {
+                write!(f, "{} is already gone · nothing to remove", path.display())
+            }
+            CleanupError::Git(e) => write!(f, "{}", e),
+        }
+    }
+}
+
+/// "1 change" / "2 changes". Por lo mismo que `ui::plural_rows`: una `s` de mas
+/// en el singular queda descuidada justo en el mensaje que mas se lee.
+pub(crate) fn plural_changes(n: usize) -> &'static str {
+    if n == 1 {
+        "change"
+    } else {
+        "changes"
+    }
+}
+
+/// Borra el worktree de una story y su rama LOCAL. Simetrica de `ensure_for_key`.
+///
+/// # POR LA RUTA EXACTA, NUNCA POR PATRON
+///
+/// La ruta la da el llamante desde el REGISTRO (`store::Assignments`), que es
+/// donde se guardo al crearla, y se pasa a git tal cual. Aqui no se compone una
+/// ruta con el slug ni se expande ningun comodin: un barrido con comodin sobre un
+/// directorio del usuario no es limpieza, es una apuesta, y este proyecto ya pago
+/// un aviso de seguridad por un `rm -rf` con patron.
+///
+/// # LAS DOS NEGATIVAS DE GIT SON LA RED, Y SON GRATIS
+///
+/// - `worktree remove` **SIN `--force`**: sin la bandera git se niega solo si hay
+///   cambios sin commitear. `--force` es EXACTAMENTE lo que anula esa red, asi que
+///   no se pasa nunca. Es deliberadamente distinto de `remove`, que si la pasa
+///   porque alli el worktree acaba de crearse y no tiene nada dentro.
+/// - `branch -d` **en minuscula**: `-d` se niega si la rama no esta mergeada.
+///   `-D` no se niega a nada, y aqui lo que hay dentro son commits del usuario.
+///
+/// La comprobacion propia (`uncommitted_changes`) NO sustituye a la de git: existe
+/// para poder DECIR EL NUMERO antes de aceptar y para negarse sin gastar un
+/// proceso. Si las dos fallaran, la de git sigue puesta.
+///
+/// # LA RAMA REMOTA NO SE TOCA
+///
+/// La local es recreable desde el remoto en un comando; la remota la comparte el
+/// usuario con su equipo y GitHub ya ofrece borrarla al mergear. Aqui no se
+/// invoca `push --delete` en ningun brazo, y hay un test que lo mide contra el
+/// remoto.
+///
+/// # IDEMPOTENTE
+///
+/// Sobre una ruta que ya no existe devuelve `Missing`, que el llamante trata como
+/// "ya estaba hecho" y no como un error feo: pulsar la tecla dos veces es lo que
+/// cualquiera hace cuando no esta seguro de si la primera funciono.
+pub fn remove_for_key(repo: &Path, path: &Path, branch: &str) -> Result<Cleaned, CleanupError> {
+    // SE VUELVE A MIRAR EL DISCO, aqui y no en una bandera que alguien puso antes:
+    // entre la confirmacion y esta llamada el usuario puede haber borrado el
+    // directorio a mano, o haber escrito dentro. Un flag que sustituye a una
+    // comprobacion se queda pegado.
+    if !path.exists() {
+        return Err(CleanupError::Missing {
+            path: path.to_path_buf(),
+        });
+    }
+    // Y LO SUCIO SE MIDE OTRA VEZ, por lo mismo. El numero que se ensena en la
+    // confirmacion es el de aquel momento; el que decide es este.
+    match uncommitted_changes(path) {
+        Some(0) => {}
+        Some(n) => {
+            return Err(CleanupError::Dirty {
+                path: path.to_path_buf(),
+                changes: n,
+            })
+        }
+        // "No lo se" NO es "no hay nada": sin saberlo no se destruye.
+        None => {
+            return Err(CleanupError::Unknown {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+
+    let p = path.to_string_lossy().into_owned();
+    // SIN `--force`. Ver arriba: es la red de git, y pasarla es anularla.
+    run(repo, &["worktree", "remove", &p]).map_err(CleanupError::Git)?;
+
+    // La rama va DESPUES y su fallo NO deshace el borrado del worktree: no se
+    // puede deshacer, y ademas quedarse con la rama viva es el resultado seguro.
+    // Se cuenta como `branch_kept` para que el usuario se entere.
+    let mut branch_deleted = false;
+    let mut branch_kept = None;
+    // `-d` en minuscula, que es la segunda negativa de git.
+    match run(repo, &["branch", "-d", branch]) {
+        Ok(_) => branch_deleted = true,
+        Err(e) => {
+            // El texto de git dice si fue "not fully merged" u otra cosa; se
+            // traslada tal cual en vez de traducirlo a un generico, porque es
+            // justo la causa que el usuario necesita para decidir.
+            branch_kept = Some(git_reason(&e));
+        }
+    }
+
+    Ok(Cleaned {
+        path: path.to_path_buf(),
+        branch: branch.to_string(),
+        branch_deleted,
+        branch_kept,
+    })
+}
+
+/// La razon que git dio, en una linea y sin el ruido del comando.
+///
+/// Se queda con la PRIMERA linea del stderr: git escribe ahi la causa ("error:
+/// the branch 'feat/x' is not fully merged") y despues una sugerencia de dos
+/// lineas que no cabe en la barra de estado.
+fn git_reason(e: &WorktreeError) -> String {
+    if let WorktreeError::Git { stderr, .. } = e {
+        let first = stderr
+            .lines()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if !first.is_empty() {
+            // El prefijo `error: ` de git no aporta nada dentro de un mensaje que
+            // ya se lee como un aviso.
+            return first.trim_start_matches("error: ").to_string();
+        }
+    }
+    e.to_string()
+}
+
 /// Raiz del worktree principal del repo.
 ///
 /// Es publica porque la ruta que se ENSENA al confirmar tiene que salir de aqui
@@ -795,40 +1018,105 @@ fn status_ok(repo: &Path, args: &[&str]) -> Result<bool, WorktreeError> {
     Ok(out.status.success())
 }
 
-/// Como `status_ok` pero con TOPE DE TIEMPO: agotarlo es `TimedOut`, no un
+/// Como `status_ok` pero con TOPE DE TIEMPO: agotarlo es un fallo, no un
 /// bloqueo. Ver `is_usable`, que es quien lo necesita y por que.
 ///
-/// Las tuberias se anulan (`Stdio::null()`) en vez de capturarse, y eso es lo
-/// que hace seguro sondear sin drenar: `github.rs` necesita un hilo por tuberia
-/// porque LEE la salida —y midio que a 64 KB el hijo se bloquea escribiendo y el
-/// tope no protege—, pero aqui la salida no se usa para nada, asi que sin
-/// tuberia no hay nada que se pueda llenar. Lo que se mira es el codigo, que es
-/// justo lo que `status_ok` promete.
+/// Es una capa fina sobre `output_within` y no una copia suya: son LA MISMA ruta
+/// acotada a git, y tener dos habria dejado expresable que una llevara el tope y
+/// la otra no. Aqui la salida no se usa, asi que se pide sin capturarla — que es
+/// ademas el caso barato.
+fn status_within(repo: &Path, args: &[&str], limit: Duration) -> Result<bool, WorktreeError> {
+    output_within_inner(repo, args, limit, false).map(|o| o.ok)
+}
+
+/// Lo que un git acotado devolvio.
+struct Bounded {
+    ok: bool,
+    stdout: String,
+}
+
+/// `status_within` CON la salida, para los sitios que necesitan leerla —hoy
+/// `uncommitted_changes`, que tiene que CONTAR lineas y no solo saber si hubo
+/// alguna.
+///
+/// Misma ruta y mismo tope: lo que cambia es si la tuberia se captura.
+fn output_within(repo: &Path, args: &[&str], limit: Duration) -> Result<Bounded, WorktreeError> {
+    output_within_inner(repo, args, limit, true)
+}
+
+/// La ruta acotada a git, con la captura como parametro.
+///
+/// # Sin capturar, las tuberias SE ANULAN
+///
+/// `Stdio::null()` es lo que hace seguro sondear sin drenar: `github.rs` necesita
+/// un hilo por tuberia porque LEE la salida —y midio que a 64 KB el hijo se
+/// bloquea escribiendo y el tope no protege—, pero cuando la salida no se usa,
+/// sin tuberia no hay nada que se pueda llenar.
+///
+/// # Capturando, HAY QUE DRENAR
+///
+/// Y ese es justo el caso de 64 KB, que aqui NO es teorico: `status --porcelain`
+/// escribe una linea por ruta afectada, y MEDIDO son ~12,6 bytes por fichero, o
+/// sea que un worktree con ~5.200 ficheros sin seguir —una carpeta de `node_modules`
+/// sin ignorar— llena la tuberia. Sin drenar, el hijo se bloquearia escribiendo,
+/// nunca terminaria, y el tope solo lo mataria al final: la TUI congelada un
+/// segundo entero en el camino que decide un borrado. Se drena con un hilo, igual
+/// que `github.rs`.
+///
+/// Al agotarse el tope se MATA y se recoge con `wait` —eso evita el zombi— y los
+/// hilos de drenaje SE SUELTAN sin unirlos, por lo mismo que `github.rs` midio:
+/// un nieto vivo mantiene abierto el extremo de escritura, y esperarlo seria
+/// exactamente lo que el tope existe para no hacer.
 ///
 /// El sondeo es a mano porque la stdlib no trae `wait_timeout` y no se anaden
-/// dependencias, igual que en `github.rs`. Y al agotarse se MATA y se recoge con
-/// `wait`, que es lo que evita dejar un zombi.
-fn status_within(repo: &Path, args: &[&str], limit: Duration) -> Result<bool, WorktreeError> {
+/// dependencias, igual que en `github.rs`.
+fn output_within_inner(
+    repo: &Path,
+    args: &[&str],
+    limit: Duration,
+    capture: bool,
+) -> Result<Bounded, WorktreeError> {
+    let pipe = || if capture { Stdio::piped() } else { Stdio::null() };
     let mut child = Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(pipe())
+        .stderr(pipe())
         .spawn()
         .map_err(|e| WorktreeError::GitMissing {
             source: e.to_string(),
         })?;
+    // Los hilos arrancan ANTES del bucle: si esperaran a que el proceso terminase
+    // no habria nadie vaciando la tuberia y el hijo no terminaria.
+    let mut drain_out = child.stdout.take().map(drain);
+    let drain_err = child.stderr.take().map(drain);
     let deadline = Instant::now() + limit;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.success()),
+            Ok(Some(status)) => {
+                // Aqui SI se espera al hilo: el proceso ya termino, asi que lo que
+                // queda en la tuberia son los bytes que ya escribio.
+                let stdout = drain_out
+                    .take()
+                    .map(|h| h.join().unwrap_or_default())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                drop(drain_err);
+                return Ok(Bounded {
+                    ok: status.success(),
+                    stdout,
+                });
+            }
             // Sigue vivo: o queda tiempo y se sondea otra vez, o se acabo.
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // Los hilos SE SUELTAN, no se unen: ver el doc de arriba.
+                    drop(drain_out);
+                    drop(drain_err);
                     return Err(WorktreeError::GitMissing {
                         source: format!("git {} timed out", args.join(" ")),
                     });
@@ -845,11 +1133,11 @@ fn status_within(repo: &Path, args: &[&str], limit: Duration) -> Result<bool, Wo
             // dejar `git rev-parse` sueltos en la maquina del usuario.
             //
             // El texto dice lo que paso y no "git no esta instalado": `git`
-            // ARRANCO, y lo que fallo fue el sondeo. Aqui no llega a la pantalla
-            // —el unico llamante, `is_usable_within`, lo colapsa a `false` con
-            // `unwrap_or`, y "no usable" es la respuesta correcta— pero un
-            // `source` que miente es una traza que manda a buscar donde no esta
-            // en cuanto alguien lo lea o lo propague.
+            // ARRANCO, y lo que fallo fue el sondeo. Ninguno de los dos llamantes
+            // lo lleva a la pantalla —`is_usable_within` lo colapsa a `false` y
+            // `uncommitted_changes` a `None`, y las dos son la respuesta
+            // correcta— pero un `source` que miente es una traza que manda a
+            // buscar donde no esta en cuanto alguien lo lea o lo propague.
             //
             // Y NO se reanuda el sondeo, por lo mismo que en `github::run`:
             // `try_wait` va con `WNOHANG` y una llamada que no bloquea no puede
@@ -858,12 +1146,30 @@ fn status_within(repo: &Path, args: &[&str], limit: Duration) -> Result<bool, Wo
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(drain_out);
+                drop(drain_err);
                 return Err(WorktreeError::GitMissing {
                     source: lost_track_of(args, &e.to_string()),
                 });
             }
         }
     }
+}
+
+/// Vacia una tuberia en un hilo, que es lo que impide que el hijo se bloquee
+/// escribiendo cuando la salida SI se captura. Misma forma que `github::drain`, y
+/// no se comparte porque cada modulo es dueño de como habla con SU proceso: sacar
+/// esto a un sitio comun cruzaria la frontera entre `worktree.rs` y `github.rs`
+/// por una comodidad de cuatro lineas.
+///
+/// Un fallo de lectura degrada a lo que llevara leido: quedarse sin la salida no
+/// puede costar un panico dentro de una accion del usuario.
+fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
 }
 
 /// Como se cuenta que se perdio la pista de un `git` QUE YA ESTABA CORRIENDO.

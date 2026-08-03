@@ -1,6 +1,6 @@
 //! Dibujado del tablero.
 
-use crate::app::{App, Col, Merge, Mode, Source, Start, StoryPane};
+use crate::app::{App, Cleanup, Col, Merge, Mode, Source, Start, StoryPane};
 use crate::store::{fmt_dur, now, N_LANES};
 use crate::tmux::State;
 use ratatui::prelude::*;
@@ -322,6 +322,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::SendConfirm { targets, sel, .. } => draw_send(f, area, targets, *sel),
         Mode::StartConfirm(s) => draw_start_confirm(f, area, s),
         Mode::MergeConfirm(m) => draw_merge_confirm(f, area, m),
+        Mode::CleanupConfirm(c) => draw_cleanup_confirm(f, area, c),
         Mode::Help => draw_help(f, area, app),
         Mode::Board => {}
     }
@@ -1381,7 +1382,18 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     // [e]dit ahi seria decirle al usuario que puede hacer cosas que no puede.
     let keys = match (&app.mode, &app.source) {
         (Mode::Board, Source::Tmux) => "[←→↑↓] nav  [J/K] move swimlane  [1-9] assign  [n]ew [e]dit [d]el  [y] copy  [s] send  [c]ontinuous  [enter] jump  [R] rename  [?] help  [q] quit",
-        (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [s] start story  [m] merge PR  [c]ontinuous  [r] reload  [?] help  [q] quit",
+        // LAS ETIQUETAS SE ACORTARON PARA QUE `w` QUEPA, y no es cosmetica: la
+        // barra CORTA por la derecha —lo que no cabe se descarta, sin marca— y con
+        // las etiquetas largas (`[s] start story`, `[m] merge PR`, `[c]ontinuous`)
+        // la linea ya median 87 columnas para las 77 que se dibujan. MEDIDO con un
+        // estado corto (`ready`): lo ultimo que se veia era `[r] reload`, o sea que
+        // `[?] help` YA se estaba perdiendo — y `[?]` es justo la tecla que lleva
+        // al sitio donde se explican todas las demas.
+        //
+        // Con las cortas la linea mide 76 y entra `w` ADEMAS de `[?]`. Lo que se
+        // pierde es texto de la etiqueta, no una tecla: `[s]tart` sigue diciendo
+        // cual es la tecla y que hace.
+        (Mode::Board, Source::Jira(_)) => "[←→↑↓] nav  [s]tart  [m]erge  [w]orktree  [c]ont  [r]eload  [?] help  [q]uit",
         // LA CONFIRMACION DEL MERGE TIENE SU PROPIA LINEA, y no el `[esc] cancel`
         // generico. Con aquel, la barra y el cuadro decian cosas distintas del
         // mismo momento: el cuadro nombra la tecla que acepta y la barra anunciaba
@@ -1393,6 +1405,19 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         // y no un literal igual escrito aparte: con dos literales, cambiar la tecla
         // en un sitio dejaba al otro anunciando la vieja.
         (Mode::MergeConfirm(_), _) => MERGE_CONFIRM_KEYS,
+        // LA CONFIRMACION DE LA LIMPIEZA TIENE SU PROPIA LINEA, por lo mismo que
+        // la del merge: con el `[esc] cancel` generico, la barra escondia la unica
+        // tecla que importa aqui. Y es LA MISMA CONSTANTE que pinta el cuadro.
+        //
+        // Salvo cuando el cuadro se NIEGA: ahi no hay tecla que aceptar, y
+        // anunciarla seria prometer una accion que no va a ocurrir.
+        (Mode::CleanupConfirm(c), _) => {
+            if matches!(c.changes, Some(0)) {
+                CLEANUP_CONFIRM_KEYS
+            } else {
+                "any key closes"
+            }
+        }
         _ => "[esc] cancel",
     };
     let line = Line::from(vec![
@@ -1421,9 +1446,13 @@ const JIRA_HELP: &str = "\
    ↑  ↓        move up/down within the card column
    s           start the selected story
    m           merge its pull request (asks first)
+   w           remove its worktree once merged (asks first)
    c           keep its session going (continuous mode)
    r           reload the stories from Jira
    q           quit
+
+   This page is longer than the box: j / k scroll it, and
+   the indicator at the bottom right says where you are.
 
  START A STORY
    s asks first, showing the worktree path, the branch and
@@ -1715,8 +1744,44 @@ const JIRA_HELP: &str = "\
    because by then Jira reports the story as finished and
    this board only shows live work.
 
-   THE WORKTREE AND THE BRANCH ARE LEFT ALONE: ckan does not
-   delete directories you may still have work in.
+   MERGING LEAVES THE WORKTREE AND THE BRANCH ALONE. Nothing
+   on your disk is touched by m. Removing them is a separate
+   key you press yourself — see CLEANING UP below.
+
+ CLEANING UP
+   w removes the worktree of the selected story and its
+   LOCAL branch, once its pull request is merged. It is the
+   only key that deletes anything from your disk, so it is
+   never automatic: you press it, and the box asks first.
+
+   The box shows the two things you cannot guess: the EXACT
+   path it would remove, and HOW MANY uncommitted changes
+   are inside it — the number, not 'some'. Read the path: it
+   is what tells you whether ckan is pointing where you
+   think. Only y removes; any other key cancels.
+
+   IF THERE IS UNCOMMITTED WORK INSIDE, ckan REFUSES, and y
+   does not override it. That is not a stronger warning, it
+   is a no: confirming protects you from a slip, it cannot
+   protect you from not knowing what is in there. Commit it
+   in that worktree, or remove the directory by hand if you
+   really mean to drop it. ckan will not be the one that
+   destroys your work.
+
+   Two safety nets are git's own and ckan keeps them:
+   the worktree is removed WITHOUT --force, so git refuses
+   on its own if anything is uncommitted, and the branch is
+   deleted with -d and never -D, so git refuses if it is not
+   merged. If the branch is kept, the bar says why.
+
+   THE REMOTE BRANCH IS NEVER TOUCHED. The local one is one
+   command away from being recreated; the remote one you
+   share with other people, and GitHub already offers to
+   delete it when the pull request is merged.
+
+   w on a story that is not merged offers nothing and says
+   so. Pressing it twice is safe: the second time it says
+   the worktree is already gone, and nothing fails.
 
  NOTES
    The board is loaded once at start and whenever you press
@@ -2642,9 +2707,281 @@ fn plural_rows(n: usize) -> &'static str {
     }
 }
 
-fn draw_help(f: &mut Frame, area: Rect, app: &App) {
-    let a = centered(area, 62, 75);
+/// El porcentaje del area que ocupa el cuadro de la ayuda. Es una constante
+/// porque lo necesitan DOS sitios: el dibujado y el calculo del alto visible que
+/// acota el scroll. Con el numero escrito dos veces, cambiar el cuadro dejaba al
+/// scroll parando donde ya no toca.
+const HELP_BOX: (u16, u16) = (62, 75);
+
+/// El texto de ayuda que le toca a cada tablero.
+///
+/// Es UNA funcion y no un `if` dentro del dibujado porque ahora hay dos consumidores:
+/// el dibujado y el CONTEO de lineas que acota el scroll. Si cada uno eligiera el
+/// texto por su cuenta, el scroll podria estar acotando por la longitud del otro
+/// —y el usuario se quedaria sin leer el final justo del que tiene delante.
+fn help_text(source: &Source) -> &'static str {
+    match source {
+        // La ayuda del tablero de Jira es la suya: repetir la del tablero de tmux
+        // describiria teclas que ahi no hacen nada.
+        Source::Jira(_) => JIRA_HELP,
+        Source::Tmux => TMUX_HELP,
+    }
+}
+
+/// Cuantas lineas tiene la ayuda de ese tablero.
+///
+/// La cuenta vive aqui —dueño del texto— y la usa `app::help_max_scroll` para
+/// saber donde para el scroll. Cruzar la frontera con el texto entero seria peor:
+/// `app.rs` no tiene por que conocerlo.
+///
+/// `lines()` cuenta las lineas del CONTENIDO, que es la misma unidad en la que
+/// `Paragraph::scroll` desplaza. No es lo mismo que filas de pantalla, y por eso
+/// el `Paragraph` de la ayuda NO lleva `wrap`: con wrap una linea larga ocuparia
+/// dos filas y las dos cuentas dejarian de coincidir, que es como el indicador
+/// empezaria a mentir.
+pub fn help_line_count(source: &Source) -> usize {
+    help_text(source).lines().count()
+}
+
+/// Cuantas lineas de la ayuda caben a la vez en un terminal de ese alto.
+///
+/// # SE MIDE LLAMANDO A RATATUI, no con una regla de tres
+///
+/// El cuadro es un PORCENTAJE, y el reparto por porcentaje de `centered()` NO es
+/// monotono: este proyecto ya midio que `term_h=24` da MENOS sitio que `23`. Dos
+/// modelos aritmeticos dieron monotonia y los dos estaban mal. Asi que aqui se
+/// construye el mismo `Rect` que el dibujado y se le pregunta al mismo `centered`
+/// y al mismo `Block`, en vez de reproducir su aritmetica.
+pub fn help_viewport_for_terminal(term_height: u16, term_width: u16) -> u16 {
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: term_width,
+        // La barra de estado ocupa la ultima fila (ver el `Layout` de `draw`), y
+        // el overlay se dibuja sobre lo que queda.
+        height: term_height.saturating_sub(1),
+    };
+    let a = centered(area, HELP_BOX.0, HELP_BOX.1);
+    Block::default().borders(Borders::ALL).inner(a).height
+}
+
+/// El indicador de posicion del scroll de la ayuda.
+///
+/// # POR QUE EXISTE
+///
+/// Porque sin el el usuario no sabe QUE HAY MAS, que es el defecto original en su
+/// version reducida: un texto que existe y no se sabe alcanzar da igual que no
+/// exista. Dice donde esta (`12%`) y, mientras quede algo debajo, con que tecla
+/// llegar.
+///
+/// Se dibuja en el PIE DEL CUADRO, junto a `[esc] close`, porque es donde el
+/// usuario ya esta mirando cuando busca como salir.
+fn help_position(scroll: u16, viewport: u16, lines: usize) -> String {
+    let lines = lines as u16;
+    if viewport == 0 || lines <= viewport {
+        // Cabe entero: no hay posicion que dar, y anunciar `100%` sobre un texto
+        // que nunca se movio seria ruido.
+        return String::new();
+    }
+    let max = lines.saturating_sub(viewport);
+    let pct = if max == 0 {
+        100
+    } else {
+        (scroll as u32 * 100 / max as u32) as u16
+    };
+    if scroll >= max {
+        format!(" end · {}% ", pct)
+    } else {
+        // La tecla se nombra porque la ayuda es justo el sitio donde el usuario no
+        // sabe todavia que puede hacer.
+        format!(" {}% · [j/k] scroll ", pct)
+    }
+}
+
+/// Alto del cuadro de la limpieza, en porcentaje del area.
+///
+/// El mismo 45 que el del merge y por el mismo motivo: la poblacion es FIJA —no
+/// crece con la story— y un cuadro alto con siete filas dentro deja un hueco que
+/// hace pesar menos lo escrito. MEDIDO a 80x24 en
+/// `the_cleanup_confirmation_shows_the_exact_path_at_80x24`.
+const CLEANUP_CONFIRM_HEIGHT: u16 = 45;
+
+/// LAS TECLAS DEL CUADRO DE LA LIMPIEZA, en UN solo sitio.
+///
+/// Mismo patron que `MERGE_CONFIRM_KEYS` y por la misma razon: lo pintan el pie
+/// del cuadro y la barra de estado, y dos literales iguales escritos aparte dejan
+/// expresable que uno anuncie una tecla y el otro otra.
+///
+/// Dice `y` porque `y` es lo que acepta `main.rs`, y NO la `w` que abrio el
+/// cuadro. Ver el brazo `CleanupConfirm` de `on_key`.
+pub(crate) const CLEANUP_CONFIRM_KEYS: &str = "[y] remove · any other key cancels";
+
+/// Lo que el cuadro dice cuando el worktree esta LIMPIO. Es la unica frase que
+/// admite el `y`.
+const CLEANUP_CLOSING: &str = "This cannot be undone. The remote branch is left alone.";
+
+/// Lo que dice cuando hay trabajo dentro. NO es un aviso mas fuerte: es una
+/// NEGATIVA, y por eso el texto no invita a confirmar sino que dice que no va a
+/// pasar nada. La confirmacion protege de un descuido; no protege de que el
+/// usuario no sepa lo que hay dentro.
+const CLEANUP_REFUSED: &str = "ckan will NOT remove this. Commit or remove it by hand.";
+
+/// Lo que dice cuando no se pudo saber. "No lo se" no es "no hay nada", y sobre un
+/// borrado esa diferencia lo es todo.
+const CLEANUP_UNKNOWN: &str = "ckan cannot tell what is inside, so it will NOT remove it.";
+
+/// Confirmacion antes de BORRAR el worktree de una story y su rama local.
+///
+/// # POR QUE ESTE CUADRO EXISTE
+///
+/// Porque borrar un directorio del disco del usuario es IRREVERSIBLE, y el
+/// principio del proyecto no admite matiz: lo reversible lo hace el polling, lo
+/// irreversible lo confirma el usuario.
+///
+/// # LOS DOS DATOS QUE EL USUARIO PIDIO LEER
+///
+/// **LA RUTA EXACTA** y **EL NUMERO** de cambios sin commitear. No un generico:
+/// *"si hay 3 ficheros modificados, quiero leer «3», no «hay cambios»"*. El numero
+/// deja calibrar lo que se juega; la ruta es lo unico que permite detectar que
+/// ckan apunta al sitio equivocado — que es el fallo que un borrado convierte en
+/// irreparable.
+///
+/// # LA RUTA VA EN SU PROPIA FILA, sin etiqueta
+///
+/// Y es deliberadamente distinto del cuadro del merge, donde `worktree` es una
+/// fila etiquetada mas. Aqui la ruta no es contexto: es LO QUE SE VA A DESTRUIR,
+/// asi que se le da el ancho ENTERO del interior en vez de los ~46 columnas que
+/// deja una etiqueta. MEDIDO: a 80x24 el interior son 59 columnas, y con etiqueta
+/// una ruta de las del usuario (`/home/ubuntu/work/proyectos/…-rm-9`) se recortaba
+/// justo por donde se distingue de otra.
+fn draw_cleanup_confirm(f: &mut Frame, area: Rect, c: &Cleanup) {
+    let a = centered(area, 78, CLEANUP_CONFIRM_HEIGHT);
     f.render_widget(Clear, a);
+    // Sucio y "no se sabe" comparten la NEGATIVA; solo el limpio se puede aceptar.
+    let refused = !matches!(c.changes, Some(0));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        // ROJO como el del merge: es lo primero que el ojo lee, y esto tampoco se
+        // deshace.
+        .border_style(Style::default().fg(Color::Red))
+        .title(Span::styled(
+            format!(" Remove the worktree of {}? ", c.story_key),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ))
+        // El pie ANUNCIA LA TECLA solo cuando hay algo que aceptar. Sobre una
+        // negativa, ofrecer `[y] remove` seria prometer una accion que no va a
+        // ocurrir — una instruccion que no funciona es peor que ninguna.
+        .title_bottom(Span::styled(
+            if refused {
+                " any key closes ".to_string()
+            } else {
+                format!(" {} ", CLEANUP_CONFIRM_KEYS)
+            },
+            Style::default().fg(DIM),
+        ));
+    let inner = block.inner(a);
+    f.render_widget(block, a);
+
+    let label =
+        |t: &str| Span::styled(format!("{:<w$}", t, w = CONFIRM_LABEL), Style::default().fg(FAINT));
+    // El presupuesto sale del ancho QUE HAY y no de una constante para 80
+    // columnas: el ancho del cuadro es un PORCENTAJE. Mismo criterio que en el
+    // cuadro del merge.
+    let budget = confirm_value_for(inner.width);
+    let value = |t: String| Span::styled(clip_value(&t, budget), Style::default().fg(TEXT));
+    let full = inner.width as usize;
+
+    // EL NUMERO, con su palabra: "3 uncommitted changes", no "dirty".
+    let changes = match c.changes {
+        Some(0) => ("clean".to_string(), Color::Green),
+        Some(n) => (
+            format!("{} uncommitted {}", n, crate::worktree::plural_changes(n)),
+            Color::Red,
+        ),
+        // "No se pudo saber" se dice, no se colapsa en ninguno de los otros dos:
+        // un fallo de un comando externo no es un valor de negocio.
+        None => ("unknown — git did not answer".to_string(), Color::Red),
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            label("story"),
+            value(format!("{}  {}", c.story_key, c.summary)),
+        ]),
+        Line::from(vec![
+            label("changes"),
+            Span::styled(clip_value(&changes.0, budget), Style::default().fg(changes.1)),
+        ]),
+        Line::from(vec![label("branch"), value(format!("{} (local)", c.branch))]),
+        Line::from(""),
+        Line::from(Span::styled("removes", Style::default().fg(FAINT))),
+        // LA RUTA, EN SU PROPIA FILA Y CON EL ANCHO ENTERO. Recortada POR EL MEDIO
+        // como la rama del cuadro del merge y por lo mismo: lo que distingue un
+        // worktree de otro de la misma story esta AL FINAL (`…-rm-9` contra
+        // `…-rm-90`), asi que un recorte por la cola dibujaria dos rutas
+        // identicas — y seria exactamente el dato que decide si el usuario acepta.
+        Line::from(Span::styled(
+            clip_middle(&c.path_display(), full),
+            Style::default().fg(Color::Red),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            clip_value(
+                if refused {
+                    match c.changes {
+                        None => CLEANUP_UNKNOWN,
+                        _ => CLEANUP_REFUSED,
+                    }
+                } else {
+                    CLEANUP_CLOSING
+                },
+                full,
+            ),
+            Style::default().fg(Color::Red),
+        )),
+    ];
+
+    // EL SOBRANTE SE DICE, igual que en los otros dos cuadros: por debajo del
+    // minimo declarado seguiria cayendose algo por abajo, y aqui lo que se caeria
+    // seria justo la frase que dice si esto se va a hacer o no.
+    let visible = inner.height as usize;
+    if lines.len() > visible && visible > 0 {
+        let hidden = lines.len() - visible + 1;
+        lines.truncate(visible.saturating_sub(1));
+        lines.push(Line::from(Span::styled(
+            clip_value(
+                &format!(
+                    "… {} more {} cut off · this cannot be undone",
+                    hidden,
+                    plural_rows(hidden)
+                ),
+                full,
+            ),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
+    // SIN `wrap`, por lo mismo que los otros dos cuadros: cada fila se recorta ya
+    // al presupuesto del ancho que hay, y el wrap partiria una en dos empujando la
+    // frase de cierre fuera del cuadro.
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+fn draw_help(f: &mut Frame, area: Rect, app: &App) {
+    let a = centered(area, HELP_BOX.0, HELP_BOX.1);
+    f.render_widget(Clear, a);
+    let text = help_text(&app.source);
+    let lines = text.lines().count();
+    // El alto real del dibujado de ESTE frame. `app.help_viewport` lo fijo el
+    // bucle con el mismo calculo, pero lo que acota lo que se ve es esto.
+    let inner_h = Block::default().borders(Borders::ALL).inner(a).height;
+    // EL OFFSET SE ACOTA TAMBIEN AQUI, y no solo en `app.rs`. No es redundante:
+    // el terminal puede haber crecido DESPUES de desplazar —y entonces el offset
+    // guardado dejaria la ultima parte del texto arriba y filas vacias debajo—.
+    // Es *volver a mirar* en vez de fiarse de un numero que alguien puso antes.
+    let max = (lines as u16).saturating_sub(inner_h);
+    let scroll = app.help_scroll.min(max);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
@@ -2655,18 +2992,29 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
         .title_bottom(Span::styled(
             " [esc] close ",
             Style::default().fg(DIM),
-        ));
+        ))
+        // EL INDICADOR, a la derecha del pie: sin el, el usuario no sabe que hay
+        // mas texto debajo — que es el defecto original con otro tamaño.
+        .title_bottom(
+            Line::from(Span::styled(
+                help_position(scroll, inner_h, lines),
+                Style::default().fg(DIM),
+            ))
+            .right_aligned(),
+        );
     let inner = block.inner(a);
     f.render_widget(block, a);
 
-    // La ayuda del tablero de Jira es la suya: repetir la del tablero de tmux
-    // describiria teclas que ahi no hacen nada.
-    if let Source::Jira(_) = app.source {
-        f.render_widget(Paragraph::new(JIRA_HELP), inner);
-        return;
-    }
+    // SCROLL Y NO RECORTE NI PAGINACION. Recortar pierde informacion, que es el
+    // mismo defecto con otro nombre; paginar añade un modo con estado propio.
+    // `Paragraph::scroll` desplaza por LINEAS DE CONTENIDO, y por eso este
+    // parrafo NO lleva `wrap`: con wrap, una linea larga ocuparia dos filas y el
+    // conteo que acota el scroll dejaria de coincidir con lo dibujado.
+    f.render_widget(Paragraph::new(text).scroll((scroll, 0)), inner);
+}
 
-    let t = "\
+/// Ayuda del tablero de sesiones de tmux.
+const TMUX_HELP: &str = "\
  NAVIGATE
    ←  →        move between cards; at the edge of a section
                it switches column (TODO / IN PROGRESS / WAITING)
@@ -2733,6 +3081,9 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
    r           refresh now
    q           quit
 
+   This page is longer than the box: j / k scroll it, and
+   the indicator at the bottom right says where you are.
+
  NOTES
    The state (working / waiting for you) is detected from the
    title Claude Code writes in the pane. If a future version
@@ -2742,8 +3093,6 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App) {
    Times are counted from when the board starts: tmux does not
    record since when a pane has been in its state, so on open
    they all start at zero.";
-    f.render_widget(Paragraph::new(t), inner);
-}
 
 #[cfg(test)]
 mod tests {
@@ -5740,7 +6089,7 @@ mod tests {
             .nth(1)
             .and_then(|s| s.split("\nfn ").next())
             .expect("`on_jira_board_key` tiene que existir en main.rs");
-        for key in ['m', 's', 'c', 'r', 'q', '?'] {
+        for key in ['m', 's', 'c', 'r', 'q', '?', 'w'] {
             assert!(
                 jira_keys.contains(&format!("KeyCode::Char('{}')", key)),
                 "el tablero de Jira nombra la tecla `{}` y no esta atada en \
@@ -5748,12 +6097,45 @@ mod tests {
                 key
             );
         }
-        // Y la barra las nombra: si alguien quita `m` del mapeo, esto sigue en
-        // verde pero el assert de arriba no — que es donde tiene que fallar.
+        // Y LAS TECLAS SE LEEN DE LA BARRA DIBUJADA, no de una lista escrita a
+        // mano. La lista de arriba la escribi yo, asi que solo ata lo que se me
+        // ocurrio; esto ata TODAS las que la barra anuncia, incluidas las que
+        // alguien añada despues. Es la misma idea que el cuadro del merge: se
+        // relacionan DOS fuentes independientes —lo que el usuario LEE y lo que el
+        // binario HACE— en vez de comparar una consigo misma.
         let mut app = board_with_assigned_pane("%260", false);
         app.status = "ready".into();
         let bar = drawn_status_bar(&app);
-        assert!(bar.contains("[m] merge"), "la barra tiene que ofrecer `m`: {}", bar);
+        // `[s]tart` y `[←→↑↓] nav` conviven, asi que se cogen solo los `[x]` de UN
+        // caracter que ademas sea ASCII: las flechas no son una tecla de `KeyCode::Char`.
+        let announced: Vec<char> = bar
+            .split('[')
+            .skip(1)
+            .filter_map(|s| s.split_once(']'))
+            .map(|(k, _)| k)
+            .filter(|k| k.chars().count() == 1)
+            .filter_map(|k| k.chars().next())
+            .filter(|c| c.is_ascii())
+            .collect();
+        assert!(
+            announced.contains(&'w'),
+            "la barra tiene que ofrecer `w`, que es la tecla de esta ronda: {}",
+            bar
+        );
+        assert!(
+            announced.contains(&'m'),
+            "y seguir ofreciendo `m`: {}",
+            bar
+        );
+        for c in &announced {
+            assert!(
+                jira_keys.contains(&format!("KeyCode::Char('{}')", c)),
+                "la BARRA anuncia `{}` y `main.rs` NO la ata: una instruccion que no \
+                 funciona es peor que ninguna.\nbarra: {}",
+                c,
+                bar
+            );
+        }
         // SONDA DE CONTROL: una tecla que NO existe tiene que hacer fallar la
         // comprobacion de arriba. Sin esto, un `jira_keys` vacio la pasaria toda.
         assert!(

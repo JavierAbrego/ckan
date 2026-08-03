@@ -310,6 +310,10 @@ fn run<B: Backend>(
         // antes de saltar de seccion.
         if let Ok(sz) = term.size() {
             app.section_cols = ui::section_cols_for_terminal(sz.width);
+            // Y cuantas lineas de la ayuda caben, por lo mismo: el cuadro es un
+            // porcentaje del area, asi que el numero depende del terminal de
+            // AHORA. Lo consulta el scroll para saber donde para.
+            app.help_viewport = ui::help_viewport_for_terminal(sz.height, sz.width);
         }
         term.draw(|f| ui::draw(f, &app))?;
 
@@ -600,13 +604,44 @@ pub(crate) fn on_key(app: &mut App, k: KeyEvent) {
             }
         },
 
+        // La ayuda HACE SCROLL, y sus teclas son `j`/`k`: las MISMAS que mueven
+        // el cursor en el tablero, asi que no hay nada nuevo que aprender. No se
+        // añaden mas de las necesarias — ni `g`/`G`, ni PageUp/PageDown— porque el
+        // texto que hay que alcanzar se alcanza con estas dos y cada tecla de mas
+        // es una que puede colisionar con la siguiente que haga falta.
+        //
+        // Las flechas van con ellas por la misma razon que en el tablero: quien
+        // llega sin saber las de vi prueba las flechas primero.
         Mode::Help => {
-            if matches!(k.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')) {
-                app.mode = Mode::Board;
-            } else {
-                app.mode = Mode::Help;
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => app.mode = Mode::Board,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    app.scroll_help(1);
+                    app.mode = Mode::Help;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    app.scroll_help(-1);
+                    app.mode = Mode::Help;
+                }
+                _ => app.mode = Mode::Help,
             }
         }
+
+        // Por defecto NO, igual que el arranque y el merge: esto BORRA UN
+        // DIRECTORIO DEL DISCO DEL USUARIO, que no se deshace.
+        //
+        // Confirma `y`, la misma que los otros dos cuadros, y NO la `w` que lo
+        // abrio: repetir la tecla que acabas de pulsar es lo que hace cualquiera
+        // cuando no parece haber respondido —y lo que hace el autorepeat solo—.
+        // Es la leccion que el cuadro del merge ya pago; aqui se aplica de
+        // entrada.
+        Mode::CleanupConfirm(c) => match k.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_cleanup(c),
+            _ => {
+                app.mode = Mode::Board;
+                app.status = "cleanup cancelled — nothing was removed".into();
+            }
+        },
     }
 }
 
@@ -626,7 +661,7 @@ fn on_board_key(app: &mut App, k: KeyEvent, ctrl: bool) {
 fn on_jira_board_key(app: &mut App, k: KeyEvent) {
     match k.code {
         KeyCode::Char('q') => app.should_quit = true,
-        KeyCode::Char('?') => app.mode = Mode::Help,
+        KeyCode::Char('?') => app.open_help(),
         KeyCode::Left | KeyCode::Char('h') => app.move_col(-1),
         KeyCode::Right | KeyCode::Char('l') => app.move_col(1),
         KeyCode::Up | KeyCode::Char('k') => app.move_row(-1),
@@ -656,6 +691,17 @@ fn on_jira_board_key(app: &mut App, k: KeyEvent) {
         // REQUEST, que es lo unico que ckan hace y no se deshace. Aqui solo se
         // PREPARA; nada se mergea hasta confirmar.
         KeyCode::Char('m') => app.merge_selected(),
+        // `w` de worktree, y ESTABA LIBRE: las ocupadas son
+        // `? J K R Y c d e h j k l m n q r s y`. `x` se descarto en revision: seria
+        // la unica tecla destructiva del producto y esta pegada a `s`, `d` y `c`,
+        // que son de uso frecuente. `w` esta lejos de todas ellas, es la inicial de
+        // lo que borra, y es minuscula como el resto de acciones sobre la story
+        // seleccionada.
+        //
+        // CON CONFIRMACION, y ademas con una NEGATIVA que la confirmacion no puede
+        // levantar: si hay trabajo sin commitear dentro, no se borra aunque el
+        // usuario diga que si. Aqui solo se PREPARA; nada se borra hasta confirmar.
+        KeyCode::Char('w') => app.cleanup_selected(),
         _ => {}
     }
 }
@@ -664,7 +710,7 @@ fn on_tmux_board_key(app: &mut App, k: KeyEvent, _ctrl: bool) {
     let shift = k.modifiers.contains(KeyModifiers::SHIFT);
     match k.code {
         KeyCode::Char('q') => app.should_quit = true,
-        KeyCode::Char('?') => app.mode = Mode::Help,
+        KeyCode::Char('?') => app.open_help(),
         // Shift+J/K mueven la lane entera; van antes que las minusculas.
         KeyCode::Char('J') => app.move_lane(true),
         KeyCode::Char('K') => app.move_lane(false),
