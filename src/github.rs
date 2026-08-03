@@ -423,6 +423,25 @@ pub struct Gh {
     /// tests SIEMPRE vale `GH_TIMEOUT` seria una costura de test filtrada.
     #[cfg(test)]
     timeout: Duration,
+    /// SOLO TESTS: un reaper que se lleva el hijo recien lanzado, para poder
+    /// EJECUTAR el brazo `Err` de `run()` en vez de solo construir su error a
+    /// mano.
+    ///
+    /// Hace falta una costura porque la condicion —`try_wait` devolviendo
+    /// `ECHILD`— no la puede fabricar el llamante desde fuera: el `Child` vive
+    /// dentro de `run()` y el pid solo se conoce ahi. MEDIDO: sin esto, poner
+    /// `unreachable!()` en ese brazo dejaba las 523 en verde, o sea que NINGUN
+    /// test lo ejecutaba y los que decian cubrirlo eran de formato de mensaje
+    /// sobre valores escritos a mano.
+    ///
+    /// La alternativa era `SIGCHLD` a `SIG_IGN`, que en Linux hace que el nucleo
+    /// recoja solo. Se descarta a proposito: esa disposicion es DEL PROCESO
+    /// ENTERO y esta suite corre 524 tests en paralelo lanzando procesos, asi
+    /// que envenenaria los `Command::spawn` de los demas — un fixture que parece
+    /// un fallo del codigo, que es el defecto que este proyecto ya pago diez
+    /// veces. Este reaper solo espera al pid QUE SE LE DA.
+    #[cfg(test)]
+    reaper: Option<fn(u32)>,
 }
 
 impl Default for Gh {
@@ -438,6 +457,8 @@ impl Gh {
             program: std::ffi::OsString::from(GH_BIN),
             #[cfg(test)]
             timeout: GH_TIMEOUT,
+            #[cfg(test)]
+            reaper: None,
         }
     }
 
@@ -449,6 +470,7 @@ impl Gh {
         Gh {
             program: program.into(),
             timeout: GH_TIMEOUT,
+            reaper: None,
         }
     }
 
@@ -457,6 +479,14 @@ impl Gh {
     #[cfg(test)]
     pub fn with_timeout(mut self, timeout: Duration) -> Gh {
         self.timeout = timeout;
+        self
+    }
+
+    /// El mismo `gh` con un reaper que se lleva su hijo. Solo tests. Ver el campo
+    /// `reaper`: es lo que permite EJECUTAR el brazo `Err` de `run()`.
+    #[cfg(test)]
+    pub fn with_reaper(mut self, reaper: fn(u32)) -> Gh {
+        self.reaper = Some(reaper);
         self
     }
 
@@ -495,6 +525,7 @@ impl Gh {
         Gh {
             program: std::ffi::OsString::from("/nonexistent/ckan-tests-never-call-real-gh"),
             timeout: GH_TIMEOUT,
+            reaper: None,
         }
     }
 
@@ -714,6 +745,14 @@ impl Gh {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| spawn_error(dir, e))?;
+        // SOLO TESTS: el reaper ajeno que hace que el sondeo pierda la pista. En
+        // produccion este campo no existe siquiera. Va aqui, con el hijo ya
+        // lanzado y VIVO, porque eso es exactamente el caso que el brazo `Err`
+        // dice tratar: un `gh` que estaba corriendo, no uno que no arranco.
+        #[cfg(test)]
+        if let Some(reaper) = self.reaper {
+            reaper(child.id());
+        }
         // Los dos hilos arrancan ANTES del bucle: si esperaran a que el proceso
         // terminase, no habria nadie vaciando la tuberia y el hijo no terminaria.
         let drain_out = child.stdout.take().map(drain);
@@ -752,6 +791,7 @@ impl Gh {
                         // zombi hasta que ckan termine.
                         let _ = child.kill();
                         let _ = child.wait();
+
                         // Y AQUI NO SE UNEN LOS HILOS. Parece lo limpio y es
                         // justo lo que reintroduce el defecto: `kill` mata al
                         // proceso que lanzamos, pero NO a sus hijos, y un nieto
@@ -796,6 +836,24 @@ impl Gh {
                 // seria codigo muerto vendido como un arreglo. Ver el barrido
                 // entero en el doc de `jira::Uninterrupted`.
                 Err(e) => {
+                    // Este `kill`+`wait` NO SE PUEDE ATAR POR SU EFECTO, y queda
+                    // dicho para que nadie vuelva a buscarle un test que no puede
+                    // existir. MEDIDO: para llegar aqui `try_wait` tiene que haber
+                    // dado `ECHILD`, y eso solo pasa si OTRO ya se llevo al hijo
+                    // —matarlo no basta: un hijo VIVO no da `ECHILD`, y uno parado
+                    // con `SIGSTOP` tampoco, porque `waitpid(WUNTRACED)` informa
+                    // del cambio de estado pero no lo saca de la tabla—. O sea que
+                    // cuando se ejecuta esta linea el proceso YA no esta: el `kill`
+                    // devuelve `ESRCH` y `/proc/<pid>` ya no existe. Comprobado con
+                    // la sonda: reaper que mata y recoge, luego `kill` -> -1
+                    // (`ESRCH`) y `/proc` ausente.
+                    //
+                    // Se quedan por ser lo correcto si el brazo se alcanzara por
+                    // otro `ECHILD` futuro, y porque cuestan nada. Lo que SI esta
+                    // atado es el brazo entero —ver
+                    // `losing_track_of_a_running_gh_does_not_blame_the_users_install`,
+                    // que lo EJECUTA— y el `kill`+`wait` del tope de tiempo, que
+                    // ese si tiene efecto observable y su test lo mide por `/proc`.
                     let _ = child.kill();
                     let _ = child.wait();
                     // Sin unirlos, por el mismo motivo que en el tope de tiempo.
@@ -1186,6 +1244,18 @@ mod tests {
         (
             "gh-reviews-fail",
             "echo 'no pull requests found for branch feat/rm-9' >&2\nexit 1",
+        ),
+        // ESCRIBE SU PID Y SE QUEDA VIVO MUCHO RATO. Lo piden los tests que
+        // miden por `/proc` que el proceso quedo MUERTO: sin el pid escrito no
+        // hay a quien mirar, y con un `sleep` largo la unica razon por la que
+        // puede estar muerto cuando se comprueba es que `run` lo matara.
+        //
+        // `exec` para que el pid que ckan lanza sea el del `sleep` y no el de un
+        // `sh` que lo tiene de hijo: sin el, `kill` mataria al `sh` y el `sleep`
+        // seguiria vivo, y el test mediria otro proceso distinto del que mira.
+        (
+            "gh-writes-pid-then-hangs",
+            "echo $$ > ../.gh-pid\nexec sleep 30",
         ),
     ];
 
@@ -1766,5 +1836,171 @@ mod tests {
         assert_eq!(pr.reviews.len(), 1, "{:?}", pr.reviews);
         assert_eq!(pr.reviews[0].id, "PRR_ñ42");
         assert_eq!(pr.reviews[0].verdict, Verdict::ChangesRequested);
+    }
+    // `waitpid` crudo, para que un HILO de este proceso pueda llevarse el hijo
+    // que `run` acaba de lanzar y dejar el sondeo sin nadie a quien preguntar.
+    // Se declara aqui a mano porque este proyecto no admite dependencias nuevas,
+    // tampoco de desarrollo: `libc` seria una.
+    //
+    // `WNOHANG`, o sea "recoge si hay algo y vuelve": el reaper NO puede
+    // bloquear, por lo que se explica en `reap_the_child`.
+    extern "C" {
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    /// EL REAPER AJENO: mata el hijo que `run` acaba de lanzar y lo RECOGE, que
+    /// es lo que hace que su `try_wait` reciba `ECHILD` y entre por el brazo
+    /// `Err`.
+    ///
+    /// Es un `fn` suelto y no un cierre porque la costura de `Gh` lleva `fn(u32)`
+    /// —sin estado, sin capturas—: lo que se le pide es exactamente esto.
+    ///
+    /// Tiene que MATAR ademas de recoger, y no es un atajo del fixture: MEDIDO,
+    /// un `waitpid` que solo sondea con `WNOHANG` sin matar nunca se lleva nada
+    /// —el hijo esta vivo— y `run` sale por el TOPE DE TIEMPO en vez de por el
+    /// brazo `Err`, o sea que el test mediria otro camino. Y un hijo PARADO con
+    /// `SIGSTOP` tampoco vale: `waitpid(WUNTRACED)` informa del cambio de estado
+    /// pero NO lo saca de la tabla, y `try_wait` sigue devolviendo `Ok(None)`.
+    ///
+    /// Y espera SOLO a ese pid, nunca `-1`: un `waitpid(-1)` se llevaria por
+    /// delante los hijos de los otros tests de la suite, que corren en paralelo
+    /// lanzando procesos. Esa es tambien la razon de no tocar `SIGCHLD`, cuya
+    /// disposicion es del PROCESO ENTERO.
+    fn reap_and_kill_the_child(pid: u32) {
+        std::thread::spawn(move || {
+            // Un respiro ANTES de llevarselo: lo que el brazo `Err` trata es un
+            // `gh` QUE ESTABA CORRIENDO, asi que primero tiene que correr.
+            std::thread::sleep(Duration::from_millis(100));
+            let mut status = 0i32;
+            unsafe {
+                kill(pid as i32, 15);
+                waitpid(pid as i32, &mut status, 0);
+            }
+        });
+    }
+
+    /// Si el proceso sigue en `/proc`, y en que estado. `None` si ya no esta.
+    ///
+    /// Se lee el `stat` y no solo la existencia del directorio porque un ZOMBI
+    /// SIGUE EN `/proc`: sin mirar el estado, un `kill` sin `wait` —justo la
+    /// mutacion que estos tests tienen que matar— pasaria por "muerto".
+    fn proc_state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+        // El nombre del ejecutable va entre parentesis y puede llevar espacios,
+        // asi que el estado es el primer campo DESPUES del ultimo `)`.
+        let rest = stat.rsplit_once(')')?.1;
+        rest.split_whitespace().next()?.chars().next()
+    }
+
+    /// El pid que el `gh` de mentira dejo escrito, esperando a que aparezca.
+    ///
+    /// Con espera y no de una sola lectura porque el fichero lo escribe OTRO
+    /// proceso: leerlo justo al volver `run` es una carrera, y una carrera en un
+    /// fixture es un flaky, que es peor que ningun test.
+    fn gh_pid(cwd: &std::path::Path) -> Option<u32> {
+        let path = cwd.parent().unwrap_or(cwd).join(".gh-pid");
+        for _ in 0..200 {
+            if let Ok(s) = std::fs::read_to_string(&path) {
+                if let Ok(pid) = s.trim().parse::<u32>() {
+                    return Some(pid);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    #[test]
+    fn losing_track_of_a_running_gh_does_not_blame_the_users_install() {
+        // EL BRAZO `Err` DE `run()`, EJECUTADO DE VERDAD.
+        //
+        // MEDIDO antes de este test: poner `unreachable!()` en
+        // `return Err(lost_child(args, &e))` dejaba las 523 en verde. O sea que
+        // NINGUN test de la suite pasaba por ahi, y los que decian cubrirlo
+        // construian el `GhError::LostChild` a mano y median el FORMATO DEL
+        // MENSAJE, no el uso. Revertir el brazo a su `GhError::Missing` original
+        // tambien pasaba — y ese es justo el defecto que esta ronda cierra:
+        // decir "Install the GitHub CLI" por un `gh` que estaba VIVO, y dar por
+        // no creado un PR que puede existir en GitHub.
+        //
+        // La condicion se fabrica con un reaper que se lleva el hijo: entonces
+        // `try_wait` no tiene a quien preguntar y devuelve `ECHILD`.
+        let cwd = scratch_cwd("gh-lost-child");
+        let gh = Gh::at(fake_gh("gh-writes-pid-then-hangs"))
+            .with_timeout(Duration::from_secs(30))
+            .with_reaper(reap_and_kill_the_child);
+        let e = gh
+            .create_pr(&cwd, "main", "feat/rm-9", "RM-9: x", "body")
+            .expect_err("perder la pista del hijo tiene que dar error");
+
+        // 1. ES `LostChild` Y NO `Missing`. Esta es la asercion que mata la
+        //    reversion al error de antes.
+        assert!(
+            matches!(e, GhError::LostChild { .. }),
+            "un `gh` que estaba corriendo no puede volver como un `gh` que no \
+             esta instalado: {:?}",
+            e
+        );
+        // 2. Y EL TEXTO NO CULPA AL INSTALADOR. `gh` esta instalado: acabamos de
+        //    lanzarlo y estaba vivo.
+        let s = e.to_string();
+        assert!(
+            !s.contains("Install the GitHub CLI"),
+            "el aviso miente sobre la causa: {}",
+            s
+        );
+        // 3. EL DESENLACE ES AMBIGUO, que es lo que protege a T14: el PR pudo
+        //    haberse creado ya, asi que darlo por no creado afirma lo que no
+        //    consta.
+        assert!(
+            e.pr_is_unconfirmed(),
+            "perder la pista deja el PR SIN CONFIRMAR: {}",
+            s
+        );
+    }
+
+    #[test]
+    fn the_timeout_arm_leaves_no_process_behind() {
+        // EL MISMO INVARIANTE EN EL BRAZO DEL TOPE DE TIEMPO. Es otro `kill` y
+        // otro `wait`, asi que necesita su propio test: un barrido de UNA
+        // familia de llamadas no prueba nada sobre las OTRAS.
+        //
+        // MEDIDO: quitando el `kill`+`wait` de este brazo las 523 seguian verdes
+        // y quedaba un `sleep 30` huerfano por cada `gh` que venciera el tope.
+        // Y el comentario del brazo dice literalmente que "un `kill` sin `wait`
+        // deja un zombi": eso es lo que esto mantiene.
+        let cwd = scratch_cwd("gh-timeout-proc");
+        let gh =
+            Gh::at(fake_gh("gh-writes-pid-then-hangs")).with_timeout(Duration::from_millis(300));
+        let pid = {
+            let cwd2 = cwd.to_path_buf();
+            let h = std::thread::spawn(move || gh_pid(&cwd2));
+            let e = gh
+                .create_pr(&cwd, "main", "feat/rm-9", "RM-9: x", "body")
+                .expect_err("un gh colgado tiene que cortarse por el tope");
+            // Que salga por el TOPE y no por otro brazo: si no, este test
+            // mediria un camino distinto del que dice medir.
+            assert!(matches!(e, GhError::TimedOut { .. }), "{:?}", e);
+            h.join().ok().flatten()
+        };
+        let pid = pid.expect("el `gh` de mentira tiene que dejar su pid escrito");
+        assert!(pid > 1, "el pid del fixture no es plausible: {}", pid);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last = proc_state(pid);
+        while Instant::now() < deadline {
+            last = proc_state(pid);
+            match last {
+                None => break,
+                Some(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert_eq!(
+            last, None,
+            "el `gh` del brazo del TOPE sigue en /proc con estado {:?}: el tope \
+             existe para no esperar, no para dejar el proceso suelto",
+            last
+        );
     }
 }

@@ -11911,6 +11911,37 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         a.jira_write_deadline_of(deadline);
         a.review_budget_of(budget);
 
+        // LA COLA NO ESTA VACIA, Y SE COMPRUEBA ANTES DE MEDIR NADA. Este assert
+        // no mide el producto: separa DOS CAUSAS que sin el dan el mismo rojo.
+        //
+        // MEDIDO: la suite entera fallo aqui 1 de 24 pasadas con `left: 0,
+        // right: 5`, y a solas 20 de 20 verde. La causa no era el corte sino
+        // `stories_awaiting_review`, que filtra con `worktree::is_usable`: su
+        // `git rev-parse` lleva `USABLE_TIMEOUT` de 1 s, bajo carga no vuelve a
+        // tiempo, las 7 stories se declaran no-usables y la cola sale VACIA.
+        // Entonces los contadores de abajo dan 0 y el rojo acusa al reparto del
+        // corte de algo que hizo el disco.
+        //
+        // Un rojo que MIENTE sobre su causa es peor que ningun test —es la misma
+        // clase que el `ETXTBSY` que ya costo su ronda—, y el arreglo es que el
+        // mensaje distinga las dos. `USABLE_TIMEOUT` NO se toca: es un tope de
+        // produccion, y bajarlo seria cambiar lo que el producto hace para callar
+        // un test.
+        //
+        // Se pide UNA vez y se guarda: `stories_awaiting_review` no es una
+        // consulta pura —marca `stop_polling` de lo que ve no-usable—, asi que
+        // llamarla otra vez para el mensaje cambiaria lo que se mide.
+        let queued = a.stories_awaiting_review().waiting.len();
+        assert_eq!(
+            queued, stories,
+            "la cola de review salio con {} de {} stories ANTES de correr el ciclo: \
+             esto NO dice nada del presupuesto ni del corte, dice que \
+             `worktree::is_usable` declaro las stories no-usables porque su `git \
+             rev-parse` no volvio en `USABLE_TIMEOUT` bajo carga. Repite con la \
+             maquina menos cargada; no bajes el tope",
+            queued, stories
+        );
+
         let started = Instant::now();
         assert!(a.poll_reviews(), "el ciclo corre");
         let took = started.elapsed();
@@ -12067,6 +12098,35 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             c.review_budget_of(Duration::from_secs(3600));
             let allowed = 3usize;
             c.review_cut_after(allowed);
+            // LA COLA, ANTES DE MEDIR EL CORTE. Y NO es una comprobacion de mas:
+            // es la que hace que el rojo NO MIENTA SOBRE SU CAUSA.
+            //
+            // MEDIDO: este test fallo 1 de 24 pasadas de la suite entera con
+            // `left: 0, right: 5`, y a solas 20 de 20 en verde. La causa no es el
+            // corte: `stories_awaiting_review` filtra con `worktree::is_usable`,
+            // que lanza un `git rev-parse` con `USABLE_TIMEOUT` de 1 s, y bajo
+            // carga ese `git` no vuelve a tiempo. Entonces las 7 stories se
+            // declaran no-usables, la cola sale VACIA y el contador da 0.
+            //
+            // Sin este assert, ese rojo dice "el corte no esta repartiendo"
+            // cuando lo que paso es "el disco iba lento" — la misma clase de
+            // rojo mentiroso que el `ETXTBSY` que costo su ronda. Con el, las dos
+            // causas se distinguen por el mensaje. El tope NO se toca: es un tope
+            // de produccion, y bajarlo cambiaria lo que el producto hace para
+            // callar un test.
+            // Se pide UNA vez y se guarda: `stories_awaiting_review` no es una
+            // consulta pura —marca `stop_polling` de lo que ve no-usable—, asi que
+            // llamarla dos veces para el mensaje cambiaria lo que el test mide.
+            let queued = c.stories_awaiting_review().waiting.len();
+            assert_eq!(
+                queued, stories,
+                "la cola de review salio con {} de {} stories ANTES de cortar: esto \
+                 NO dice nada del corte, dice que `worktree::is_usable` declaro las \
+                 stories no-usables porque su `git rev-parse` no volvio en \
+                 `USABLE_TIMEOUT` bajo carga. Repite el test con la maquina menos \
+                 cargada; no bajes el tope",
+                queued, stories
+            );
             assert!(c.poll_reviews(), "el ciclo del corte por numero corre");
             let r3 = review_reads(&repo3);
             assert_eq!(
@@ -12097,6 +12157,17 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             d.jira_write_deadline_of(deadline);
             d.review_budget_of(Duration::from_secs(3600));
             d.review_cut_after(allowed + 2);
+            // Y LA MISMA COMPROBACION EN LA SONDA, que es justo donde se vio el
+            // rojo mentiroso (`left: 0, right: 5`). Arreglar solo el brazo de
+            // arriba seria arreglar la instancia y dejar la clase.
+            let queued_probe = d.stories_awaiting_review().waiting.len();
+            assert_eq!(
+                queued_probe, stories,
+                "la cola de la sonda salio con {} de {} stories: el 0 que se ve \
+                 abajo seria de una cola VACIA por `is_usable`, no de un corte que \
+                 no reparte",
+                queued_probe, stories
+            );
             assert!(d.poll_reviews(), "el ciclo de la sonda corre");
             assert_eq!(
                 review_reads(&repo4),

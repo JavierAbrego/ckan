@@ -359,6 +359,13 @@ mod tests {
             // Y el caso limite: el prefijo nuevo pero con algo DETRAS del pid.
             // Ese nombre no lo genera este modulo, asi que es de otro.
             format!("{}{}-extra", ROOT_PREFIX, dead),
+            // EL CASO QUE SALVABA EL RESTO POR ACCIDENTE: un nombre de PID PELADO,
+            // sin prefijo ninguno. Todos los de arriba empiezan por letras, asi
+            // que un barrido que se comiera el `strip_prefix` y probara a parsear
+            // el nombre ENTERO los salvaria igual —el `parse::<u32>` de
+            // "ckan-wt-tests-499999" da `Err`— y este test pasaria sin atar nada.
+            // Con este, ese barrido borra un directorio ajeno con datos dentro.
+            format!("{}", dead),
         ];
         for o in &olds {
             std::fs::create_dir_all(tmp.join(o)).expect("the fixture has to exist");

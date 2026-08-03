@@ -4666,6 +4666,55 @@ mod tests {
     }
 
     #[test]
+    fn an_io_error_that_is_not_an_interruption_is_not_resumed_either() {
+        // EL HUECO QUE DEJABA EL TEST DE ARRIBA. Aquel prueba con
+        // `ureq::Error::Timeout`, que NO es `Error::Io`: pasa igual tanto si
+        // `is_interrupted` mira el `ErrorKind` como si se conforma con la
+        // VARIANTE. O sea que no distingue "solo Interrupted" de "cualquier Io",
+        // que es justo la unica decision que esta funcion toma.
+        //
+        // MEDIDO como mutacion superviviente: degradar `is_interrupted` a
+        // `matches!(e, ureq::Error::Io(_))` dejaba la suite entera en verde. Y no
+        // es equivalente ni de lejos —con el mismo `ECONNRESET`:
+        //
+        //   produccion       1 vuelta de bucle    io: connection reset
+        //   con la mutacion  44.265.762 vueltas   timeout: receive response
+        //
+        // El error REAL desaparece, sustituido por un timeout que MIENTE sobre la
+        // causa, y encima tras 3 s de bucle ocupado quemando procesador DENTRO
+        // del refresco de la TUI. Un `ECONNRESET` es un fallo PERMANENTE: no se
+        // reanuda, se cuenta.
+        let calls = std::cell::Cell::new(0u32);
+        let out: Result<bool, ureq::Error> =
+            resume_while_interrupted(next_timeout(Duration::from_secs(3)), Instant::now, || {
+                calls.set(calls.get() + 1);
+                Err(ureq::Error::Io(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )))
+            });
+        // UNA sola vuelta: con la mutacion son millones y el test tarda los 3 s
+        // de la cota en vez de volver al instante.
+        assert_eq!(
+            calls.get(),
+            1,
+            "un ECONNRESET no se reanuda: es un fallo PERMANENTE, y reintentarlo \
+             es un bucle ocupado dentro del refresco"
+        );
+        // Y EL ERROR VUELVE INTACTO, que es la otra mitad: lo que llegue a la
+        // barra tiene que ser la causa de verdad y no el `Timeout` de la cota.
+        let e = out.err().expect("el ECONNRESET tiene que salir como error");
+        assert!(
+            matches!(&e, ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionReset),
+            "el error tiene que volver TAL CUAL, no convertido en otra cosa: {:?}",
+            e
+        );
+        assert!(
+            !matches!(e, ureq::Error::Timeout(_)),
+            "y sobre todo NO puede salir como un Timeout, que mentiria sobre la causa"
+        );
+    }
+
+    #[test]
     fn without_a_deadline_the_resume_still_happens_because_the_socket_still_caps_it() {
         // `not_zero()` devuelve `None` cuando no hay plazo, y ahi la unica cota
         // es la del socket. Reanudar sigue siendo lo correcto: rendirse
