@@ -71,7 +71,7 @@ impl Col {
 /// `Command::new` de produccion —dos en `tmux.rs` (el helper `tmux()` y `copy`),
 /// dos en `worktree.rs` y el de `github.rs`—, y solo el ultimo tiene punto de
 /// inyeccion. `orchestrator.rs` no invoca ningun proceso por su cuenta: lanza
-/// `CLAUDE_CMD` a traves de `tmux::split_pane` y `gh` a traves de `Gh`. Por eso
+/// `CLAUDE_CMD` a traves de `tmux::new_window_on` y `gh` a traves de `Gh`. Por eso
 /// `do_send` se queda sin cubrir aunque su `persist()` sea igual que los otros
 /// ocho: para atravesarlo hay que escribir en un pane de verdad.
 ///
@@ -732,14 +732,18 @@ pub struct App {
     /// produccion no hace.
     #[cfg(test)]
     review_cut: Option<usize>,
-    /// EN QUE SERVIDOR de tmux (socket) y en que ventana se parte el pane de
-    /// despliegue.
+    /// EN QUE SERVIDOR de tmux (socket) y junto a que ventana se abren LAS TRES
+    /// ventanas del modo Jira: la del arranque (`s`), la del despliegue (`p`) y la
+    /// de la comprobacion de produccion (`v`).
+    ///
+    /// Se llamaba `tmux_server` cuando solo la usaba `p`. Ahora la usan los tres
+    /// caminos y el nombre viejo mentiria sobre su alcance: *un nombre no puede
+    /// mentir sobre su efecto*.
     ///
     /// En produccion NO EXISTE —va detras de `cfg(test)`, mismo criterio que
-    /// `review_cut`— y el camino pasa `None`, que es el comportamiento de T09 tal
-    /// cual: el pane sale al lado del tablero y `$TMUX` resuelve cual es esa
-    /// ventana. Aqui esta para poder MEDIR el split de verdad contra un servidor de
-    /// tmux desechable.
+    /// `review_cut`— y el camino pasa `None`: servidor por defecto y sesion actual,
+    /// que `$TMUX` resuelve. Aqui esta para poder MEDIR la ventana de verdad contra
+    /// un servidor de tmux desechable.
     ///
     /// LLEVA EL SOCKET Y NO SOLO LA VENTANA, y eso esta MEDIDO: con solo la
     /// ventana, el `-t %0` del servidor desechable resolvia en el servidor POR
@@ -749,10 +753,10 @@ pub struct App {
     /// La alternativa, fijar `$TMUX` o `TMUX_TMPDIR` desde el test, es una variable
     /// DEL PROCESO: cambiarla condiciona a los tests que corren en paralelo.
     #[cfg(test)]
-    pub(crate) deploy_server: Option<(String, String)>,
+    pub(crate) tmux_server: Option<(String, String)>,
     /// LA RUTA EN LA QUE ESTE `App` espera la skill `jenkins`.
     ///
-    /// En produccion NO EXISTE —`cfg(test)`, mismo criterio que `deploy_server`— y
+    /// En produccion NO EXISTE —`cfg(test)`, mismo criterio que `tmux_server`— y
     /// el camino resuelve `jenkins_skill_path()` del entorno, exactamente igual que
     /// antes. `ckan` a secas no cambia ni una llamada.
     ///
@@ -1033,7 +1037,7 @@ impl App {
             #[cfg(test)]
             review_cut: None,
             #[cfg(test)]
-            deploy_server: None,
+            tmux_server: None,
             #[cfg(test)]
             deploy_skill: None,
             #[cfg(test)]
@@ -3457,8 +3461,13 @@ impl App {
     /// registro en disco, tarjeta movida en el modelo en memoria, y mensaje.
     pub fn run_start(&mut self, s: Start) {
         // Copia del destino antes de prestar `self.source`: guardar el registro
-        // ocurre con `j` vivo, y `self.state` no se puede leer ahi dentro.
+        // ocurre con `j` vivo, y `self.state` no se puede leer ahi dentro. Por lo
+        // mismo se resuelve aqui el servidor de tmux.
         let state = self.state.clone();
+        #[cfg(test)]
+        let server = self.tmux_server.clone();
+        #[cfg(not(test))]
+        let server: Option<(String, String)> = None;
         let Source::Jira(j) = &mut self.source else {
             return;
         };
@@ -3472,11 +3481,17 @@ impl App {
             description_truncated: s.description_truncated,
         };
         let existing = j.assignments.for_story(&s.story_key).cloned();
-        // El pane que acaba de nacer, para darlo por vivo sin esperar al
-        // refresco. Se resuelve dentro del `match` y se aplica fuera, porque
-        // `j` tiene prestado `self.source` mientras dura.
+        // `None` en produccion: la ventana sale en la sesion del tablero, que es lo
+        // que `$TMUX` resuelve. Ver `App::tmux_server`. Se resuelve ANTES del
+        // prestamo de `j` porque dentro no se puede leer `self`.
         let mut opened = None;
-        match orchestrator::start(&j.client, &s.repo, &story, existing.as_ref()) {
+        match orchestrator::start(
+            &j.client,
+            &s.repo,
+            &story,
+            existing.as_ref(),
+            server.as_ref().map(|(s, w)| (s.as_str(), w.as_str())),
+        ) {
             Ok(done) => {
                 let pane_id = done.assignment.pane_id.clone();
                 j.assignments.set(done.assignment.clone());
@@ -4015,7 +4030,7 @@ impl App {
     /// Deliberadamente distinta de `confirm_start` y `confirm_merge`, y por el
     /// mismo criterio que `confirm_cleanup`: aquellas difieren porque bloquean el
     /// bucle SEGUNDOS —red a Jira y a GitHub— y sin pintar antes el aviso la
-    /// interfaz parece colgada. Esto es una escritura local y un `split-window`, o
+    /// interfaz parece colgada. Esto es una escritura local y un `new-window`, o
     /// sea milisegundos: el aviso previo se pintaria y se borraria en el mismo
     /// frame. Y NO habla con Jenkins ni con la red por ningun camino — si algun dia
     /// lo hiciera, tendria que pasar por un `_pending` como los otros dos.
@@ -4051,9 +4066,9 @@ impl App {
         #[cfg(not(test))]
         let skill = orchestrator::jenkins_skill_path();
         // `None` en produccion: el pane sale al lado del tablero, que es lo que T09
-        // hace desde siempre. Ver `App::deploy_server`.
+        // hace desde siempre. Ver `App::tmux_server`.
         #[cfg(test)]
-        let server = self.deploy_server.clone();
+        let server = self.tmux_server.clone();
         #[cfg(not(test))]
         let server: Option<(String, String)> = None;
         match orchestrator::prepare_deploy(
@@ -4273,7 +4288,7 @@ impl App {
         #[cfg(not(test))]
         let skill = orchestrator::infra_skill_path();
         #[cfg(test)]
-        let server = self.deploy_server.clone();
+        let server = self.tmux_server.clone();
         #[cfg(not(test))]
         let server: Option<(String, String)> = None;
         match orchestrator::check_production(
@@ -19404,7 +19419,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "t15-clickpath",
             Some("https://github.com/me/repo/pull/42"),
         );
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         let prompt = a.state().deploy_prompt("RM-9");
 
         // SONDA DE CONTROL: SIN PREPARAR, EL FICHERO NO EXISTE. Sin ella,
@@ -19580,7 +19595,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "t15-nojenkins",
             Some("https://github.com/me/repo/pull/42"),
         );
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         a.deploy_skill = Some(bin.clone());
         let before = panes_in(&srv);
         assert!(press_p(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
@@ -19644,7 +19659,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "VT",
             "VT-104",
         );
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
 
         // SONDA DE CONTROL: antes de la tecla la barra NO dice nada de esto. Sin
         // ella, encontrarlo despues no distingue "lo puso la tecla" de "estaba".
@@ -19757,7 +19772,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "t15-idempotent",
             Some("https://github.com/me/repo/pull/42"),
         );
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         let prompt = a.state().deploy_prompt("RM-9");
         let before = panes_in(&srv);
 
@@ -19815,7 +19830,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             return;
         };
         let (mut a, repo, scratch) = merged_story_ready_to_prepare("t15-nourl", None);
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         let prompt = a.state().deploy_prompt("RM-9");
 
         // Y EL CUADRO TAMBIEN LO DICE, leido de la pantalla a 80x24: el usuario
@@ -19986,7 +20001,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "t15-clearpublished",
             Some("https://github.com/me/repo/pull/42"),
         );
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         assert!(press_p(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
 
         // SONDA DE CONTROL: antes de republicar, el despliegue consta de verdad —el
@@ -20265,7 +20280,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "RM",
             "RM-9",
         );
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         // UN JIRA QUE CONTESTA: el comentario del hito es parte del camino, y sin
         // servidor el fallo de red pisaria la barra que este test mide. Que el
         // comentario se escriba de verdad lo mide
@@ -20453,7 +20468,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "RM",
             "RM-9",
         );
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         a.prod_check_skill = Some(bin.clone());
         let before = panes_in(&srv);
         assert!(press_v(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
@@ -20503,7 +20518,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "RM",
             "RM-9",
         );
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         let before = panes_in(&srv);
 
         // `p` primero, que es el orden del recorrido.
@@ -20580,7 +20595,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "RM",
             "RM-9",
         );
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         if let Source::Jira(j) = &mut a.source {
             j.client = crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 url: base.clone(),
@@ -20646,7 +20661,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "RM",
             "RM-9",
         );
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         if let Source::Jira(j) = &mut a.source {
             j.client = crate::jira::JiraClient::new(&crate::config::JiraConfig {
                 // Puerto cerrado del loopback: la conexion se rechaza en el acto.
@@ -20750,7 +20765,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         };
         let (mut a, _repo, scratch) =
             merged_story_ready_to_check("t16-nourl", None, "RM", "RM-9");
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
 
         send_key(&mut a, 'v');
         assert!(
@@ -20912,7 +20927,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "VT",
             "VT-104",
         );
-        a.deploy_server = Some((srv.socket.clone(), srv.window.clone()));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         // UN JIRA QUE CONTESTA: lo que este test mide es el ancho del camino VERDE.
         // El del camino de fallo —que es mas largo— lo mide
         // `the_comment_failure_never_blows_the_bar_no_matter_how_long_jira_talks`.
@@ -21191,6 +21206,440 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             a.status.contains("needs the Jira board") && a.status.contains("--jira"),
             "tiene que decir que falta y el flag que lo arregla: {}",
             a.status
+        );
+    }
+
+    // ---- T17: cada story en su propia VENTANA, titulada con su clave --------
+
+    /// Los nombres de las skills falsas de T17. Como `FAKE_GH`: dadas de alta en
+    /// una lista y escritas TODAS de golpe, nunca al vuelo.
+    const T17_FAKE_SKILLS: &[&str] = &["jenkins.sh", "infra.sh"];
+
+    /// Una skill FALSA para los tests de T17, escrita UNA VEZ POR PROCESO.
+    ///
+    /// # POR QUE UN `OnceLock` Y NO UN FICHERO POR TEST
+    ///
+    /// Porque escribir el fichero en un hilo mientras otro hace `fork`+`exec` da
+    /// **ETXTBSY** ("Text file busy"), y eso es un FLAKY. No es teorico ni
+    /// heredado: lo MEDI en esta ronda con mi primera version, que escribia la
+    /// skill dentro del `Scratch` de cada test — **3 rojas de 30 pasadas**, y
+    /// siempre con `Os { code: 26, kind: ExecutableFileBusy }` en la sonda de
+    /// control del propio fixture. Aislado y sin carga daba 0 de 40: el fallo no
+    /// estaba en lo que el test mide sino en como su fixture escribe.
+    ///
+    /// Es exactamente la clase que `github::tests::fake_gh` ya habia pagado en
+    /// este proyecto, y el arreglo es el mismo: los ficheros se escriben todos de
+    /// golpe, ANTES de que nadie ejecute ninguno, y de ahi en adelante solo se
+    /// LEEN. *Cerrar la raiz es mejor que documentar la trampa.*
+    ///
+    /// Vida de PROCESO —`into_kept`— porque los ejecutan tests que corren en
+    /// cualquier momento: recoger el directorio al salir del `get_or_init`
+    /// borraria las skills justo antes de usarlas. No es una fuga, sigue colgando
+    /// de la raiz que el arranque siguiente barre entera.
+    ///
+    /// # LO QUE ESTA SKILL NO NECESITA HACER
+    ///
+    /// No lleva log. Lo unico que el producto hace legitimamente con esta ruta es
+    /// `exists()`, y de que NO se la invoque ya se encargan las sondas del
+    /// no-disparo que existen desde T15/T16 con su propio falso que REGISTRA. Un
+    /// log aqui seria un fichero compartido entre tests en paralelo, o sea otra
+    /// carrera; y *un dato que no se lee no prueba nada*.
+    fn a_fake_skill(name: &str) -> std::path::PathBuf {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            let dir = crate::testtmp::Scratch::new("t17-skills").into_kept();
+            let _ = std::fs::create_dir_all(&dir);
+            for n in T17_FAKE_SKILLS {
+                let path = dir.join(n);
+                let _ = std::fs::write(&path, "#!/bin/sh\nexit 0\n");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            dir
+        });
+        // Pedir una que no este dada de alta es un PANICO y no una ruta que no
+        // existe: eso se leeria como `NoSkill` y disfrazaria el fallo de resultado.
+        assert!(
+            T17_FAKE_SKILLS.contains(&name),
+            "{} no esta en T17_FAKE_SKILLS: dala de alta alli, no la escribas al vuelo",
+            name
+        );
+        let path = dir.join(name);
+        // SONDA DE CONTROL DEL FIXTURE: la skill tiene que EXISTIR, que es lo unico
+        // que el producto le pregunta. Sin esto, un `get_or_init` que fallara al
+        // escribir mandaria a todos estos tests por el camino de `NoSkill` y los
+        // veriamos pasar creyendo que miden la ventana.
+        assert!(
+            path.exists(),
+            "el fixture tiene que dejar la skill falsa en {}",
+            path.display()
+        );
+        path
+    }
+
+    /// Un `App` listo para pulsar `s` sobre `RM-9` CONTRA UN SERVIDOR DE TMUX
+    /// PROPIO, con la story SIN pane previo para que el arranque tenga que abrir.
+    ///
+    /// Sin asignacion previa a proposito: con una, `orchestrator::start` reutiliza
+    /// y no crea NADA, o sea que el test mediria el camino donde la ventana no se
+    /// abre. Es el mismo error de siempre —*medir el caso donde el efecto no llego
+    /// a producirse*— y aqui borraria el criterio entero.
+    ///
+    /// El worktree va YA CREADO (`scratch_repo_with_worktree`) para que el arranque
+    /// lo reutilice y no queden ramas ni directorios fuera del scratch.
+    fn ready_to_press_s(name: &str, srv: &DisposableServer) -> (ScratchApp, crate::testtmp::Scratch)
+    {
+        let (repo, scratch) = scratch_repo_with_worktree(name);
+        let base = a_jira_that_moves_the_card();
+        let repo_for_app = repo.clone();
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board: board_with("To Do"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: base.clone(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::from([("RM".to_string(), repo_for_app)]),
+                    prod_urls: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments::default(),
+                    gh: crate::github::Gh::unusable(),
+                }),
+            )
+        });
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
+        a.col = Col::Todo;
+        a.row = 0;
+        (a, scratch)
+    }
+
+    #[test]
+    fn pressing_s_opens_a_new_window_named_after_the_story_and_never_splits_the_board() {
+        // EL CLICK-PATH DE `s`, POR LA TECLA, CONTRA UN TMUX DE VERDAD.
+        //
+        // Los tres hechos que el usuario pidio, medidos donde ocurren:
+        //   1. LA VENTANA DE CKAN NO SE PARTE -> `list-panes` de la sesion sigue en 1
+        //   2. APARECE UNA VENTANA NUEVA      -> `list-windows` sube en 1
+        //   3. Y SE LLAMA COMO LA STORY       -> `#{window_name}` es `RM-9`
+        //
+        // La cuenta de panes DE LA VENTANA DEL TABLERO es la mitad que no se puede
+        // quitar: un `split-window` tambien deja "algo nuevo", y solo mirando los
+        // panes de la ventana de ORIGEN se distingue una ventana nueva de un split.
+        // La cuenta del servidor entero NO sirve: sube igual en los dos casos.
+        let Some(srv) = disposable_tmux_server("t17-start") else {
+            return;
+        };
+        let (mut a, scratch) = ready_to_press_s("t17-start", &srv);
+
+        // SONDA DE CONTROL DEL PUNTO DE PARTIDA: una ventana, un pane, y NINGUNA
+        // que se llame como la story. Sin esto, encontrar `RM-9` despues no
+        // distingue "lo abrio la tecla" de "ya estaba".
+        let windows_before = srv.windows();
+        let panes_before = srv.panes_in_the_first_window();
+        let names_before = srv.window_names();
+        assert_eq!(windows_before, 1, "sonda: el servidor empieza con UNA ventana");
+        assert_eq!(panes_before, 1, "sonda: y con UN pane");
+        assert!(
+            !names_before.iter().any(|n| n == "RM-9"),
+            "sonda: ninguna ventana puede llamarse ya RM-9: {:?}",
+            names_before
+        );
+
+        // EL USUARIO PULSA `s` Y ACEPTA.
+        let shown = press_s(&mut a);
+
+        let windows_after = srv.windows();
+        let panes_after = srv.panes_in_the_first_window();
+        let names_after = srv.window_names();
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        assert!(shown.is_some(), "`s` tiene que abrir la confirmacion: {}", status);
+        // 1. LA VENTANA DE CKAN NO SE PARTE. Es el defecto que esta tarea cierra:
+        // con `split-window` este numero subia a 2 y la TUI perdia la mitad del
+        // sitio.
+        assert_eq!(
+            panes_after, panes_before,
+            "la ventana del tablero NO se puede partir: los panes tienen que \
+             seguir siendo {} y son {} ({:?}) · {}",
+            panes_before, panes_after, names_after, status
+        );
+        // 2. Y APARECE UNA VENTANA NUEVA.
+        assert_eq!(
+            windows_after,
+            windows_before + 1,
+            "tiene que aparecer UNA ventana nueva ({:?}): {}",
+            names_after,
+            status
+        );
+        // 3. QUE SE LLAMA COMO LA STORY. La clave y no el summary: es lo unico que
+        // sobrevive al recorte de la barra de estado de tmux.
+        assert!(
+            names_after.iter().any(|n| n == "RM-9"),
+            "la ventana nueva tiene que llamarse RM-9, y las que hay son {:?}: {}",
+            names_after,
+            status
+        );
+        // Y NO se llama con el summary, que es la otra forma de nombrarla y la que
+        // no se renderiza.
+        assert!(
+            !names_after.iter().any(|n| n.contains("Arreglar")),
+            "el nombre no puede llevar el summary: {:?}",
+            names_after
+        );
+    }
+
+    #[test]
+    fn opening_a_story_window_never_moves_the_focus_off_the_board() {
+        // EL FOCO NO SALTA. La regla de la casa es que si una accion mueve algo el
+        // foco la sigue, y aqui es AL REVES A PROPOSITO: lo que se mueve es una
+        // ventana nueva y el usuario se queda mirando el tablero. Sin `-d`,
+        // arrancar tres stories seguidas le quitaria el tablero de delante tres
+        // veces.
+        //
+        // Medido con `#{window_index}` de la sesion ANTES y DESPUES, que es el dato
+        // que dice donde esta mirando el usuario.
+        let Some(srv) = disposable_tmux_server("t17-focus") else {
+            return;
+        };
+        let (mut a, scratch) = ready_to_press_s("t17-focus", &srv);
+
+        let active_before = srv.active_window();
+        assert!(
+            active_before.is_some(),
+            "sonda: el servidor tiene que saber decir su ventana activa"
+        );
+
+        let shown = press_s(&mut a);
+
+        let active_after = srv.active_window();
+        let windows_after = srv.windows();
+        let names = srv.window_names();
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        assert!(shown.is_some(), "`s` tiene que abrir la confirmacion: {}", status);
+        // SONDA DE CONTROL DEL CAMINO: si la ventana no se hubiera llegado a abrir,
+        // el foco tampoco se habria movido y este test pasaria sin medir nada.
+        assert_eq!(
+            windows_after, 2,
+            "sonda: la ventana nueva tiene que existir para que medir el foco \
+             signifique algo ({:?}): {}",
+            names, status
+        );
+        assert_eq!(
+            active_before, active_after,
+            "el foco NO puede saltar a la ventana nueva: el usuario estaba mirando \
+             el tablero ({:?})",
+            names
+        );
+    }
+
+    #[test]
+    fn p_and_v_open_their_own_windows_with_names_that_tell_them_apart() {
+        // LAS HERMANAS. `s`, `p` y `v` abren TRES ventanas sobre LA MISMA story, y
+        // el criterio del usuario es poder saber a cual ir: sin sufijo las tres se
+        // llamarian `RM-9` y la barra de tmux no le diria cual es cual.
+        //
+        // Se miden las dos que esta tarea tiene que distinguir, y ADEMAS que
+        // ninguna parte la ventana del tablero.
+        let Some(srv) = disposable_tmux_server("t17-pv") else {
+            return;
+        };
+        let (mut a, _repo, scratch) = merged_story_ready_to_check(
+            "t17-pv",
+            Some("https://revolucionmusic.com"),
+            "RM",
+            "RM-9",
+        );
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
+        // Las skills falsas van en el camino que ckan recorre, que es la unica
+        // forma de que estos dos caminos pasen su primera puerta sin depender de
+        // que el usuario tenga las suyas instaladas.
+        a.deploy_skill = Some(a_fake_skill("jenkins.sh"));
+        a.prod_check_skill = Some(a_fake_skill("infra.sh"));
+
+        let panes_before = srv.panes_in_the_first_window();
+        let windows_before = srv.windows();
+        assert_eq!(panes_before, 1, "sonda: el tablero empieza con UN pane");
+
+        let opened_p = press_p(&mut a);
+        let after_p = srv.window_names();
+        let opened_v = press_v(&mut a);
+
+        let names = srv.window_names();
+        let panes_after = srv.panes_in_the_first_window();
+        let windows_after = srv.windows();
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        assert!(opened_p, "`p` tiene que abrir su confirmacion: {}", status);
+        assert!(opened_v, "`v` tiene que abrir su confirmacion: {}", status);
+        // NINGUNA de las dos parte la ventana del tablero.
+        assert_eq!(
+            panes_after, panes_before,
+            "ni `p` ni `v` pueden partir la ventana del tablero ({:?}): {}",
+            names, status
+        );
+        // DOS ventanas nuevas, una por tecla.
+        assert_eq!(
+            windows_after,
+            windows_before + 2,
+            "`p` y `v` abren UNA ventana cada una ({:?}): {}",
+            names,
+            status
+        );
+        // SONDA DE CONTROL DEL ORDEN: la de `p` ya estaba antes de pulsar `v`, asi
+        // que las dos que quedan no pueden ser las dos de la misma tecla.
+        assert!(
+            after_p.iter().any(|n| n == "RM-9-deploy"),
+            "la ventana de `p` tiene que existir ANTES de pulsar `v`: {:?}",
+            after_p
+        );
+        // Y SUS NOMBRES SE DISTINGUEN: entre si y de la del arranque.
+        assert!(
+            names.iter().any(|n| n == "RM-9-deploy"),
+            "la ventana de `p` tiene que llamarse RM-9-deploy: {:?} · {}",
+            names,
+            status
+        );
+        assert!(
+            names.iter().any(|n| n == "RM-9-prod"),
+            "la de `v` tiene que llamarse RM-9-prod: {:?} · {}",
+            names,
+            status
+        );
+        // NINGUNA se llama `RM-9` a secas: ese nombre es el del arranque, y que una
+        // de estas dos se lo quedara mandaria al usuario a la ventana equivocada.
+        assert!(
+            !names.iter().any(|n| n == "RM-9"),
+            "ni `p` ni `v` pueden quedarse el nombre del arranque: {:?}",
+            names
+        );
+        // Y las dos llevan LA CLAVE, que es lo que las ata a su story.
+        for n in ["RM-9-deploy", "RM-9-prod"] {
+            assert!(
+                n.starts_with("RM-9"),
+                "el nombre tiene que empezar por la clave: {}",
+                n
+            );
+        }
+    }
+
+    #[test]
+    fn pressing_p_twice_opens_one_window_and_the_registry_still_keeps_a_pane_id() {
+        // LA REUTILIZACION, medida en VENTANAS y no solo en panes: con `new-window`
+        // el fallo que hay que impedir cambia de forma —dos ventanas con el MISMO
+        // nombre, que es justo lo que el usuario no puede distinguir— aunque el
+        // mecanismo que lo impide siga siendo el mismo registro.
+        //
+        // Y de paso ata la decision que NO se toca: lo que el registro guarda sigue
+        // siendo un `pane_id` (`%N`), no un nombre de ventana ni un `@N`. Si eso
+        // cambiara, `pane_exists_on` dejaria de encontrarlo y la reutilizacion
+        // moriria en silencio.
+        let Some(srv) = disposable_tmux_server("t17-idem") else {
+            return;
+        };
+        let (mut a, _repo, scratch) =
+            merged_story_ready_to_prepare("t17-idem", Some("https://github.com/me/repo/pull/42"));
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
+        a.deploy_skill = Some(a_fake_skill("jenkins.sh"));
+
+        let windows_before = srv.windows();
+        let first = press_p(&mut a);
+        let windows_after_first = srv.windows();
+        let second = press_p(&mut a);
+        let windows_after_second = srv.windows();
+        let names = srv.window_names();
+        let registered = a
+            .store
+            .pane_for("RM-9", crate::store::PaneKind::Deploy)
+            .map(|s| s.to_string());
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        assert!(first && second, "las dos pulsaciones abren su cuadro: {}", status);
+        assert_eq!(
+            windows_after_first,
+            windows_before + 1,
+            "la primera `p` abre UNA ventana ({:?}): {}",
+            names,
+            status
+        );
+        assert_eq!(
+            windows_after_second, windows_after_first,
+            "la segunda `p` NO puede abrir una segunda ventana ({:?}): {}",
+            names, status
+        );
+        // Solo UNA ventana con ese nombre: dos iguales serian indistinguibles.
+        assert_eq!(
+            names.iter().filter(|n| *n == "RM-9-deploy").count(),
+            1,
+            "no puede haber dos ventanas con el mismo nombre: {:?}",
+            names
+        );
+        // EL REGISTRO SIGUE GUARDANDO UN `pane_id`. Se comprueba la FORMA (`%`), que
+        // es lo que `pane_exists_on` sabe buscar, y no un id concreto.
+        let registered = registered.unwrap_or_default();
+        assert!(
+            registered.starts_with('%'),
+            "el registro tiene que seguir guardando un pane_id (`%N`), y guarda «{}»",
+            registered
+        );
+    }
+
+    #[test]
+    fn plain_ckan_never_opens_a_window_of_its_own() {
+        // `ckan` A SECAS SIGUE IDENTICO, y lo que hay que medir es que su tablero
+        // NO ABRE NADA en tmux: sus panes los crea el usuario y ckan solo los
+        // LISTA. Ni ventana ni split.
+        //
+        // Se mide contra un servidor propio recorriendo las tres teclas que en el
+        // modo Jira abren algo. Si alguna de ellas acabara abriendo una ventana en
+        // el tablero de sesiones —que es como se rompe el alcance de esta tarea—,
+        // la cuenta lo diria.
+        let Some(srv) = disposable_tmux_server("t17-plain") else {
+            return;
+        };
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+
+        let windows_before = srv.windows();
+        let panes_before = panes_in(&srv);
+        for k in ['s', 'p', 'v'] {
+            send_key(&mut a, k);
+        }
+        // Y por las funciones directamente, por si alguna tecla no estuviera atada
+        // en este modo: lo que se mide es que el CAMINO no abre nada, no que la
+        // tecla no llegue.
+        a.start_selected();
+        a.prepare_selected();
+        a.prod_check_selected();
+
+        let windows_after = srv.windows();
+        let panes_after = panes_in(&srv);
+        let names = srv.window_names();
+        drop(srv);
+
+        assert_eq!(
+            windows_after, windows_before,
+            "`ckan` a secas no puede abrir ventanas: {:?}",
+            names
+        );
+        assert_eq!(
+            panes_after, panes_before,
+            "ni panes: {:?}",
+            names
         );
     }
 

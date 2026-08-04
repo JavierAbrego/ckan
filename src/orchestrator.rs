@@ -50,6 +50,41 @@ use std::path::Path;
 /// hay que cambiar.
 const CLAUDE_CMD: &str = "claude";
 
+/// EL SUFIJO QUE DISTINGUE LA VENTANA DE DESPLIEGUE de las otras dos.
+///
+/// Las tres ventanas del modo Jira —arranque (`s`), despliegue (`p`) y
+/// comprobacion de produccion (`v`)— pueden estar abiertas A LA VEZ sobre LA
+/// MISMA story. Con el titulo pelado (`IK-4`) las tres se llamarian igual en la
+/// barra de estado de tmux y el usuario no sabria a cual ir; el sufijo es lo que
+/// las separa.
+///
+/// Es CORTO a proposito. El nombre de ventana se recorta a pocas columnas y la
+/// clave es lo que tiene que sobrevivir al recorte, asi que el sufijo no puede
+/// gastar mas de lo imprescindible para nombrar el uso.
+const DEPLOY_WINDOW_SUFFIX: &str = "-deploy";
+
+/// EL SUFIJO DE LA VENTANA DE COMPROBACION DE PRODUCCION. Mismo motivo y misma
+/// medida que `DEPLOY_WINDOW_SUFFIX`, y distinto de el: son ventanas distintas
+/// sobre la misma story.
+const PROD_WINDOW_SUFFIX: &str = "-prod";
+
+/// EL NOMBRE DE LA VENTANA DE UNA STORY: SU CLAVE, y nada mas.
+///
+/// No el summary, y esta MEDIDO con los datos reales del usuario: sus summaries
+/// pasan de 100 caracteres ("Un corte de red deja al worker vivo pero sordo para
+/// siempre: SIGPIPE se intercepta sin recuperar y el watchdog solo informa") y el
+/// nombre de ventana se recorta a pocas columnas en la barra de estado de tmux.
+/// *Un texto que no se renderiza no existe*: un nombre hecho con el summary
+/// llegaria al usuario cortado por la mitad de la primera palabra. La clave
+/// identifica de un vistazo y cabe siempre.
+///
+/// `suffix` es para que dos ventanas de la misma story no compartan nombre. Vacio
+/// en el arranque, que es la ventana donde se trabaja; los otros dos usos llevan
+/// el suyo.
+fn window_title(key: &str, suffix: &str) -> String {
+    format!("{}{}", key, suffix)
+}
+
 /// Donde caen las imagenes DENTRO del worktree.
 ///
 /// Dentro y no en un directorio de estado externo: el worktree es el contexto de
@@ -304,7 +339,7 @@ impl std::fmt::Display for StartError {
                 branch,
             } => write!(
                 f,
-                "could not open the tmux pane. The worktree {} and the branch {} were removed and Jira was not touched, so nothing is left behind. Check that tmux can split this window and try again.",
+                "could not open the tmux window. The worktree {} and the branch {} were removed and Jira was not touched, so nothing is left behind. Check that tmux can open a window and try again.",
                 worktree_path, branch
             ),
             StartError::PaneKeptExisting {
@@ -312,7 +347,7 @@ impl std::fmt::Display for StartError {
                 branch,
             } => write!(
                 f,
-                "could not open the tmux pane. The worktree {} ({}) already existed and was kept as it was, and Jira was not touched. Check that tmux can split this window and try again.",
+                "could not open the tmux window. The worktree {} ({}) already existed and was kept as it was, and Jira was not touched. Check that tmux can open a window and try again.",
                 worktree_path, branch
             ),
             StartError::PaneAndCleanup {
@@ -321,7 +356,7 @@ impl std::fmt::Display for StartError {
                 cleanup,
             } => write!(
                 f,
-                "could not open the tmux pane, and the worktree {} could NOT be removed: {}. Jira was not touched. Remove it yourself with: git worktree remove --force {} && git branch -D {}",
+                "could not open the tmux window, and the worktree {} could NOT be removed: {}. Jira was not touched. Remove it yourself with: git worktree remove --force {} && git branch -D {}",
                 worktree_path, cleanup, worktree_path, branch
             ),
             StartError::Transition {
@@ -363,15 +398,22 @@ pub struct StoryRef<'a> {
     pub description_truncated: bool,
 }
 
-/// Arranca una story: worktree, pane y transicion, en ese orden.
+/// Arranca una story: worktree, ventana y transicion, en ese orden.
 ///
 /// `existing` es la asignacion que ya hubiera para esa story. Con ella, arrancar
 /// dos veces la misma story reutiliza el pane en vez de abrir otro.
+///
+/// `server` es EN QUE SERVIDOR de tmux y junto a que ventana se crea la ventana
+/// nueva, y produccion pasa `None`: servidor por defecto y sesion actual, que
+/// `$TMUX` resuelve. Existe para poder MEDIR la ventana contra un servidor de tmux
+/// desechable sin tocar la sesion del usuario; el porque de que haga falta la
+/// pareja entera esta en `tmux::new_window_on`.
 pub fn start(
     client: &JiraClient,
     repo: &Path,
     story: &StoryRef,
     existing: Option<&Assignment>,
+    server: Option<(&str, &str)>,
 ) -> Result<Started, StartError> {
     // 0. Si la story ya tenia un pane, ¿sigue vivo? Se pregunta ANTES de crear
     // nada porque la respuesta puede ser "no lo se", y esa no vale para decidir.
@@ -385,8 +427,15 @@ pub fn start(
     // Asi que no se adivina: se aborta sin haber tocado disco ni Jira, y el
     // usuario vuelve a pulsar `s` cuando tmux responda. Preguntar aqui arriba es
     // lo que hace que abortar no cueste nada.
+    //
+    // El servidor al que se pregunta es EL MISMO en el que se va a crear la
+    // ventana: preguntar por un pane de un servidor a OTRO da la respuesta de otro
+    // sitio, y con los ids de tmux (`%0`, `%1`) eso no seria un fallo evidente sino
+    // un `true` equivocado que reutilizaria un pane ajeno. Produccion pasa `None`
+    // en los dos, que es el servidor por defecto de siempre.
+    let sock = server.map(|(s, _)| s);
     let live_pane = match existing {
-        Some(a) => match tmux::pane_exists(&a.pane_id) {
+        Some(a) => match tmux::pane_exists_on(sock, &a.pane_id) {
             Some(alive) => alive.then(|| a.pane_id.clone()),
             None => return Err(StartError::PaneUnknown),
         },
@@ -408,12 +457,22 @@ pub fn start(
     // Tampoco puede abortar el arranque: lo que falle sale en el mensaje final.
     let description = write_description(&wt.path, story);
 
-    // 3. Pane. Si la story ya tenia uno vivo, se reutiliza: arrancar dos veces
-    // no puede dejar dos sesiones sobre el mismo worktree pisandose. La
+    // 3. La ventana. Si la story ya tenia un pane vivo, se reutiliza: arrancar dos
+    // veces no puede dejar dos sesiones sobre el mismo worktree pisandose. La
     // pregunta ya se resolvio en el paso 0.
+    //
+    // Lo que se guarda sigue siendo el `pane_id` —el de la ventana nueva— porque
+    // es por lo que indexa `Assignments` y por lo que pregunta `pane_exists_on`.
     let (pane_id, reused_pane) = match live_pane {
         Some(id) => (id, true),
-        None => match open_pane(&path_str, story, &wt.branch, &attachments, &description) {
+        None => match open_pane(
+            server,
+            &path_str,
+            story,
+            &wt.branch,
+            &attachments,
+            &description,
+        ) {
             Some(id) => (id, false),
             None => return Err(undo_worktree(repo, &wt, &path_str)),
         },
@@ -441,7 +500,7 @@ pub fn start(
     // corta antes de llegar aqui.
     //
     // No se comprueba `pane_exists` antes de transicionar a proposito: entre el
-    // `split-window` y esa comprobacion pasan milisegundos y un rechazo humano
+    // `new-window` y esa comprobacion pasan milisegundos y un rechazo humano
     // tarda segundos, asi que cubriria el arranque fallido inmediato pero no
     // este caso, dando la ilusion de estar cubierto sin estarlo.
     if is_dev_state(story.status) {
@@ -474,7 +533,17 @@ pub fn start(
     }
 }
 
-/// Abre el pane con el contexto YA PUESTO en el `argv` de Claude.
+/// Abre LA VENTANA de la story, titulada con su CLAVE y con el contexto YA
+/// PUESTO en el `argv` de Claude.
+///
+/// Ventana propia y no un split de la del tablero: con 3 tareas por proyecto y 4
+/// proyectos, el tablero acababa compartiendo su ventana con hasta 12 panes y se
+/// quedaba sin sitio para lo que existe para ensenar. El porque entero, y por que
+/// la ventana no roba el foco, esta en `tmux::new_window`.
+///
+/// El titulo es la CLAVE PELADA, sin sufijo: esta es la ventana donde se trabaja
+/// la story, la que el usuario busca por su nombre. Las de `p` y `v` llevan el
+/// suyo para no llamarse igual que esta.
 ///
 /// Lo que se envia es DESCRIPTIVO: la clave, el summary y el worktree. No se
 /// lanza ningun bucle autonomo (`/manager` y similares): el arranque abre la
@@ -497,6 +566,7 @@ pub fn start(
 /// cuanto el usuario acepta la confianza. Ademas el arranque deja de costar
 /// segundos: no hay nada que esperar.
 fn open_pane(
+    server: Option<(&str, &str)>,
     cwd: &str,
     story: &StoryRef,
     branch: &str,
@@ -504,7 +574,8 @@ fn open_pane(
     description: &Description,
 ) -> Option<String> {
     let msg = context_msg(story, cwd, branch, attachments, description);
-    tmux::split_pane(cwd, CLAUDE_CMD, &[&msg])
+    let title = window_title(story.key, "");
+    tmux::new_window_on(server, &title, cwd, CLAUDE_CMD, &[&msg])
 }
 
 /// El texto que recibe la sesion recien abierta.
@@ -2576,11 +2647,11 @@ pub fn jenkins_skill_path() -> std::path::PathBuf {
 /// fabrica un test flaky. Quien la resuelve del entorno es `jenkins_skill_path`,
 /// que llama `app.rs` una vez.
 ///
-/// `server` es EN QUE SERVIDOR de tmux y en que ventana se parte, y produccion pasa
-/// `None` — que es el comportamiento de T09 tal cual: el pane sale al lado del
-/// tablero, y `$TMUX` resuelve cual es esa ventana. Existe para poder MEDIR el
-/// split contra un servidor de tmux desechable sin tocar la sesion del usuario; el
-/// porque de que haga falta la pareja entera esta en `tmux::split_pane_on`.
+/// `server` es EN QUE SERVIDOR de tmux y junto a que ventana se crea la ventana
+/// nueva, y produccion pasa `None`: servidor por defecto y sesion actual, que
+/// `$TMUX` resuelve. Existe para poder MEDIR la ventana contra un servidor de tmux
+/// desechable sin tocar la sesion del usuario; el porque de que haga falta la
+/// pareja entera esta en `tmux::new_window_on`.
 pub fn prepare_deploy(
     state: &crate::store::StateDir,
     story: &DeployRef,
@@ -2604,15 +2675,19 @@ pub fn prepare_deploy(
         });
     };
 
-    // 3. El pane. Si ya habia uno vivo se reutiliza: `p` dos veces no puede dejar
-    // dos sesiones de despliegue sobre la misma story. Un `None` de `pane_exists`
-    // es "no lo se", y ahi NO se reutiliza — abrir uno nuevo es lo recuperable
-    // (queda un pane de mas), mientras que darlo por vivo dejaria al usuario
-    // mirando un pane que quiza no esta y creyendo que su despliegue esta listo.
-    // El servidor al que se le pregunta es EL MISMO en el que se parte: preguntar
+    // 3. La ventana. Si ya habia un pane vivo se reutiliza: `p` dos veces no puede
+    // dejar dos sesiones de despliegue sobre la misma story, ni dos ventanas con el
+    // mismo nombre. Un `None` de `pane_exists` es "no lo se", y ahi NO se reutiliza
+    // — abrir una nueva es lo recuperable (queda una ventana de mas), mientras que
+    // darla por viva dejaria al usuario creyendo que su despliegue esta listo.
+    // El servidor al que se le pregunta es EL MISMO en el que se crea: preguntar
     // por un pane de un servidor a OTRO da la respuesta de otro sitio, y con los
     // ids de tmux (`%0`, `%1`) eso no seria un fallo evidente sino un `true`
     // equivocado que reutilizaria un pane ajeno.
+    //
+    // Lo que se compara y se guarda sigue siendo el `pane_id` —el de la ventana— y
+    // no su nombre: es por lo que indexa `PaneRegistry` y por lo que pregunta
+    // `pane_exists_on`. El nombre es para el usuario, no para el registro.
     let sock = server.map(|(s, _)| s);
     if let Some(id) = existing {
         if tmux::pane_exists_on(sock, id) == Some(true) {
@@ -2624,7 +2699,10 @@ pub fn prepare_deploy(
     }
     let cwd = story.repo.to_string_lossy().into_owned();
     let msg = deploy_context_msg(&prompt_path);
-    let Some(pane_id) = tmux::split_pane_on(server, &cwd, CLAUDE_CMD, &[&msg]) else {
+    // El titulo lleva SUFIJO: esta ventana convive con la del arranque y con la de
+    // produccion sobre la misma story, y sin el las tres se llamarian igual.
+    let title = window_title(story.key, DEPLOY_WINDOW_SUFFIX);
+    let Some(pane_id) = tmux::new_window_on(server, &title, &cwd, CLAUDE_CMD, &[&msg]) else {
         return Err(DeployError::NoPane {
             path: prompt_path.display().to_string(),
         });
@@ -2888,10 +2966,11 @@ pub fn check_production(
         });
     };
 
-    // 3. El pane. `Some(true)` reutiliza, `Some(false)` abre nuevo y `None` —"no lo
-    // se"— ABRE NUEVO, que es lo recuperable: queda un pane de mas, contra dar por
-    // viva una sesion que no esta. El servidor al que se pregunta es EL MISMO en el
-    // que se parte, por lo que dice `prepare_deploy`.
+    // 3. La ventana. `Some(true)` reutiliza, `Some(false)` abre nueva y `None` —"no
+    // lo se"— ABRE NUEVA, que es lo recuperable: queda una ventana de mas, contra
+    // dar por viva una sesion que no esta. El servidor al que se pregunta es EL
+    // MISMO en el que se crea, por lo que dice `prepare_deploy` — y lo que se
+    // compara y se guarda sigue siendo el `pane_id`, no el nombre de la ventana.
     let sock = server.map(|(s, _)| s);
     if let Some(id) = existing {
         if tmux::pane_exists_on(sock, id) == Some(true) {
@@ -2903,7 +2982,12 @@ pub fn check_production(
     }
     let cwd = story.repo.to_string_lossy().into_owned();
     let msg = deploy_context_msg(&prompt_path);
-    let Some(pane_id) = tmux::split_pane_on(server, &cwd, CLAUDE_CMD, &[&msg]) else {
+    // Sufijo PROPIO, distinto del del despliegue: las dos ventanas pueden estar
+    // abiertas a la vez sobre la misma story, y son sesiones muy distintas —una
+    // despliega, la otra solo mira produccion—. Compartir nombre haria que el
+    // usuario acabara en la equivocada.
+    let title = window_title(story.key, PROD_WINDOW_SUFFIX);
+    let Some(pane_id) = tmux::new_window_on(server, &title, &cwd, CLAUDE_CMD, &[&msg]) else {
         return Err(ProdCheckError::NoPane {
             path: prompt_path.display().to_string(),
         });
@@ -3038,7 +3122,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_summary_that_looks_like_shell_code_travels_as_plain_text() {
-        // El contexto viaja en el `argv` de `claude`, y `split_pane` lo pasa como
+        // El contexto viaja en el `argv` de `claude`, y `new_window_on` lo pasa como
         // un argumento suelto justo para que tmux lo entregue sin `sh -c` por
         // medio. Este test guarda el lado que le toca a este modulo: el mensaje
         // sale ENTERO y en UNA linea, sin trocear ni escapar nada por su cuenta.
@@ -5713,7 +5797,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&repo).expect("el repo de mentira");
         let state = crate::store::StateDir::at(scratch.join("state"));
         let story = a_deploy(Some("https://github.com/me/repo/pull/42"), &repo);
-        let server = (srv.socket.as_str(), srv.window.as_str());
+        let server = srv.target();
 
         // POBLACION 1: el pane se CREA.
         let first = prepare_deploy(&state, &story, &bin, None, Some(server));
@@ -5786,8 +5870,8 @@ pub(crate) mod tests {
         // solo se compara en Rust, asi que sobre un servidor vivo la respuesta es
         // siempre `Some(_)`: eso es la poblacion de al lado.
         //
-        // Ese mismo socket inalcanzable hace fallar tambien al `split-window`
-        // —`pane_exists_on` y `split_pane_on` comparten el parametro `server`—, asi
+        // Ese mismo socket inalcanzable hace fallar tambien al `new-window`
+        // —`pane_exists_on` y `new_window_on` comparten el parametro `server`—, asi
         // que por aqui NO se puede llegar a ver el pane nuevo: la preparacion acaba
         // en `NoPane`. Y eso es EXACTAMENTE lo que hace medible el invariante, que
         // es una afirmacion sobre lo que NO se hace:
@@ -5969,10 +6053,11 @@ pub(crate) mod tests {
         let story = a_deploy(Some("https://github.com/me/repo/pull/42"), &repo);
 
         // EL DESTINO ES UN SERVIDOR QUE NO EXISTE, a proposito: este test mide las
-        // dos primeras puertas —la skill y el fichero— y no el split. Lo que NO se
-        // puede hacer es dejarlo en `None`: sin socket ni `-t`, un `split-window`
-        // desde un proceso SIN `$TMUX` cae en la ventana activa del servidor POR
-        // DEFECTO, que es la del usuario. MEDIDO: partio la suya en dos.
+        // dos primeras puertas —la skill y el fichero— y no la ventana. Lo que NO
+        // se puede hacer es dejarlo en `None`: sin socket ni `-t`, un `new-window`
+        // desde un proceso SIN `$TMUX` cae en la sesion activa del servidor POR
+        // DEFECTO, que es la del usuario. MEDIDO con el split que habia antes:
+        // partio la suya en dos, y con `new-window` le dejaria una ventana suelta.
         //
         // Con un socket inventado tmux arranca un servidor vacio, no encuentra la
         // ventana `%0` y falla, asi que el camino sale por `NoPane` — que es lo que
@@ -6670,7 +6755,7 @@ pub(crate) mod tests {
             branch: "feat/project-1234",
             repo: &repo,
         };
-        let server = (srv.socket.as_str(), srv.window.as_str());
+        let server = srv.target();
         let before = srv.panes();
 
         let out = check_production(&state, &story, &bin, None, Some(server));
@@ -6722,7 +6807,7 @@ pub(crate) mod tests {
             branch: "feat/project-1234",
             repo: &repo,
         };
-        let server = (srv.socket.as_str(), srv.window.as_str());
+        let server = srv.target();
         let before = srv.panes();
 
         let first = check_production(&state, &story, &bin, None, Some(server));

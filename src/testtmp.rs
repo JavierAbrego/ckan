@@ -154,20 +154,33 @@ pub fn read_uninterrupted(sock: &mut impl std::io::Read, buf: &mut [u8]) -> usiz
     }
 }
 
-/// Un servidor de tmux PROPIO Y DESECHABLE, con una ventana en la que partir.
+/// Un servidor de tmux PROPIO Y DESECHABLE, con una sesion en la que crear
+/// ventanas.
 ///
 /// # POR QUE UN SERVIDOR PROPIO (`-L`) Y NO UNA SESION MAS
 ///
-/// Porque lo que se mide con el es un `split-window` DE VERDAD, y un split sin
-/// `-t` desde un proceso sin `$TMUX` cae en la ventana ACTIVA DEL SERVIDOR POR
+/// Porque lo que se mide con el es un `new-window` DE VERDAD, y un `new-window`
+/// sin `-t` desde un proceso sin `$TMUX` cae en la SESION ACTIVA DEL SERVIDOR POR
 /// DEFECTO — que es la del usuario. MEDIDO con dos sesiones en un servidor de
-/// prueba: el pane fue a parar a la ultima creada, no a la que el test acababa
-/// de preparar. Con socket propio no hay nada del usuario que partir, y ademas
-/// el test puede contar los panes sin que las sesiones de trabajo entren en la
-/// cuenta.
+/// prueba: la ventana fue a parar a la ultima creada, no a la que el test acababa
+/// de preparar. Con socket propio no hay nada del usuario que tocar, y ademas el
+/// test puede contar panes y ventanas sin que las sesiones de trabajo entren en
+/// la cuenta.
 ///
-/// Lleva su nombre de socket, LA RUTA EXACTA de ese socket y la ventana en la
-/// que partir.
+/// Lleva su nombre de socket, LA RUTA EXACTA de ese socket y la SESION en la que
+/// crear ventanas.
+///
+/// # EL DESTINO ES UNA SESION, Y ESO ESTA MEDIDO
+///
+/// El campo `window` de antes guardaba un `pane_id` (`%0`) porque
+/// `split-window -t %0` lo acepta. `new-window` NO: contesta literalmente
+/// `can't specify pane here`, y con una ventana (`w:0` o `@0`) contesta
+/// `create window failed: index 0 in use`, porque para `new-window` un destino
+/// con indice significa "crea LA VENTANA EN ESE INDICE". El unico destino que
+/// significa "crea una ventana en este sitio" es LA SESION, y ademas **con los
+/// dos puntos** (`w:`): el nombre pelado es ambiguo y tmux lo resuelve primero
+/// como ventana. Por eso el campo que viaja al producto es `session` y ya trae
+/// los dos puntos puestos.
 ///
 /// La ruta se guarda AL CREARLO y se la pregunta al propio tmux
 /// (`#{socket_path}`) en vez de componerse a mano con el uid: componer una ruta
@@ -194,15 +207,105 @@ pub fn read_uninterrupted(sock: &mut impl std::io::Read, buf: &mut [u8]) -> usiz
 pub struct DisposableServer {
     pub socket: String,
     socket_path: PathBuf,
-    pub window: String,
+    /// LA SESION en la que el producto crea sus ventanas, EN SU FORMA
+    /// INEQUIVOCA — con los dos puntos finales (`w:`).
+    ///
+    /// Los dos puntos NO son un adorno, y esto esta MEDIDO. Un `-t w` pelado es
+    /// AMBIGUO: tmux lo resuelve primero como VENTANA llamada `w`, y como la
+    /// ventana 0 de la sesion se llama asi por defecto en cuanto alguien la
+    /// renombra, `new-window -t w` contesta `create window failed: index 0 in
+    /// use` — o sea que ckan no abriria nada y el usuario veria "could not open
+    /// the tmux window" sin ninguna causa visible. Con `w:` tmux sabe que se le
+    /// habla de la SESION y crea la ventana en el primer indice libre.
+    ///
+    /// Se guarda ya con los dos puntos en vez de pegarselos en cada uso porque
+    /// *cerrar la raiz es mejor que documentar la trampa*: asi el unico valor que
+    /// existe es el bueno y nadie puede componer el ambiguo por descuido.
+    pub session: String,
 }
 
 impl DisposableServer {
     /// Cuantos panes tiene AHORA MISMO, preguntandole a el y no al servidor por
     /// defecto: contar en el de al lado daria los panes del usuario.
     pub fn panes(&self) -> usize {
+        self.count(&["list-panes", "-a", "-F", "#{pane_id}"])
+    }
+
+    /// Cuantas VENTANAS tiene ahora mismo.
+    pub fn windows(&self) -> usize {
+        self.count(&["list-windows", "-a", "-F", "#{window_id}"])
+    }
+
+    /// Cuantos panes tiene LA PRIMERA VENTANA de la sesion — la del tablero.
+    ///
+    /// ES ESTA Y NO `panes()` la cuenta que distingue una ventana nueva de un
+    /// split, y la confusion entre las dos ya me costo un rojo: `panes()` cuenta
+    /// TODO el servidor (`list-panes -a`), asi que sube igual con un split que con
+    /// una ventana nueva —las dos anaden un pane— y no separa las poblaciones.
+    ///
+    /// Lo que el usuario pidio es que SU ventana no se parta, y eso solo se mide
+    /// contando los panes DE ESA ventana: con `split-window` sube a 2, con
+    /// `new-window` se queda en 1.
+    pub fn panes_in_the_first_window(&self) -> usize {
+        // `session` ya trae los dos puntos, asi que aqui solo va el indice.
+        let target = format!("{}0", self.session);
+        self.count(&["list-panes", "-t", &target, "-F", "#{pane_id}"])
+    }
+
+    /// Los NOMBRES de las ventanas, en el orden en que tmux las lista.
+    ///
+    /// Los nombres y no solo la cuenta porque el criterio del usuario es poder
+    /// IDENTIFICAR la ventana de una story de un vistazo, y eso solo se mide
+    /// leyendo como se llama.
+    pub fn window_names(&self) -> Vec<String> {
         std::process::Command::new("tmux")
-            .args(["-L", &self.socket, "list-panes", "-a", "-F", "#{pane_id}"])
+            .args(["-L", &self.socket, "list-windows", "-a", "-F", "#{window_name}"])
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// EL INDICE DE LA VENTANA ACTIVA de la sesion del test.
+    ///
+    /// Es como se mide que el foco NO salta: se lee antes y despues de la accion y
+    /// tiene que ser el mismo. Se le pregunta a la SESION del test (`-t`), no al
+    /// servidor a secas, porque sin destino la respuesta seria la de otra sesion.
+    pub fn active_window(&self) -> Option<String> {
+        let out = std::process::Command::new("tmux")
+            .args([
+                "-L",
+                &self.socket,
+                "display-message",
+                "-t",
+                &self.session,
+                "-p",
+                "#{window_index}",
+            ])
+            .output()
+            .ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            return None;
+        }
+        Some(s)
+    }
+
+    /// El destino que viaja al producto: socket y SESION.
+    pub fn target(&self) -> (&str, &str) {
+        (&self.socket, &self.session)
+    }
+
+    fn count(&self, args: &[&str]) -> usize {
+        std::process::Command::new("tmux")
+            .args(["-L", &self.socket])
+            .args(args)
             .output()
             .ok()
             .map(|o| {
@@ -228,15 +331,20 @@ impl Drop for DisposableServer {
     }
 }
 
-/// Un servidor de tmux PROPIO Y DESECHABLE, con una ventana en la que partir.
+/// Un servidor de tmux PROPIO Y DESECHABLE, con una sesion en la que crear
+/// ventanas.
 ///
 /// `None` si no hay tmux utilizable: el test que lo pide se salta entero en vez
 /// de fallar por el entorno.
 pub fn disposable_tmux_server(name: &str) -> Option<DisposableServer> {
     use std::process::Command;
     let socket = format!("ckan-t15-{}-{}", name, std::process::id());
+    // El nombre PELADO para crearla, y el que se guarda lleva los dos puntos: ver
+    // `DisposableServer::session`.
+    let name_of_session = "w";
+    let session = format!("{}:", name_of_session);
     let ok = Command::new("tmux")
-        .args(["-L", &socket, "-f", "/dev/null", "new-session", "-d", "-s", "w"])
+        .args(["-L", &socket, "-f", "/dev/null", "new-session", "-d", "-s", name_of_session])
         .args(["-x", "80", "-y", "24"])
         .output()
         .ok()?;
@@ -250,12 +358,15 @@ pub fn disposable_tmux_server(name: &str) -> Option<DisposableServer> {
         .output()
         .ok()?;
     let socket_path = PathBuf::from(String::from_utf8_lossy(&path.stdout).trim().to_string());
+    // La sesion tiene que haber nacido CON SU PANE. Es la linea base de todas las
+    // cuentas del test —el tablero, en la vida real— y sin ella un "los panes no
+    // subieron" no distinguiria una ventana nueva de un servidor a medio arrancar.
     let out = Command::new("tmux")
-        .args(["-L", &socket, "list-panes", "-t", "w", "-F", "#{pane_id}"])
+        .args(["-L", &socket, "list-panes", "-t", &session, "-F", "#{pane_id}"])
         .output()
         .ok()?;
-    let window = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if window.is_empty() || socket_path.as_os_str().is_empty() {
+    let base_pane = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if base_pane.is_empty() || socket_path.as_os_str().is_empty() {
         let _ = Command::new("tmux")
             .args(["-L", &socket, "kill-server"])
             .output();
@@ -264,7 +375,7 @@ pub fn disposable_tmux_server(name: &str) -> Option<DisposableServer> {
     Some(DisposableServer {
         socket,
         socket_path,
-        window,
+        session,
     })
 }
 
@@ -521,5 +632,65 @@ mod tests {
         // sonda de control son lo que dicen ser ANTES de fiarse de ella.
         assert!(is_alive(std::process::id()), "our own pid has to read alive");
         assert!(!is_alive(a_dead_pid()), "the dead fixture has to read dead");
+    }
+
+    #[test]
+    fn the_session_target_is_unambiguous_even_when_a_window_shares_its_name() {
+        // EL DESTINO DE `new-window` TIENE QUE SER INEQUIVOCO, y esto se descubrio
+        // MIDIENDO, no leyendo: `-t w` a secas lo resuelve tmux primero como
+        // VENTANA llamada `w`, y entonces contesta `create window failed: index 0
+        // in use` — ckan no abre nada y el usuario lee "could not open the tmux
+        // window" sin causa visible.
+        //
+        // El caso no es rebuscado: la ventana 0 se llama como su sesion en cuanto
+        // alguien la renombra, que es justo lo que ESTA tarea hace con las suyas.
+        //
+        // SONDA DE CONTROL: se mide la forma ambigua Y la buena sobre el MISMO
+        // servidor. Sin la ambigua, un `new-window` que funcionara siempre pasaria
+        // este test sin atar nada.
+        let Some(srv) = disposable_tmux_server("target-ambiguo") else {
+            return;
+        };
+        // Se fabrica la colision: la ventana 0 pasa a llamarse como la sesion.
+        let renamed = std::process::Command::new("tmux")
+            .args(["-L", &srv.socket, "rename-window", "-t", &format!("{}0", srv.session), "w"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !renamed {
+            return;
+        }
+
+        let open = |target: &str| {
+            std::process::Command::new("tmux")
+                .args(["-L", &srv.socket, "new-window", "-d", "-t", target])
+                .args(["-n", "IK-4", "-c", "/tmp", "-P", "-F", "#{pane_id}", "sleep", "60"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+
+        // LA FORMA AMBIGUA, que es la que habia: falla con la colision puesta.
+        let ambiguous = open("w");
+        // LA QUE EL FIXTURE ENTREGA (`w:`): tiene que funcionar igualmente.
+        let unambiguous = open(&srv.session);
+        let names = srv.window_names();
+        drop(srv);
+
+        assert!(
+            !ambiguous,
+            "sonda: `-t w` TIENE que fallar con una ventana llamada igual; si \
+             empezara a funcionar, este test dejaria de proteger nada"
+        );
+        assert!(
+            unambiguous,
+            "el destino que el fixture entrega tiene que abrir la ventana: {:?}",
+            names
+        );
+        assert!(
+            names.iter().any(|n| n == "IK-4"),
+            "y la ventana abierta es la nuestra: {:?}",
+            names
+        );
     }
 }

@@ -364,70 +364,102 @@ pub fn send_text(pane_id: &str, text: &str) {
 /// esperando y nadie compite por las pulsaciones. NO sirve para darle el
 /// contexto inicial a una sesion recien creada — ahi Claude puede estar en el
 /// dialogo de confianza, que se traga el texto y contesta al Enter; eso va en el
-/// `argv` (ver `split_pane`).
+/// `argv` (ver `new_window_on`).
 pub fn send_line(pane_id: &str, text: &str) {
     let _ = tmux(&["send-keys", "-t", pane_id, "-l", text]);
     let _ = tmux(&["send-keys", "-t", pane_id, "Enter"]);
 }
 
-/// Abre un pane nuevo en la ventana ACTUAL, con `cwd` como directorio de
-/// trabajo, y devuelve su `pane_id`.
+/// Abre una VENTANA NUEVA titulada `title`, con `cwd` como directorio de
+/// trabajo, y devuelve el `pane_id` de su unico pane.
 ///
-/// `-P -F '#{pane_id}'` no es un adorno: sin pedirle a tmux que imprima el id
-/// del pane que acaba de crear habria que adivinar cual es de la lista, y eso es
-/// una carrera — otro pane creado en el mismo instante (o el propio Claude aun
-/// sin escribir su titulo) daria el id equivocado, y el registro story<->pane
+/// # POR QUE VENTANA NUEVA Y NO UN SPLIT DE LA ACTUAL
+///
+/// Porque el valor del tablero de Jira es poder ver EN UNA VENTANA que esta
+/// haciendo cada tarea, y `split-window` parte justamente esa. Con el tope de 3
+/// tareas por proyecto y 4 proyectos configurados, el tablero podia acabar
+/// compartiendo su ventana con hasta 12 panes: la TUI se queda sin sitio y deja
+/// de cumplir su premisa. La sesion de trabajo se mira ENTERA, en su ventana; el
+/// tablero se mira ENTERO, en la suya.
+///
+/// # `-d`: EL FOCO NO SALTA
+///
+/// La regla de la casa es que si una accion mueve algo el foco la sigue, y aqui
+/// es AL REVES a proposito: lo que se mueve es una ventana nueva, y el usuario se
+/// queda mirando el tablero. Arrancar tres stories seguidas con salto de foco
+/// haria perder el tablero tres veces. Para ir a la sesion ya esta la tecla de
+/// siempre.
+///
+/// # `-n <title>`: EL TITULO ES LA CLAVE, NO EL SUMMARY
+///
+/// El nombre de ventana se recorta a pocas columnas en la barra de estado de
+/// tmux, y los summaries reales del usuario pasan de 100 caracteres, asi que un
+/// nombre hecho con el summary NO SE RENDERIZA: *un texto que no se renderiza no
+/// existe*. La clave (`IK-4`) identifica de un vistazo y cabe siempre. Quien
+/// compone el titulo es quien sabe para que es la ventana — el arranque, el
+/// despliegue y la comprobacion de produccion abren TRES ventanas sobre la MISMA
+/// story, y sin sufijo se llamarian igual.
+///
+/// `-P -F '#{pane_id}'` no es un adorno: sin pedirle a tmux que imprima el id del
+/// pane que acaba de crear habria que adivinar cual es de la lista, y eso es una
+/// carrera — otro pane creado en el mismo instante (o el propio Claude aun sin
+/// escribir su titulo) daria el id equivocado, y el registro story<->pane
 /// apuntaria a la sesion de otro.
 ///
-/// `-d` es OBLIGATORIO y esta MEDIDO: sin el, tmux deja el foco en el pane
-/// nuevo. Se creia lo contrario (que `split-window` no movia el foco) y al
-/// ejecutarlo resulto ser falso — el tablero desaparecia de la vista justo
-/// cuando el usuario tiene que comprobar que la tarjeta se ha movido. El foco se
-/// queda donde estaba; para saltar al pane ya existe la tecla de siempre.
-///
-/// Split en la ventana actual y no ventana nueva: el sentido de ckan es ver a
-/// Claude trabajando AL LADO del tablero; una ventana nueva esconderia el pane.
+/// LO QUE SE DEVUELVE SIGUE SIENDO UN `pane_id`, y eso es deliberado: `Assignments`
+/// y `PaneRegistry` indexan por pane, y `pane_exists_on` pregunta por pane. Con
+/// `#{pane_id}` la ventana nueva se registra EXACTAMENTE con la misma forma que el
+/// split de antes, asi que reutilizar, podar y las marcas de disco siguen igual.
 ///
 /// `args` son los argumentos del propio `cmd`, y viajan en su `argv`. Que sean
 /// una lista y no un string pegado es lo que hace segura la llamada: tmux
-/// documenta que `split-window` con el comando en VARIOS argumentos lo ejecuta
-/// DIRECTAMENTE, sin `sh -c`, y esta MEDIDO — un argumento con `$(id)`,
-/// backticks, comillas, acentos y emoji llega al proceso byte a byte, sin que el
-/// shell lo toque. Con el comando en un solo argumento tmux si mete `sh -c` por
-/// medio y ese mismo texto se ejecutaria.
+/// documenta que el comando en VARIOS argumentos se ejecuta DIRECTAMENTE, sin
+/// `sh -c`, y esta MEDIDO — un argumento con `$(id)`, backticks, comillas,
+/// acentos y emoji llega al proceso byte a byte, sin que el shell lo toque. Con
+/// el comando en un solo argumento tmux si mete `sh -c` por medio y ese mismo
+/// texto se ejecutaria.
 ///
 /// Por aqui va el contexto inicial de la sesion, y no por `send_line`: al
 /// arrancar, Claude puede estar en su dialogo de confianza ("Is this a project
 /// you trust?"), que se come el texto entero y responde al Enter. En el `argv`
 /// no hay carrera que ganar — el proceso nace con el mensaje puesto.
-pub fn split_pane(cwd: &str, cmd: &str, args: &[&str]) -> Option<String> {
-    split_pane_on(None, cwd, cmd, args)
-}
-
-/// Igual que `split_pane`, pero pudiendo decir EN QUE SERVIDOR de tmux (`-L`) y en
-/// que ventana (`-t`) se parte.
+/// # `server`: POR QUE EXISTE EL PARAMETRO, Y POR QUE PRODUCCION PASA `None`
 ///
-/// # POR QUE EXISTE EL PARAMETRO, Y POR QUE PRODUCCION PASA `None`
+/// Produccion pasa `None`: servidor por defecto y sesion actual, que `$TMUX`
+/// resuelve sin ambiguedad — la ventana nueva sale en la sesion donde corre el
+/// tablero, que es donde el usuario la va a buscar.
 ///
-/// Produccion pasa `None` y se comporta EXACTAMENTE igual que antes: servidor por
-/// defecto y ventana actual, o sea al lado del tablero, que es lo que T09 hace
-/// desde siempre y lo que `$TMUX` resuelve sin ambiguedad. El camino no cambia ni
-/// un argumento.
-///
-/// Lo que el parametro compra es poder MEDIR un split DE VERDAD sin tocar las
-/// sesiones del usuario, y hace falta LA PAREJA ENTERA —socket y ventana— porque
-/// el socket es lo unico que elige SERVIDOR. MEDIDO al intentarlo solo con la
-/// ventana: el `-t %0` de un servidor desechable resolvia en el servidor POR
-/// DEFECTO, donde ese id tambien existe, y el pane acabo en la sesion del usuario.
-/// Un test que corre fuera de tmux tampoco tiene `$TMUX`, asi que sin `-t` la
-/// ventana elegida es la ultima activa del servidor por defecto — otra vez la del
+/// Lo que el parametro compra es poder MEDIR la ventana DE VERDAD sin tocar las
+/// sesiones del usuario, y hace falta LA PAREJA ENTERA —socket y destino— porque
+/// el socket es lo unico que elige SERVIDOR. MEDIDO con el split que habia antes:
+/// el `-t %0` de un servidor desechable resolvia en el servidor POR DEFECTO,
+/// donde ese id tambien existe, y el pane acabo en la sesion del usuario. Un test
+/// que corre fuera de tmux tampoco tiene `$TMUX`, asi que sin `-t` la sesion
+/// elegida es la ultima activa del servidor por defecto — otra vez la del
 /// usuario.
 ///
 /// La alternativa era fijar `$TMUX` o `TMUX_TMPDIR` desde el test, y las dos son
 /// variables DEL PROCESO: cambiarlas condiciona a los demas tests, que corren en
 /// paralelo, que es como se fabrica un test flaky.
-pub fn split_pane_on(
+///
+/// EL DESTINO TIENE QUE SER UNA SESION, Y EN SU FORMA INEQUIVOCA (`w:`, con los
+/// dos puntos). MEDIDO, y las tres formas fallan distinto:
+///
+/// - `-t %0` (un PANE, que es lo que valia para `split-window`) -> `can't specify
+///   pane here`;
+/// - `-t w:0` o `-t @0` (una VENTANA) -> `create window failed: index 0 in use`,
+///   porque para `new-window` un destino con indice significa "crea la ventana EN
+///   ESE INDICE";
+/// - `-t w` a secas -> AMBIGUO: tmux lo resuelve primero como ventana llamada
+///   `w`, asi que en cuanto una ventana se llama como su sesion vuelve a salir
+///   `index 0 in use`.
+///
+/// Quien compone ese destino es `testtmp::DisposableServer`, que ya lo guarda con
+/// los dos puntos. Produccion no pasa por aqui: con `None` no hay `-t` que
+/// resolver y la ventana sale en la sesion que dice `$TMUX`.
+pub fn new_window_on(
     server: Option<(&str, &str)>,
+    title: &str,
     cwd: &str,
     cmd: &str,
     args: &[&str],
@@ -435,10 +467,11 @@ pub fn split_pane_on(
     let mut argv = Vec::new();
     if let Some((sock, target)) = server {
         argv.extend_from_slice(&["-L", sock]);
-        argv.extend_from_slice(&["split-window", "-d", "-t", target]);
+        argv.extend_from_slice(&["new-window", "-d", "-t", target]);
     } else {
-        argv.extend_from_slice(&["split-window", "-d"]);
+        argv.extend_from_slice(&["new-window", "-d"]);
     }
+    argv.extend_from_slice(&["-n", title]);
     argv.extend_from_slice(&["-c", cwd, "-P", "-F", "#{pane_id}", cmd]);
     argv.extend_from_slice(args);
     let out = tmux(&argv)?;
@@ -499,14 +532,10 @@ pub fn list_pane_ids() -> Option<Vec<String>> {
 /// del comando en `false` es afirmar que el pane murio. Su consumidor decide con
 /// eso si REUTILIZA la sesion de una story o abre otra, y un `false` inventado
 /// pone dos sesiones de Claude sobre el mismo worktree pisandose los ficheros.
-pub fn pane_exists(pane_id: &str) -> Option<bool> {
-    pane_exists_on(None, pane_id)
-}
-
-/// Igual que `pane_exists`, pero pudiendo decir EN QUE SERVIDOR se pregunta.
+/// `server` dice EN QUE SERVIDOR se pregunta.
 ///
 /// Produccion pasa `None` —servidor por defecto, exactamente como antes— y existe
-/// por lo mismo que `split_pane_on`: preguntar por un pane del servidor desechable
+/// por lo mismo que `new_window_on`: preguntar por un pane del servidor desechable
 /// al servidor POR DEFECTO da la respuesta de otro sitio, y con los ids de tmux
 /// (`%0`, `%1`) eso no es un fallo evidente sino un `true` equivocado.
 pub fn pane_exists_on(server: Option<&str>, pane_id: &str) -> Option<bool> {
