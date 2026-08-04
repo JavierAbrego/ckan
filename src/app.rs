@@ -5810,6 +5810,13 @@ fn start_summary(key: &str, pane_id: &str, done: &orchestrator::Started) -> Stri
     if let Some(why) = &done.description.failed {
         msg.push_str(&format!(" · description not available to the session: {}", why));
     }
+    // El andamiaje de `/manager` tampoco aborta el arranque, asi que este es el
+    // UNICO sitio donde el usuario se entera de que la sesion abrio SIN plantear
+    // el trabajo. Callarlo le haria leer como despiste de Claude lo que fue un
+    // fichero que no se pudo escribir.
+    if let Some(why) = &done.manager.failed {
+        msg.push_str(&format!(" · session not started with /manager: {}", why));
+    }
     if !done.attachments.skipped.is_empty() {
         // El motivo de cada descarte, no un recuento: "2 skipped" no le dice al
         // usuario si fue por tamano, por tipo o por un fallo de red, que son
@@ -6073,6 +6080,10 @@ mod tests {
             // Sin descripcion por defecto: es el caso mas comun en Jira, y asi
             // los tests de T09d siguen midiendo exactamente lo que median.
             description: orchestrator::Description::default(),
+            // Andamiaje de `/manager` sin fallo: es lo normal, y asi el resumen
+            // de estos tests mide lo mismo que media antes de T18. El caso del
+            // fallo tiene su propio test.
+            manager: orchestrator::Manager::default(),
             moved_to: Some("In Progress".into()),
         }
     }
@@ -6172,6 +6183,37 @@ mod tests {
         let msg = start_summary("RM-9", "%42", &started(orchestrator::Attachments::default()));
         assert_eq!(
             msg,
+            "RM-9 started · worktree created · pane opened %42 · moved to In Progress"
+        );
+    }
+
+    #[test]
+    fn a_session_that_opened_without_the_manager_says_so() {
+        // El andamiaje de `/manager` no aborta el arranque —igual que los adjuntos
+        // y la descripcion— asi que este resumen es el UNICO sitio donde el usuario
+        // se entera de que la sesion abrio SIN plantear el trabajo. Callarlo le
+        // haria leer como despiste de Claude lo que fue un fichero que no se pudo
+        // escribir.
+        let mut done = started(orchestrator::Attachments::default());
+        done.manager = orchestrator::Manager {
+            paths: None,
+            failed: Some("could not write .ckan/style.md: No space left on device".into()),
+        };
+        let msg = start_summary("RM-9", "%42", &done);
+        assert!(msg.contains("not started with /manager"), "{}", msg);
+        assert!(msg.contains("No space left on device"), "{}", msg);
+        // Y LO QUE CKAN HIZO VA DELANTE: el aviso es texto de longitud libre y va
+        // detras, que es la regla de la casa para la barra de estado.
+        let hecho = msg.find("pane opened").expect("lo que ckan hizo tiene que estar");
+        let aviso = msg.find("not started with").expect("el aviso tiene que estar");
+        assert!(hecho < aviso, "{}", msg);
+
+        // SONDA DE CONTROL: sin fallo, el resumen NO gana ni una palabra. El caso
+        // normal es que el andamiaje se escriba bien, y anunciarlo cada vez seria
+        // ruido en la unica linea que el usuario lee.
+        let ok = started(orchestrator::Attachments::default());
+        assert_eq!(
+            start_summary("RM-9", "%42", &ok),
             "RM-9 started · worktree created · pane opened %42 · moved to In Progress"
         );
     }
@@ -21640,6 +21682,289 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             panes_after, panes_before,
             "ni panes: {:?}",
             names
+        );
+    }
+
+    // ---- T18: la sesion arranca con `/manager` sobre el goal de la story ----
+
+    /// EL WORKTREE que `ready_to_press_s` prepara para `RM-9`.
+    ///
+    /// Se compone igual que en `scratch_repo_with_worktree` —del que sale— y no se
+    /// devuelve desde ahi para no tocar a los cinco tests que ya lo llaman.
+    fn the_worktree_of(scratch: &crate::testtmp::Scratch, name: &str) -> std::path::PathBuf {
+        scratch.join(format!("{}-rm-9", name))
+    }
+
+    /// LO QUE EL PANE DE `RM-9` RECIBIO DE VERDAD, leido de tmux.
+    ///
+    /// Del `#{pane_start_command}` y no del `String` que compuso el producto: *un
+    /// test que llama a la ultima funcion de una cadena no mide la cadena*. Aqui
+    /// lo que se mide es que el mensaje llego al `argv` del pane que `s` abrio.
+    fn what_the_story_pane_got(srv: &DisposableServer) -> Option<String> {
+        srv.pane_start_commands()
+            .into_iter()
+            .find(|c| c.contains("RM-9"))
+    }
+
+    #[test]
+    fn pressing_s_sends_the_pane_a_manager_command_over_the_story_goal() {
+        // EL CLICK-PATH DEL PUNTO 4 DEL GOAL, POR LA TECLA Y CONTRA UN TMUX DE
+        // VERDAD: se pulsa `s` y se lee del `#{pane_start_command}` REAL lo que la
+        // sesion recibio. No de `context_msg`, que es la ultima funcion de la
+        // cadena: si alguien quitara la llamada de `open_pane`, un test que la
+        // llamara seguiria verde.
+        let Some(srv) = disposable_tmux_server("t18-manager") else {
+            return;
+        };
+        let (mut a, scratch) = ready_to_press_s("t18-manager", &srv);
+        let wt = the_worktree_of(&scratch, "t18-manager");
+
+        // SONDA DE CONTROL DEL PUNTO DE PARTIDA: ningun pane puede llevar ya el
+        // mensaje. Sin esto, encontrarlo despues no distingue "lo mando la tecla"
+        // de "ya estaba".
+        assert!(
+            what_the_story_pane_got(&srv).is_none(),
+            "sonda: ningun pane puede llevar ya el mensaje de RM-9"
+        );
+
+        let shown = press_s(&mut a);
+
+        let got = what_the_story_pane_got(&srv);
+        // LAS TRES RUTAS, comprobadas EN DISCO con `exists()`: mandar `/manager`
+        // apuntando a lo que no existe deja la sesion parada preguntando, que es
+        // el mismo daño que no mandarlo.
+        let goal_there = wt.join(".ckan/story.md").exists();
+        let style_there = wt.join(".ckan/style.md").exists();
+        let memory_there = wt.join(".ckan/memory").is_dir();
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        assert!(shown.is_some(), "`s` tiene que abrir la confirmacion: {}", status);
+        let Some(got) = got else {
+            panic!("el pane de RM-9 tiene que existir: {}", status);
+        };
+
+        // 1. EL MENSAJE EMPIEZA POR `/manager `. Se busca dentro del `argv` tal y
+        // como tmux lo escribe (`claude "<mensaje>"`), asi que lo que se exige es
+        // que el ARGUMENTO empiece por ahi, no la linea entera.
+        assert!(
+            got.contains("claude \"/manager "),
+            "el mensaje del pane tiene que EMPEZAR por `/manager `: {}",
+            got
+        );
+        // 2. Y LLEVA LAS TRES RUTAS, cada una con su argumento.
+        for esperado in [
+            "goal: .ckan/story.md",
+            "style: .ckan/style.md",
+            "memory: .ckan/memory/",
+        ] {
+            assert!(got.contains(esperado), "falta «{}» en: {}", esperado, got);
+        }
+        // 3. LAS TRES EXISTEN EN DISCO cuando el mensaje se manda.
+        assert!(goal_there, "el goal no esta en disco: {}", got);
+        assert!(style_there, "la guia de estilo no esta en disco: {}", got);
+        assert!(memory_there, "el directorio de memoria no esta en disco: {}", got);
+        // 4. Y SIGUE SIENDO UNA SOLA LINEA: un `\n` parte la instruccion y la
+        // sesion recibe la mitad.
+        assert!(!got.contains('\n'), "el mensaje se partio en dos: {:?}", got);
+    }
+
+    #[test]
+    fn pressing_s_writes_the_commit_instruction_into_the_goal_the_manager_reads() {
+        // EL SEGUNDO DEFECTO QUE T18 CIERRA, medido POR LA TECLA y LEIDO DEL
+        // FICHERO EN DISCO: ckan pide `done` y nunca decia como llegar en
+        // condiciones de publicar. `publish_story` exige el worktree limpio, asi
+        // que una sesion que no commitea llega al final y no se publica nada.
+        //
+        // La instruccion va en `.ckan/story.md`, que es lo que `/manager` LEE como
+        // goal: *un aviso vale donde el usuario ya esta mirando*, y aqui el usuario
+        // del goal es la sesion.
+        let Some(srv) = disposable_tmux_server("t18-commit") else {
+            return;
+        };
+        let (mut a, scratch) = ready_to_press_s("t18-commit", &srv);
+        let goal = the_worktree_of(&scratch, "t18-commit").join(".ckan/story.md");
+
+        // SONDA DE CONTROL: el fichero NO puede estar ya ahi.
+        assert!(!goal.exists(), "sonda: el goal no puede existir antes de pulsar `s`");
+
+        let shown = press_s(&mut a);
+
+        let on_disk = std::fs::read_to_string(&goal).unwrap_or_default();
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        assert!(shown.is_some(), "`s` tiene que abrir la confirmacion: {}", status);
+        assert!(
+            on_disk.contains("Commit on your branch"),
+            "el goal tiene que decirle a la sesion que commitee: {:?} · {}",
+            on_disk,
+            status
+        );
+        // Y CON SU RAZON. Una orden sin motivo es la que se salta, y el motivo es
+        // justo lo que el usuario descubrio usando el producto.
+        assert!(
+            on_disk.contains("Pull Request") && on_disk.contains("refuses to push"),
+            "falta la razon de por que hay que commitear: {:?}",
+            on_disk
+        );
+    }
+
+    #[test]
+    fn a_repo_with_its_own_style_guide_keeps_it_and_ckan_writes_none() {
+        // LA SONDA DE CONTROL DEL CRITERIO 4, y sin ella un test que pasa no
+        // distingue "eligio la del repo" de "siempre escribe la suya".
+        //
+        // Las DOS mitades se miden sobre el MISMO camino: con `.manager/STYLE.md`
+        // en el worktree, el mensaje apunta a ESA y `.ckan/style.md` NO SE ESCRIBE;
+        // el test de al lado mide el caso contrario, que es el que da la sonda.
+        let Some(srv) = disposable_tmux_server("t18-repostyle") else {
+            return;
+        };
+        let (mut a, scratch) = ready_to_press_s("t18-repostyle", &srv);
+        let wt = the_worktree_of(&scratch, "t18-repostyle");
+
+        // El repo trae la suya. Se escribe ANTES de pulsar, que es el orden real:
+        // la guia es del proyecto y ya estaba cuando ckan llego.
+        std::fs::create_dir_all(wt.join(".manager")).expect("el fixture tiene que existir");
+        std::fs::write(wt.join(".manager/STYLE.md"), "# Style del equipo\n")
+            .expect("el fixture tiene que existir");
+
+        let shown = press_s(&mut a);
+
+        let got = what_the_story_pane_got(&srv);
+        let ckan_style_there = wt.join(".ckan/style.md").exists();
+        let repo_style = std::fs::read_to_string(wt.join(".manager/STYLE.md")).unwrap_or_default();
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        assert!(shown.is_some(), "`s` tiene que abrir la confirmacion: {}", status);
+        let Some(got) = got else {
+            panic!("el pane de RM-9 tiene que existir: {}", status);
+        };
+        // 1. EL MENSAJE APUNTA A LA DEL REPO.
+        assert!(
+            got.contains("style: .manager/STYLE.md"),
+            "con guia propia, `style:` tiene que apuntar a la del repo: {}",
+            got
+        );
+        // 2. Y CKAN NO ESCRIBE LA SUYA. Esta es la mitad que un test que solo
+        // mirara el mensaje se dejaria: escribir un fichero que nadie lee sigue
+        // siendo ensuciar el worktree del usuario.
+        assert!(
+            !ckan_style_there,
+            "con guia propia, ckan NO puede escribir .ckan/style.md: {}",
+            got
+        );
+        // 3. NI LA PISA. Sustituir las convenciones del equipo por un texto
+        // generico seria cambiar un dato bueno por uno inventado.
+        assert_eq!(
+            repo_style, "# Style del equipo\n",
+            "la guia del repo tiene que quedar intacta"
+        );
+    }
+
+    #[test]
+    fn a_repo_without_a_style_guide_gets_one_written_by_ckan() {
+        // LA OTRA MITAD DE LA SONDA: sin `.manager/STYLE.md`, ckan SI escribe la
+        // suya — porque `/manager` exige `style:` y se para a preguntar si la ruta
+        // no existe, dejando la sesion muerta esperando.
+        //
+        // Y lo que escribe no inventa convenciones: manda imitar las que el repo ya
+        // usa. Un "usa 4 espacios" generico podria contradecir al proyecto entero.
+        let Some(srv) = disposable_tmux_server("t18-ckanstyle") else {
+            return;
+        };
+        let (mut a, scratch) = ready_to_press_s("t18-ckanstyle", &srv);
+        let wt = the_worktree_of(&scratch, "t18-ckanstyle");
+
+        // SONDA DE CONTROL DEL PUNTO DE PARTIDA: el repo NO trae guia.
+        assert!(
+            !wt.join(".manager/STYLE.md").exists(),
+            "sonda: este repo no puede traer guia propia"
+        );
+
+        let shown = press_s(&mut a);
+
+        let got = what_the_story_pane_got(&srv);
+        let written = std::fs::read_to_string(wt.join(".ckan/style.md")).unwrap_or_default();
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        assert!(shown.is_some(), "`s` tiene que abrir la confirmacion: {}", status);
+        let Some(got) = got else {
+            panic!("el pane de RM-9 tiene que existir: {}", status);
+        };
+        assert!(
+            got.contains("style: .ckan/style.md"),
+            "sin guia propia, `style:` tiene que apuntar a la que ckan escribe: {}",
+            got
+        );
+        assert!(
+            written.contains("conventions the"),
+            "la guia minima tiene que mandar imitar lo que el repo ya usa: {:?}",
+            written
+        );
+    }
+
+    #[test]
+    fn the_manager_scaffolding_never_reaches_the_pull_request() {
+        // `.ckan/` ENTERO ya estaba excluido de git antes de T18, y esta tarea mete
+        // DOS ficheros mas ahi dentro (el goal y la guia) y UN directorio (la
+        // memoria). *Cerrar un defecto en una poblacion obliga a mirar las
+        // hermanas*: lo que hay que comprobar es que la exclusion los cubre a los
+        // tres, porque son andamiaje de la sesion y no del proyecto.
+        //
+        // Se mide con `git status` DE VERDAD sobre el worktree que `s` dejo, que es
+        // lo unico que dice si algo acabaria en el commit.
+        let Some(srv) = disposable_tmux_server("t18-excluded") else {
+            return;
+        };
+        let (mut a, scratch) = ready_to_press_s("t18-excluded", &srv);
+        let wt = the_worktree_of(&scratch, "t18-excluded");
+
+        let shown = press_s(&mut a);
+        // Un fichero DENTRO de la memoria: un directorio vacio no lo lista git ni
+        // aunque no estuviera excluido, asi que sin esto la mitad de la memoria
+        // pasaria el test sin estar cubierta.
+        let _ = std::fs::write(wt.join(".ckan/memory/notas.md"), "lo aprendido\n");
+
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["status", "--porcelain"])
+            .output();
+        let dirty = out
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        // SONDA DE CONTROL: `git status` tiene que SABER ver algo sucio. Sin esto,
+        // un `git` que fallara devolveria vacio y el test pasaria sin medir.
+        let _ = std::fs::write(wt.join("archivo-de-verdad.txt"), "esto si cuenta\n");
+        let probe = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["status", "--porcelain"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let status = a.status.clone();
+        drop(srv);
+        drop(scratch);
+
+        assert!(shown.is_some(), "`s` tiene que abrir la confirmacion: {}", status);
+        assert!(
+            probe.contains("archivo-de-verdad.txt"),
+            "sonda: `git status` tiene que ver un fichero sin excluir, y devolvio {:?}",
+            probe
+        );
+        assert!(
+            dirty.trim().is_empty(),
+            "el andamiaje de /manager no puede llegar al Pull Request: {:?}",
+            dirty
         );
     }
 

@@ -118,6 +118,66 @@ const CKAN_DIR: &str = ".ckan";
 /// de codigo: ver `jira::flatten_adf`.
 const STORY_FILE: &str = ".ckan/story.md";
 
+/// LA GUIA DE ESTILO DEL REPO, si el repo tiene la suya.
+///
+/// Es la PRIMERA opcion y manda sobre cualquier cosa que ckan pueda escribir: si
+/// el equipo ya escribio sus convenciones, sustituirlas por un texto generico
+/// seria peor que no mandar guia ninguna. Se resuelve MIRANDO EL DISCO del
+/// worktree, no adivinando por el nombre del proyecto.
+const REPO_STYLE_FILE: &str = ".manager/STYLE.md";
+
+/// LA GUIA MINIMA QUE CKAN ESCRIBE cuando el repo no trae la suya.
+///
+/// Existe porque `/manager` EXIGE `style:` y NO se le puede mandar una ruta que
+/// no exista: en los dos casos —sin argumento o con un fichero ausente— la skill
+/// se para a preguntar y la sesion se queda muerta esperando a un usuario que
+/// esta mirando el tablero. *Adivinar un dato que no consta es peor que
+/// perderlo*, asi que lo que se escribe no inventa convenciones: manda imitar las
+/// que el repo ya usa.
+const CKAN_STYLE_FILE: &str = ".ckan/style.md";
+
+/// DONDE `/manager` GUARDA SU MEMORIA de la sesion.
+///
+/// Dentro de `.ckan/`, que ya esta excluido de git: es andamiaje de la sesion, no
+/// del proyecto, y no tiene por que acabar en el Pull Request. La barra final va
+/// puesta porque lo que viaja en el mensaje es un DIRECTORIO, y sin ella se lee
+/// como un fichero.
+const MEMORY_DIR: &str = ".ckan/memory/";
+
+/// El contenido de la guia minima. NO inventa convenciones: las que valen son las
+/// que el repo ya tiene escritas en su codigo, y una guia generica que dijera
+/// "usa 4 espacios" podria contradecir al proyecto entero.
+const CKAN_STYLE_TEXT: &str = "\
+# Style
+
+This repository has no style guide of its own, so follow the conventions the
+code already uses: naming, module layout, error handling, comment language and
+test style. Read the files next to the one you are changing before writing.
+
+Match what is there. Do not introduce a convention this repository does not
+already use, and do not add dependencies that are not already in it.
+";
+
+/// LA INSTRUCCION DE COMMITEAR, con su RAZON, tal y como la lee la sesion.
+///
+/// Va en `.ckan/story.md` —el fichero que `/manager` lee como `goal:`— y NO en el
+/// mensaje de arranque: ese es UNA SOLA LINEA por diseño y un parrafo dentro lo
+/// partiria. *Un aviso vale donde el usuario ya esta mirando*, y aqui el usuario
+/// del goal es la sesion.
+///
+/// Lleva el PORQUE y no solo la orden porque el motivo es lo que hace que se
+/// cumpla: `publish_story` EXIGE el worktree limpio en su paso 1, asi que una
+/// sesion que trabaja sin commitear llega a `done` y se encuentra con que no se
+/// publica nada. El ciclo se corta justo al final, que es donde mas cuesta.
+const COMMIT_INSTRUCTION: &str = "\
+## How to work on this
+
+Commit on your branch as you go. When the work is ready, ckan pushes the branch
+and opens the Pull Request for you — but it refuses to push a worktree with
+uncommitted changes, because the Pull Request would be opened over work that is
+missing. Uncommitted work does not get published.
+";
+
 /// Cuantas imagenes como maximo se bajan de una story.
 ///
 /// SUPUESTO FRAGIL aislado aqui: es un tope de sentido comun, no un limite de
@@ -256,6 +316,65 @@ pub struct Description {
     pub failed: Option<String>,
 }
 
+/// LO QUE QUEDO DEL GOAL en el worktree.
+///
+/// Separa dos cosas que T09e tenia juntas y que ahora ya no coinciden: EL FICHERO
+/// (`path`, que existe siempre que se pudiera escribir, porque es el `goal:` de
+/// `/manager`) y LA DESCRIPCION DE LA STORY dentro de el (`description`, que solo
+/// esta cuando la story la traia). Confundirlas contaria "12 lines" de un fichero
+/// que solo lleva la instruccion de commitear.
+#[derive(Debug, Clone, Default)]
+struct Goal {
+    /// Ruta del fichero, relativa al worktree, si se pudo escribir. Es lo que
+    /// viaja como `goal:`.
+    path: Option<String>,
+    /// Lo que paso con la descripcion de la story, que es lo que se cuenta de
+    /// cara al usuario.
+    description: Description,
+}
+
+/// LAS TRES RUTAS CON LAS QUE SE INVOCA `/manager`, ya resueltas contra el disco.
+///
+/// La skill exige `goal:` y `style:`, asi que las dos tienen que EXISTIR cuando
+/// el mensaje sale: mandar una ruta ausente deja la sesion parada preguntando,
+/// exactamente igual que no mandar el argumento. `memory:` es opcional para la
+/// skill pero se fija igual, porque sin el la memoria acabaria donde la skill
+/// decida y eso puede ser fuera de `.ckan/` —o sea, dentro del PR.
+///
+/// Las tres son RELATIVAS al worktree, que es el `cwd` del pane: una ruta
+/// absoluta gastaria columnas del `argv` sin decir nada que la sesion no sepa ya.
+///
+/// `None` significa "no se pudo dejar el andamiaje en disco". Entonces NO se
+/// manda `/manager`: es la misma decision que con la descripcion —no se apunta a
+/// lo que no existe— y el arranque sigue igual, con el mensaje descriptivo de
+/// siempre. Que no se pudiera se cuenta en `failed`.
+#[derive(Debug, Clone, Default)]
+pub struct Manager {
+    /// Las tres rutas, o `None` si el andamiaje no esta completo en disco.
+    pub paths: Option<ManagerPaths>,
+    /// El motivo, ya redactado, de que no haya andamiaje. Se cuenta: una sesion
+    /// que arranca sin `/manager` no plantea el trabajo, y el usuario tiene que
+    /// enterarse en vez de creer que la sesion se lo salto por su cuenta.
+    pub failed: Option<String>,
+}
+
+/// Las tres rutas de `/manager`, todas comprobadas en disco.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerPaths {
+    /// `goal:` — el fichero de la story, con su descripcion y la instruccion de
+    /// commitear.
+    pub goal: String,
+    /// `style:` — la del repo (`.manager/STYLE.md`) si la tiene, y si no la
+    /// minima que ckan escribe (`.ckan/style.md`).
+    pub style: String,
+    /// Si esa guia es LA DEL REPO. Se distingue para poder contarlo: no es lo
+    /// mismo que la sesion trabaje con las convenciones del equipo que con un
+    /// texto generico.
+    pub style_from_repo: bool,
+    /// `memory:` — el directorio donde `/manager` deja lo que aprende.
+    pub memory: String,
+}
+
 /// Lo que el arranque hizo, para poder contarlo.
 #[derive(Debug, Clone)]
 pub struct Started {
@@ -270,6 +389,10 @@ pub struct Started {
     /// Si la descripcion llego al worktree. Tampoco hace fallar el arranque: es
     /// informacion de apoyo, igual que los adjuntos.
     pub description: Description,
+    /// Si el andamiaje de `/manager` quedo en disco y con que guia de estilo.
+    /// Tampoco aborta el arranque: sin el, la sesion abre igual y lo que se
+    /// pierde es que plantee el trabajo sola.
+    pub manager: Manager,
     /// Estado al que se movio la tarjeta, o `None` si ya estaba en uno de
     /// desarrollo y no se llamo a Jira.
     ///
@@ -451,11 +574,19 @@ pub fn start(
     // puede abortar el arranque: lo que falle sale en el mensaje final.
     let attachments = fetch_attachments(client, &wt.path, story);
 
-    // 2b. La descripcion, por las mismas dos razones exactas que los adjuntos:
-    // NECESITA el worktree (es su destino) y la sesion tiene que encontrarla YA
-    // AHI al abrirse. Una captura con una flecha dice DONDE; el texto dice QUE.
-    // Tampoco puede abortar el arranque: lo que falle sale en el mensaje final.
-    let description = write_description(&wt.path, story);
+    // 2b. El GOAL —la descripcion y la instruccion de commitear— por las mismas
+    // dos razones exactas que los adjuntos: NECESITA el worktree (es su destino) y
+    // la sesion tiene que encontrarlo YA AHI al abrirse. Una captura con una
+    // flecha dice DONDE; el texto dice QUE. Tampoco puede abortar el arranque: lo
+    // que falle sale en el mensaje final.
+    let goal = write_goal(&wt.path, story);
+    let description = goal.description.clone();
+
+    // 2c. El andamiaje de `/manager`: la guia de estilo y el directorio de
+    // memoria. DESPUES del goal porque las tres rutas van juntas o no va ninguna,
+    // y ANTES del pane por lo mismo que los otros dos: la sesion tiene que
+    // encontrarlo YA AHI. Ver `Manager`.
+    let manager = write_manager_scaffold(&wt.path, &goal);
 
     // 3. La ventana. Si la story ya tenia un pane vivo, se reutiliza: arrancar dos
     // veces no puede dejar dos sesiones sobre el mismo worktree pisandose. La
@@ -472,6 +603,7 @@ pub fn start(
             &wt.branch,
             &attachments,
             &description,
+            &manager,
         ) {
             Some(id) => (id, false),
             None => return Err(undo_worktree(repo, &wt, &path_str)),
@@ -510,6 +642,7 @@ pub fn start(
             reused_pane,
             attachments,
             description,
+            manager,
             moved_to: None,
         });
     }
@@ -521,6 +654,7 @@ pub fn start(
             reused_pane,
             attachments,
             description,
+            manager,
             moved_to: Some(to),
         }),
         // Lo local se queda. Ver la tabla del encabezado del modulo.
@@ -545,9 +679,13 @@ pub fn start(
 /// la story, la que el usuario busca por su nombre. Las de `p` y `v` llevan el
 /// suyo para no llamarse igual que esta.
 ///
-/// Lo que se envia es DESCRIPTIVO: la clave, el summary y el worktree. No se
-/// lanza ningun bucle autonomo (`/manager` y similares): el arranque abre la
-/// sesion, y quien decide cuando empieza el trabajo de verdad es el usuario.
+/// Lo que se envia EMPIEZA POR `/manager` con sus tres rutas, y detras va lo
+/// descriptivo: la clave, el summary y el worktree. Es el punto 4 del goal —
+/// *arranque de tarea: worktree + pane + goal*—: worktree, ventana y transicion
+/// ya estaban, y plantear el trabajo con la skill era el hueco que faltaba.
+///
+/// `ckan` A SECAS NO PASA POR AQUI. Esto es el modo Jira: el tablero de tmux
+/// lista panes que abrio el usuario y no manda `/manager` a nadie.
 ///
 /// El contexto va como ARGUMENTO (`claude "<contexto>"`) y no escrito despues
 /// con `send-keys`. Antes se esperaba un rato fijo y se tecleaba; se subio esa
@@ -572,42 +710,63 @@ fn open_pane(
     branch: &str,
     attachments: &Attachments,
     description: &Description,
+    manager: &Manager,
 ) -> Option<String> {
-    let msg = context_msg(story, cwd, branch, attachments, description);
+    let msg = context_msg(story, cwd, branch, attachments, description, manager);
     let title = window_title(story.key, "");
     tmux::new_window_on(server, &title, cwd, CLAUDE_CMD, &[&msg])
 }
 
 /// El texto que recibe la sesion recien abierta.
 ///
+/// EMPIEZA POR `/manager ` CON SUS TRES RUTAS, y esa posicion no es cosmetica:
+/// para que la skill se invoque, el comando tiene que ser lo primero de la linea.
+/// Detras va el contexto descriptivo de siempre.
+///
 /// UNA SOLA LINEA, y esta MEDIDO: con el salto de linea dentro, `send-keys -l`
 /// lo entrega tal cual y el prompt de Claude junta las dos partes sin separacion
 /// ("...audioWorktree: /home/..."), que es justo el dato que la frase existe
-/// para dar. El separador es " · " porque sobrevive a cualquier campo de texto.
+/// para dar. Por eso la instruccion de commitear NO va aqui sino DENTRO del goal:
+/// un parrafo en esta linea la partiria y la sesion recibiria media orden.
+/// El separador es " · " porque sobrevive a cualquier campo de texto.
 /// Las imagenes van con su RUTA y no con un "hay 2 imagenes": la sesion tiene
 /// que poder abrirlas, y para eso necesita donde estan. Son relativas al
 /// worktree porque el pane arranca ahi con el `cwd` puesto.
 ///
 /// Una story sin imagenes no cambia el mensaje NI UN CARACTER: la frase de los
 /// adjuntos solo aparece cuando hay alguno. Mencionar "no attachments" gastaria
-/// contexto en decir que no hay nada que mirar. Lo mismo vale para la
-/// descripcion, que es el caso mas comun de los dos: en Jira una story sin
-/// descripcion es el estado por defecto.
+/// contexto en decir que no hay nada que mirar.
 ///
 /// De la descripcion viaja la RUTA y NO el texto, por el mismo motivo que con
 /// las imagenes: el `argv` tiene un limite del sistema, y una descripcion larga
 /// lo agotaria junto al resto del contexto. Es el patron ya validado en T09d.
+///
+/// SIN LAS TRES RUTAS EN DISCO NO SE MANDA `/manager`. La skill exige `goal:` y
+/// `style:` y se para a preguntar si falta cualquiera de las dos, asi que apuntar
+/// a un fichero que no existe deja la sesion muerta esperando: exactamente el
+/// mismo dano que no mandar el argumento. Ver `Manager`.
 pub fn context_msg(
     story: &StoryRef,
     worktree_path: &str,
     branch: &str,
     attachments: &Attachments,
     description: &Description,
+    manager: &Manager,
 ) -> String {
-    let mut msg = format!(
+    let mut msg = String::new();
+    if let Some(p) = &manager.paths {
+        // Las tres en el orden en que la skill las declara. `memory:` va aunque
+        // sea opcional: sin el, la memoria acaba donde la skill decida, y eso
+        // puede ser fuera de `.ckan/` — o sea, dentro del Pull Request.
+        msg.push_str(&format!(
+            "/manager goal: {} style: {} memory: {} · ",
+            p.goal, p.style, p.memory
+        ));
+    }
+    msg.push_str(&format!(
         "Working on {}: {} · Worktree: {} (branch {})",
         story.key, story.summary, worktree_path, branch
-    );
+    ));
     if let Some(path) = &description.path {
         // Se dice que esta RECORTADA cuando lo esta: sin eso, la sesion leeria
         // un texto cortado a mitad creyendo que la story decia justo eso. El
@@ -832,29 +991,52 @@ pub fn lines(n: usize) -> String {
     }
 }
 
-/// Escribe la descripcion en el worktree y cuenta que quedo.
+/// Escribe EL GOAL de la story en el worktree y cuenta que quedo.
 ///
-/// NUNCA devuelve error: un fallo al escribirla no aborta el arranque. Es
+/// El fichero es `.ckan/story.md` y SE ESCRIBE SIEMPRE, tambien cuando la story
+/// no trae descripcion — que es el caso mas comun en Jira. ES UN CAMBIO
+/// DELIBERADO respecto a T09e, donde una story sin descripcion no dejaba rastro
+/// ninguno: ahora este fichero es el `goal:` de `/manager`, y la skill se para a
+/// preguntar si la ruta no existe. Sin el, el caso mas frecuente seria justo el
+/// que arranca sin plantear el trabajo.
+///
+/// Dentro van DOS cosas, y en este orden:
+///
+/// 1. La descripcion de la story, si la hay. Es de lo que va el trabajo.
+/// 2. `COMMIT_INSTRUCTION`, SIEMPRE. Va en el fichero y no en el mensaje porque
+///    ese es de UNA SOLA LINEA por diseño; aqui es ademas donde la sesion ya esta
+///    mirando, porque es lo que `/manager` lee.
+///
+/// `Description.path` sigue significando "LA DESCRIPCION DE LA STORY llego al
+/// worktree", no "el fichero existe": es lo que la confirmacion y el resumen
+/// cuentan en LINEAS, y decir "12 lines" de un fichero que solo lleva la
+/// instruccion de ckan seria contar una poblacion con el vocabulario de otra.
+/// Por eso una story sin descripcion sigue devolviendo `path: None` aunque el
+/// fichero ya exista. Lo que apunta al fichero es `Goal::path`.
+///
+/// NUNCA devuelve error: un fallo al escribirlo no aborta el arranque. Es
 /// informacion de apoyo, exactamente igual que los adjuntos, y tirar un worktree
 /// valido porque un fichero de texto no se pudo dejar en disco seria
 /// desproporcionado. Lo que falla acaba en `failed`, que el mensaje final ensena.
 ///
 /// El recuento de lineas sale de `plan_description`, la MISMA funcion de la que
-/// sale el de la confirmacion.
-fn write_description(worktree: &Path, story: &StoryRef) -> Description {
+/// sale el de la confirmacion. Cuenta LA DESCRIPCION y no el fichero entero, por
+/// lo mismo de arriba: la instruccion de ckan no es texto que el usuario escribio.
+fn write_goal(worktree: &Path, story: &StoryRef) -> Goal {
     let text = story.description.trim();
-    let Some(count) = plan_description(text) else {
-        // Sin descripcion no se deja rastro: ni fichero, ni directorio, ni
-        // exclusion en git, ni mencion en el prompt. Una story sin descripcion
-        // arranca EXACTAMENTE igual que antes de que este paso existiera.
-        return Description::default();
-    };
+    // `None` = la story no trae descripcion. El fichero se escribe igual, con la
+    // instruccion de commitear dentro, pero lo que se CUENTA sigue siendo cero.
+    let count = plan_description(text).unwrap_or(0);
+    let has_description = count > 0;
 
-    let failed = |source: String| Description {
+    let failed = |source: String| Goal {
         path: None,
-        lines: count,
-        truncated: story.description_truncated,
-        failed: Some(source),
+        description: Description {
+            path: None,
+            lines: count,
+            truncated: story.description_truncated,
+            failed: Some(source),
+        },
     };
 
     let dest = worktree.join(STORY_FILE);
@@ -877,12 +1059,22 @@ fn write_description(worktree: &Path, story: &StoryRef) -> Description {
         ));
     }
 
+    // La descripcion primero y la instruccion detras, separadas por una linea en
+    // blanco: es un markdown que alguien lee de arriba abajo, y el trabajo va
+    // antes que como entregarlo. Una story sin descripcion deja SOLO la
+    // instruccion, sin encabezado huerfano delante.
+    let body = if has_description {
+        format!("{}\n\n{}", text, COMMIT_INSTRUCTION)
+    } else {
+        COMMIT_INSTRUCTION.to_string()
+    };
+
     // Atomica (`.tmp` + rename) como el resto de escrituras del proyecto: una
     // escritura cortada a mitad dejaria media descripcion en el worktree, y la
     // sesion que se abre justo despues la leeria creyendo que es la story
     // entera. Es peor que no tenerla.
     let tmp = dest.with_extension("md.tmp");
-    if let Err(e) = std::fs::write(&tmp, format!("{}\n", text)) {
+    if let Err(e) = std::fs::write(&tmp, &body) {
         let _ = std::fs::remove_file(&tmp);
         return failed(format!("could not write {}: {}", STORY_FILE, e));
     }
@@ -891,11 +1083,85 @@ fn write_description(worktree: &Path, story: &StoryRef) -> Description {
         return failed(format!("could not write {}: {}", STORY_FILE, e));
     }
 
-    Description {
+    Goal {
         path: Some(STORY_FILE.to_string()),
-        lines: count,
-        truncated: story.description_truncated,
-        failed: exclude_warning,
+        description: Description {
+            // `Some` SOLO si habia descripcion de verdad: ver el doc de arriba.
+            path: has_description.then(|| STORY_FILE.to_string()),
+            lines: count,
+            truncated: story.description_truncated,
+            failed: exclude_warning,
+        },
+    }
+}
+
+/// EL ANDAMIAJE DE `/manager` EN DISCO: guia de estilo y directorio de memoria.
+///
+/// Se llama DESPUES del goal y recibe su resultado, porque las tres rutas van
+/// juntas o no va ninguna: `/manager` con `goal:` apuntando a un fichero que no
+/// se pudo escribir se para igual que sin `goal:`.
+///
+/// La guia se resuelve MIRANDO EL DISCO, y la del repo MANDA. Si el equipo ya
+/// escribio sus convenciones en `.manager/STYLE.md`, ckan no escribe nada: una
+/// guia generica encima de la del equipo seria sustituir un dato bueno por uno
+/// inventado. Solo cuando no la hay se escribe `.ckan/style.md`, y su contenido
+/// no inventa convenciones — manda imitar las que el repo ya usa.
+///
+/// El directorio de memoria se CREA: `/manager` escribe dentro, y un directorio
+/// que no existe es otra ruta que no existe.
+///
+/// NUNCA aborta el arranque, igual que el goal y los adjuntos: si algo de esto no
+/// se puede dejar en disco, la sesion abre sin `/manager` y se cuenta.
+fn write_manager_scaffold(worktree: &Path, goal: &Goal) -> Manager {
+    let failed = |source: String| Manager {
+        paths: None,
+        failed: Some(source),
+    };
+
+    let Some(goal_path) = goal.path.clone() else {
+        // El goal no llego a disco. El motivo ya lo lleva la descripcion y este
+        // mensaje no lo repite: dice lo unico que anade, que es que ademas de
+        // quedarse sin el texto la sesion se queda sin plantear el trabajo.
+        return failed(format!("{} was not written", STORY_FILE));
+    };
+
+    // LA DEL REPO PRIMERO, y decidida por `exists()` y no por lo que ckan crea
+    // saber del proyecto: si esta, manda.
+    let repo_style = worktree.join(REPO_STYLE_FILE);
+    let (style, style_from_repo) = if repo_style.exists() {
+        (REPO_STYLE_FILE.to_string(), true)
+    } else {
+        let dest = worktree.join(CKAN_STYLE_FILE);
+        let dir = dest.parent().unwrap_or(worktree);
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            return failed(format!("could not create {}: {}", CKAN_DIR, e));
+        }
+        // Atomica como las demas escrituras del proyecto: media guia de estilo
+        // leida por la sesion es peor que ninguna.
+        let tmp = dest.with_extension("md.tmp");
+        if let Err(e) = std::fs::write(&tmp, CKAN_STYLE_TEXT) {
+            let _ = std::fs::remove_file(&tmp);
+            return failed(format!("could not write {}: {}", CKAN_STYLE_FILE, e));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return failed(format!("could not write {}: {}", CKAN_STYLE_FILE, e));
+        }
+        (CKAN_STYLE_FILE.to_string(), false)
+    };
+
+    if let Err(e) = std::fs::create_dir_all(worktree.join(MEMORY_DIR)) {
+        return failed(format!("could not create {}: {}", MEMORY_DIR, e));
+    }
+
+    Manager {
+        paths: Some(ManagerPaths {
+            goal: goal_path,
+            style,
+            style_from_repo,
+            memory: MEMORY_DIR.to_string(),
+        }),
+        failed: None,
     }
 }
 
@@ -2738,6 +3004,20 @@ pub fn prepare_deploy(
 /// Va como argumento de Claude y no por `send-keys` por lo mismo que
 /// `context_msg`: al arrancar, la sesion puede estar en el dialogo de confianza,
 /// que se traga el texto y usa el Enter para responderse a si mismo.
+///
+/// # AQUI NO VA `/manager`, Y ES DELIBERADO
+///
+/// `context_msg` empieza por `/manager ` desde T18 y este mensaje NO, aunque sean
+/// hermanos. La razon es que la skill existe para PLANTEAR un trabajo de
+/// desarrollo —refinar tareas, escribir codigo, revisarlo— y estos dos caminos no
+/// desarrollan nada: `p` prepara un despliegue de trabajo YA MERGEADO y `v`
+/// comprueba produccion EN SOLO LECTURA. Un bucle autonomo de desarrollo en una
+/// sesion con acceso a produccion es el peor cruce posible entre las dos features,
+/// y ya se pago una vez.
+///
+/// Se dice aqui porque *si una decision es deliberadamente distinta a la de al
+/// lado, el comentario tiene que decirlo*: sin esto, el siguiente lo "arregla" por
+/// simetria. Lo mismo vale para `prod_check_prompt_for`.
 fn deploy_context_msg(prompt_path: &Path) -> String {
     format!("Read {} and follow it.", prompt_path.display())
 }
@@ -3067,6 +3347,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// EL ANDAMIAJE YA RESUELTO, como lo deja `write_manager_scaffold` en el caso
+    /// normal: guia escrita por ckan porque el repo no trae la suya.
+    ///
+    /// Las rutas son las CONSTANTES y no cadenas escritas a mano: si alguien
+    /// cambiara `STORY_FILE`, un literal aqui seguiria verde midiendo una ruta que
+    /// el producto ya no usa.
+    fn a_manager() -> Manager {
+        Manager {
+            paths: Some(ManagerPaths {
+                goal: STORY_FILE.into(),
+                style: CKAN_STYLE_FILE.into(),
+                style_from_repo: false,
+                memory: MEMORY_DIR.into(),
+            }),
+            failed: None,
+        }
+    }
+
     #[test]
     fn the_session_gets_the_key_the_summary_and_the_worktree() {
         let msg = context_msg(
@@ -3075,28 +3373,80 @@ pub(crate) mod tests {
             "feat/rm-9",
             &Attachments::default(),
             &Description::default(),
+            &a_manager(),
         );
-        assert_eq!(
-            msg,
-            "Working on RM-9: Arreglar el reproductor de audio · \
-             Worktree: /home/me/revolucionmusic.com-rm-9 (branch feat/rm-9)"
+        assert!(
+            msg.ends_with(
+                "Working on RM-9: Arreglar el reproductor de audio · \
+                 Worktree: /home/me/revolucionmusic.com-rm-9 (branch feat/rm-9)"
+            ),
+            "{}",
+            msg
         );
         // Una sola linea: ver el doc de `context_msg`.
         assert_eq!(msg.lines().count(), 1);
     }
 
     #[test]
-    fn the_session_is_never_told_to_start_working_on_its_own() {
-        // La decision que este test protege: T09 abre la sesion, no lanza un
-        // bucle autonomo. Un `/manager` colado aqui desarrollaria la story
-        // entera sin supervision.
-        let msg = context_msg(&story(), "/tmp/x", "feat/rm-9", &Attachments::default(), &Description::default());
+    fn the_session_starts_with_slash_manager_over_the_story_goal() {
+        // EL PUNTO 4 DEL GOAL: worktree, ventana y transicion ya estaban; plantear
+        // el trabajo con la skill era el hueco. Y esto INVIERTE a proposito la
+        // decision de T09 (`the_session_is_never_told_to_start_working_on_its_own`),
+        // que decia justo lo contrario: el usuario pidio literalmente que el
+        // prompt empiece por barra manager.
+        let msg = context_msg(
+            &story(),
+            "/tmp/x",
+            "feat/rm-9",
+            &Attachments::default(),
+            &Description::default(),
+            &a_manager(),
+        );
+        // EMPIEZA por el comando, y esa posicion no es cosmetica: la skill solo se
+        // invoca si es lo primero de la linea. `contains` no valdria — un
+        // `/manager` en medio del texto es texto.
+        assert!(
+            msg.starts_with("/manager "),
+            "el mensaje tiene que EMPEZAR por `/manager `: {}",
+            msg
+        );
+        // LAS TRES RUTAS, cada una con su argumento. Sin `goal:` y `style:` la
+        // skill se para a preguntar y la sesion se queda muerta esperando.
+        assert!(msg.contains(&format!("goal: {}", STORY_FILE)), "{}", msg);
+        assert!(msg.contains(&format!("style: {}", CKAN_STYLE_FILE)), "{}", msg);
+        assert!(msg.contains(&format!("memory: {}", MEMORY_DIR)), "{}", msg);
+        // Y SIGUE SIENDO UNA LINEA: un `\n` aqui parte la instruccion y la sesion
+        // recibe media. Ver el doc de `context_msg`.
+        assert_eq!(msg.lines().count(), 1, "{}", msg);
+        assert!(!msg.contains('\n'), "{}", msg);
+    }
+
+    #[test]
+    fn without_the_scaffolding_on_disk_the_message_never_says_slash_manager() {
+        // *Adivinar un dato que no consta es peor que perderlo*: apuntar `style:`
+        // o `goal:` a un fichero que no existe deja la sesion parada preguntando,
+        // que es EL MISMO daño que no mandar el argumento. Asi que si el andamiaje
+        // no llego a disco, no se manda la skill y la sesion abre con el contexto
+        // descriptivo de siempre.
+        let sin = Manager {
+            paths: None,
+            failed: Some("could not write .ckan/style.md: No space left on device".into()),
+        };
+        let msg = context_msg(
+            &story(),
+            "/home/me/repo-rm-9",
+            "feat/rm-9",
+            &Attachments::default(),
+            &Description::default(),
+            &sin,
+        );
         assert!(!msg.contains("/manager"), "{}", msg);
-        // Ninguna LINEA empieza por un comando slash, que es como se lanzaria un
-        // bucle. Buscar "/" a secas no valdria: las rutas llevan barras.
-        for l in msg.lines() {
-            assert!(!l.trim_start().starts_with('/'), "{}", l);
-        }
+        assert_eq!(
+            msg,
+            "Working on RM-9: Arreglar el reproductor de audio · \
+             Worktree: /home/me/repo-rm-9 (branch feat/rm-9)",
+            "sin andamiaje el mensaje es el de siempre, ni un caracter mas"
+        );
     }
 
     #[test]
@@ -3116,6 +3466,7 @@ pub(crate) mod tests {
             "feat/vt-3",
             &Attachments::default(),
             &Description::default(),
+            &a_manager(),
         );
         assert!(msg.contains("Añadir búsqueda 🔎 al índice"));
     }
@@ -3139,7 +3490,14 @@ pub(crate) mod tests {
             description: "",
             description_truncated: false,
         };
-        let msg = context_msg(&s, "/home/me/repo-rm-13", "feat/rm-13", &Attachments::default(), &Description::default());
+        let msg = context_msg(
+            &s,
+            "/home/me/repo-rm-13",
+            "feat/rm-13",
+            &Attachments::default(),
+            &Description::default(),
+            &a_manager(),
+        );
         assert!(msg.contains(r#"Fix "login" $(id) `whoami` ñ 🎸"#), "{}", msg);
         assert_eq!(msg.lines().count(), 1);
     }
@@ -3157,7 +3515,14 @@ pub(crate) mod tests {
             ],
             skipped: Vec::new(),
         };
-        let msg = context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &a, &Description::default());
+        let msg = context_msg(
+            &story(),
+            "/home/me/repo-rm-9",
+            "feat/rm-9",
+            &a,
+            &Description::default(),
+            &a_manager(),
+        );
         assert!(msg.contains(".ckan/attachments/shot.png"), "{}", msg);
         assert!(msg.contains(".ckan/attachments/flecha.png"), "{}", msg);
         assert!(msg.contains("2 images"), "{}", msg);
@@ -3170,12 +3535,20 @@ pub(crate) mod tests {
         // La regresion mas probable de T09d. El mensaje de una story sin
         // adjuntos no puede cambiar ni un caracter: gastar contexto en decir que
         // no hay nada que mirar es peor que no decirlo.
+        // La cabecera de `/manager` SI va delante ahora — es el cambio de T18 — y
+        // por eso lo que se compara es la COLA: lo que esta tarea no puede haber
+        // tocado es la parte descriptiva.
         let before = "Working on RM-9: Arreglar el reproductor de audio · \
              Worktree: /home/me/repo-rm-9 (branch feat/rm-9)";
-        assert_eq!(
-            context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &Attachments::default(), &Description::default()),
-            before
+        let plain = context_msg(
+            &story(),
+            "/home/me/repo-rm-9",
+            "feat/rm-9",
+            &Attachments::default(),
+            &Description::default(),
+            &a_manager(),
         );
+        assert!(plain.ends_with(before), "{}", plain);
         // Y tampoco cuando hubo adjuntos pero ninguno se pudo bajar: la sesion
         // no puede recibir una lista vacia de rutas.
         let only_skipped = Attachments {
@@ -3183,8 +3556,16 @@ pub(crate) mod tests {
             skipped: vec!["notas.pdf (not an image: application/pdf)".into()],
         };
         assert_eq!(
-            context_msg(&story(), "/home/me/repo-rm-9", "feat/rm-9", &only_skipped, &Description::default()),
-            before
+            context_msg(
+                &story(),
+                "/home/me/repo-rm-9",
+                "feat/rm-9",
+                &only_skipped,
+                &Description::default(),
+                &a_manager()
+            ),
+            plain,
+            "un adjunto descartado no puede cambiar el mensaje"
         );
     }
 
@@ -4463,6 +4844,7 @@ pub(crate) mod tests {
             "feat/rm-9",
             &Attachments::default(),
             &d,
+            &a_manager(),
         );
         assert!(msg.contains(".ckan/story.md"), "{}", msg);
         // Sigue siendo UNA linea: ver el doc de `context_msg`.
@@ -4487,6 +4869,7 @@ pub(crate) mod tests {
             "feat/rm-9",
             &Attachments::default(),
             &d,
+            &a_manager(),
         );
         assert!(!msg.contains("linea con contenido real"), "el texto viajo en el argv");
         assert!(msg.contains(".ckan/story.md"), "{}", msg);
@@ -4503,26 +4886,29 @@ pub(crate) mod tests {
             truncated: true,
             failed: None,
         };
-        let msg = context_msg(&story(), "/w", "feat/rm-9", &Attachments::default(), &d);
+        let msg = context_msg(&story(), "/w", "feat/rm-9", &Attachments::default(), &d, &a_manager());
         assert!(msg.contains("truncated"), "{}", msg);
     }
 
     #[test]
-    fn a_story_without_a_description_gets_exactly_the_message_it_got_before() {
-        // La regresion mas probable de T09e. El caso MAS COMUN en Jira es la
-        // story sin descripcion, y su mensaje no puede cambiar ni un caracter.
-        let before = "Working on RM-9: Arreglar el reproductor de audio · \
+    fn a_story_without_a_description_is_never_told_to_read_one() {
+        // La regresion mas probable de T09e, y sigue viva en T18: el caso MAS
+        // COMUN en Jira es la story sin descripcion, y ahi la frase "the story
+        // description is in ..." no puede aparecer. El fichero del goal existe
+        // igual —lo necesita `/manager`— pero decirle a la sesion que lea una
+        // descripcion que nadie escribio seria mandarla a mirar la nada.
+        let tail = "Working on RM-9: Arreglar el reproductor de audio · \
              Worktree: /home/me/repo-rm-9 (branch feat/rm-9)";
-        assert_eq!(
-            context_msg(
-                &story(),
-                "/home/me/repo-rm-9",
-                "feat/rm-9",
-                &Attachments::default(),
-                &Description::default()
-            ),
-            before
+        let none = context_msg(
+            &story(),
+            "/home/me/repo-rm-9",
+            "feat/rm-9",
+            &Attachments::default(),
+            &Description::default(),
+            &a_manager(),
         );
+        assert!(none.ends_with(tail), "{}", none);
+        assert!(!none.contains("description is in"), "{}", none);
         // Y tampoco cuando habia texto pero el fichero no se pudo escribir: la
         // sesion no puede recibir una ruta que no existe.
         let failed = Description {
@@ -4537,9 +4923,11 @@ pub(crate) mod tests {
                 "/home/me/repo-rm-9",
                 "feat/rm-9",
                 &Attachments::default(),
-                &failed
+                &failed,
+                &a_manager()
             ),
-            before
+            none,
+            "una descripcion que no llego al disco no puede cambiar el mensaje"
         );
     }
 
@@ -4557,7 +4945,7 @@ pub(crate) mod tests {
             truncated: false,
             failed: None,
         };
-        let msg = context_msg(&story(), "/w", "feat/rm-9", &a, &d);
+        let msg = context_msg(&story(), "/w", "feat/rm-9", &a, &d, &a_manager());
         assert!(msg.contains(".ckan/attachments/shot.png"), "{}", msg);
         assert!(msg.contains(".ckan/story.md"), "{}", msg);
         assert!(msg.contains("1 image"), "{}", msg);
@@ -4569,68 +4957,110 @@ pub(crate) mod tests {
         // El principio que ya costo tres correcciones en T09d: preview y
         // ejecucion salen de la MISMA funcion. Aqui se comprueba contra el
         // fichero de verdad, no contra otra cuenta.
+        //
+        // Lo que se cuenta es LA DESCRIPCION, no el fichero entero: desde T18 el
+        // goal lleva ademas la instruccion de commitear, que la escribe ckan y no
+        // el usuario. Contarla como lineas de la story seria etiquetar una
+        // poblacion con el vocabulario de otra.
         let root = scratch("desc-count");
         let text = "# Que pasa\n\nSe para al cambiar de pista.\n\n- Firefox\n- Chrome";
         let shown = preview_description(text).expect("hay descripcion");
 
-        let out = write_description(&root, &story_with(text));
-        assert_eq!(out.lines, shown, "la confirmacion prometio otra cosa");
+        let out = write_goal(&root, &story_with(text));
+        assert_eq!(out.description.lines, shown, "la confirmacion prometio otra cosa");
 
         // Y el fichero se verifica por CONTENIDO, no por existir.
         let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
-        assert_eq!(on_disk.trim_end().lines().count(), shown);
         assert!(on_disk.contains("# Que pasa"), "{:?}", on_disk);
         assert!(on_disk.contains("- Firefox"), "{:?}", on_disk);
+        // LA DESCRIPCION VA ENTERA Y AL PRINCIPIO: la parte de ckan va detras, que
+        // es lo que hace que el recuento de arriba siga siendo el de la story.
+        let (story_part, _) = on_disk
+            .split_once("## How to work on this")
+            .expect("la instruccion de commitear tiene que estar detras");
+        assert_eq!(story_part.trim_end().lines().count(), shown, "{:?}", story_part);
+        assert_eq!(out.description.path.as_deref(), Some(STORY_FILE));
         assert_eq!(out.path.as_deref(), Some(STORY_FILE));
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn a_story_without_a_description_leaves_no_trace_on_disk() {
-        // Mismo criterio que con los adjuntos: sin descripcion, ni fichero, ni
-        // directorio, ni exclusion. Un `.ckan` vacio en todo worktree seria un
-        // rastro que nadie pidio.
-        let root = scratch("desc-notrace");
-        let out = write_description(&root, &story());
+    fn the_goal_tells_the_session_to_commit_and_why() {
+        // EL SEGUNDO DEFECTO QUE T18 CIERRA, y el usuario lo encontro USANDO el
+        // producto: ckan pide `done` y nunca dijo como llegar en condiciones de
+        // publicar. `publish_story` EXIGE el worktree limpio en su paso 1, asi que
+        // una sesion que trabaja sin commitear llega al final y se encuentra con
+        // "dirty worktree, nothing published".
+        //
+        // La instruccion va DONDE `/manager` LEE —el goal— y no en el mensaje, que
+        // es de una sola linea. Se mide LEYENDO EL FICHERO EN DISCO.
+        let root = scratch("goal-commit");
+        let out = write_goal(&root, &story_with("Arreglar el reproductor"));
+        assert_eq!(out.path.as_deref(), Some(STORY_FILE));
 
-        assert!(out.path.is_none(), "{:?}", out);
-        assert!(out.failed.is_none(), "{:?}", out);
-        assert_eq!(out.lines, 0);
-        assert!(!root.join(CKAN_DIR).exists(), "se creo {}", CKAN_DIR);
-        let left: Vec<_> = std::fs::read_dir(&root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
-        assert!(left.is_empty(), "quedo rastro en el worktree: {:?}", left);
-
-        // SONDA DE CONTROL: la medida tiene que distinguir. Con descripcion, el
-        // MISMO camino SI deja rastro, asi que lo de arriba no es una asercion
-        // vacia sobre un codigo que nunca escribe nada.
-        let probe = write_description(&root, &story_with("hay texto aqui"));
-        assert_eq!(probe.path.as_deref(), Some(STORY_FILE));
+        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+        assert!(on_disk.contains("Commit on your branch"), "{:?}", on_disk);
+        // Y CON SU RAZON: una orden sin motivo es la que se salta. Las dos mitades
+        // del porque —que ckan empuja y abre el PR, y que se niega con el worktree
+        // sucio— tienen que estar las dos.
+        assert!(on_disk.contains("Pull Request"), "{:?}", on_disk);
         assert!(
-            root.join(STORY_FILE).exists(),
-            "la sonda no disparo: con descripcion tendria que haberse escrito {}",
-            STORY_FILE
+            on_disk.contains("refuses to push a worktree with\nuncommitted changes"),
+            "falta la razon de por que hay que commitear: {:?}",
+            on_disk
         );
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn a_description_that_flattens_to_nothing_writes_no_file() {
+    fn a_story_without_a_description_still_gets_a_goal_with_the_commit_instruction() {
+        // CAMBIO DELIBERADO RESPECTO A T09e, que decia lo contrario (`...leaves no
+        // trace on disk`): entonces el fichero solo existia para ENSENAR la
+        // descripcion, y sin descripcion no habia nada que ensenar. Ahora es
+        // ademas el `goal:` de `/manager`, y la skill se para a preguntar si la
+        // ruta no existe — o sea que el caso MAS COMUN en Jira seria justo el que
+        // arranca sin plantear el trabajo.
+        let root = scratch("goal-notrace");
+        let out = write_goal(&root, &story());
+
+        // El FICHERO existe...
+        assert_eq!(out.path.as_deref(), Some(STORY_FILE));
+        assert!(root.join(STORY_FILE).exists(), "el goal tiene que existir");
+        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+        assert!(on_disk.contains("Commit on your branch"), "{:?}", on_disk);
+
+        // ...pero LA DESCRIPCION no, y eso se sigue contando aparte: `path` es
+        // `None` y el recuento es cero. Decir "1 line" de un fichero que solo
+        // lleva la instruccion de ckan seria contar lo que el usuario no escribio.
+        assert!(out.description.path.is_none(), "{:?}", out.description);
+        assert_eq!(out.description.lines, 0);
+
+        // SONDA DE CONTROL: la medida tiene que distinguir. Con descripcion, el
+        // MISMO camino SI la cuenta.
+        let probe = write_goal(&root, &story_with("hay texto aqui"));
+        assert_eq!(probe.description.path.as_deref(), Some(STORY_FILE));
+        assert_eq!(probe.description.lines, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_description_that_flattens_to_nothing_is_not_counted_as_description() {
         // Solo una tabla vacia, solo un `rule`: `flatten_adf` devuelve cadena
-        // vacia y aqui no se escribe nada. Un fichero vacio haria creer a la
-        // sesion que hay contexto donde no lo hay.
+        // vacia. El goal se escribe igual —lo necesita `/manager`— pero no se
+        // cuenta como descripcion ni se le dice a la sesion que lea una.
         let root = scratch("desc-empty");
         for empty in ["", "   ", "\n\n\n", "  \n \t \n "] {
-            let out = write_description(&root, &story_with(empty));
-            assert!(out.path.is_none(), "{:?} escribio fichero", empty);
-            assert!(!root.join(STORY_FILE).exists(), "{:?}", empty);
+            let out = write_goal(&root, &story_with(empty));
+            assert!(out.description.path.is_none(), "{:?} conto descripcion", empty);
+            assert_eq!(out.description.lines, 0, "{:?}", empty);
             assert!(preview_description(empty).is_none(), "{:?}", empty);
+            // Y lo que si queda es el goal, con la instruccion y nada mas: ni una
+            // linea en blanco huerfana de la descripcion que no habia.
+            let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+            assert_eq!(on_disk, COMMIT_INSTRUCTION, "{:?}", empty);
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4641,8 +5071,8 @@ pub(crate) mod tests {
         // nada se ejecuta porque nada se interpola, el texto va a un FICHERO.
         let root = scratch("desc-utf8");
         let text = "Añadir búsqueda 日本語 🎸\n\nEjecuta $(id) y `whoami` con \"comillas\"";
-        let out = write_description(&root, &story_with(text));
-        assert_eq!(out.path.as_deref(), Some(STORY_FILE));
+        let out = write_goal(&root, &story_with(text));
+        assert_eq!(out.description.path.as_deref(), Some(STORY_FILE));
 
         let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
         assert!(on_disk.contains("Añadir búsqueda 日本語 🎸"), "{:?}", on_disk);
@@ -4661,7 +5091,7 @@ pub(crate) mod tests {
         // quedarse, o la sesion se encontraria con dos ficheros y el `git status`
         // del worktree con basura.
         let root = scratch("desc-atomic");
-        let _ = write_description(&root, &story_with("una descripcion cualquiera"));
+        let _ = write_goal(&root, &story_with("una descripcion cualquiera"));
         let left: Vec<String> = std::fs::read_dir(root.join(CKAN_DIR))
             .into_iter()
             .flatten()
@@ -4677,10 +5107,14 @@ pub(crate) mod tests {
         // Arrancar la misma story dos veces (que es un caso normal: `s` sobre una
         // story ya empezada) no puede dejar la descripcion duplicada dentro.
         let root = scratch("desc-twice");
-        let _ = write_description(&root, &story_with("primera version"));
-        let _ = write_description(&root, &story_with("segunda version"));
+        let _ = write_goal(&root, &story_with("primera version"));
+        let _ = write_goal(&root, &story_with("segunda version"));
         let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
-        assert_eq!(on_disk, "segunda version\n");
+        assert!(!on_disk.contains("primera version"), "{:?}", on_disk);
+        assert_eq!(on_disk.matches("segunda version").count(), 1, "{:?}", on_disk);
+        // Y la instruccion de commitear TAMPOCO se duplica: el fichero se
+        // reescribe entero, no se le anade nada al final.
+        assert_eq!(on_disk.matches("Commit on your branch").count(), 1, "{:?}", on_disk);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4694,12 +5128,17 @@ pub(crate) mod tests {
         let root = scratch("desc-failure");
         assert!(std::fs::write(root.join(CKAN_DIR), "no soy un directorio").is_ok());
 
-        let out = write_description(&root, &story_with("hay texto que no se podra escribir"));
-        assert!(out.path.is_none(), "anuncio una ruta que no existe: {:?}", out);
-        let why = out.failed.expect("un fallo se dice");
+        let out = write_goal(&root, &story_with("hay texto que no se podra escribir"));
+        assert!(out.path.is_none(), "anuncio un goal que no existe: {:?}", out);
+        assert!(
+            out.description.path.is_none(),
+            "anuncio una ruta que no existe: {:?}",
+            out
+        );
+        let why = out.description.failed.expect("un fallo se dice");
         assert!(why.contains(CKAN_DIR), "{}", why);
         // Y el recuento sobrevive para poder decir cuanto se perdio.
-        assert_eq!(out.lines, 1);
+        assert_eq!(out.description.lines, 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4732,6 +5171,111 @@ pub(crate) mod tests {
         assert_eq!(CKAN_DIR, ".ckan");
         assert!(STORY_FILE.starts_with(&format!("{}/", CKAN_DIR)), "{}", STORY_FILE);
         assert!(ATTACHMENTS_DIR.starts_with(&format!("{}/", CKAN_DIR)), "{}", ATTACHMENTS_DIR);
+        // T18 mete DOS cosas mas ahi dentro. *Cerrar un defecto en una poblacion
+        // obliga a mirar las hermanas*: la guia que ckan escribe y la memoria del
+        // manager son andamiaje de la sesion, no del proyecto, y tienen que caer
+        // bajo la MISMA exclusion. La del REPO no: esa es del proyecto y ya estaba
+        // versionada antes de que ckan existiera.
+        assert!(CKAN_STYLE_FILE.starts_with(&format!("{}/", CKAN_DIR)), "{}", CKAN_STYLE_FILE);
+        assert!(MEMORY_DIR.starts_with(&format!("{}/", CKAN_DIR)), "{}", MEMORY_DIR);
+        assert!(
+            !REPO_STYLE_FILE.starts_with(&format!("{}/", CKAN_DIR)),
+            "la guia del repo es del proyecto y no se excluye: {}",
+            REPO_STYLE_FILE
+        );
+    }
+
+    #[test]
+    fn the_scaffolding_never_points_at_a_goal_that_is_not_on_disk() {
+        // *Adivinar un dato que no consta es peor que perderlo.* Si el goal no se
+        // pudo escribir, `/manager` NO se manda: apuntar `goal:` a un fichero
+        // ausente deja la sesion parada preguntando, que es exactamente el mismo
+        // daño que no mandar el argumento — solo que ademas parece que funciono.
+        //
+        // MEDIDO: sin este test, un `goal.path.clone().or(Some(STORY_FILE))`
+        // sobrevivia a la suite entera.
+        let root = scratch("mgr-nogoal");
+        let sin_goal = Goal {
+            path: None,
+            description: Description {
+                path: None,
+                lines: 3,
+                truncated: false,
+                failed: Some("could not write .ckan/story.md: No space left on device".into()),
+            },
+        };
+        let out = write_manager_scaffold(&root, &sin_goal);
+        assert!(out.paths.is_none(), "apunto a un goal que no existe: {:?}", out);
+        // Y SE DICE: una sesion que arranca sin plantear el trabajo no puede
+        // parecer un arranque normal.
+        let why = out.failed.expect("un fallo se dice");
+        assert!(why.contains(STORY_FILE), "{}", why);
+        // Ni deja rastro de andamiaje que nadie va a leer.
+        assert!(!root.join(CKAN_STYLE_FILE).exists(), "escribio la guia igualmente");
+        assert!(!root.join(MEMORY_DIR).exists(), "creo la memoria igualmente");
+
+        // SONDA DE CONTROL: la medida tiene que distinguir. Con el goal escrito, el
+        // MISMO camino SI deja las tres rutas.
+        let con_goal = Goal {
+            path: Some(STORY_FILE.to_string()),
+            description: Description::default(),
+        };
+        let probe = write_manager_scaffold(&root, &con_goal);
+        let paths = probe.paths.expect("la sonda tiene que resolver las tres rutas");
+        assert_eq!(paths.goal, STORY_FILE);
+        assert_eq!(paths.style, CKAN_STYLE_FILE);
+        assert_eq!(paths.memory, MEMORY_DIR);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_sister_windows_are_never_told_to_run_the_manager_skill() {
+        // LAS HERMANAS. `s` empieza por `/manager ` desde T18 y `p` y `v` NO, y la
+        // diferencia es deliberada: la skill plantea un trabajo de DESARROLLO, y
+        // estos dos caminos no desarrollan nada — `p` prepara el despliegue de
+        // trabajo YA MERGEADO y `v` comprueba produccion EN SOLO LECTURA.
+        //
+        // *Cuando dos features comparten mecanismo, la mutacion que hay que pactar
+        // es que una reciba el prompt de la otra*: las tres abren su ventana con
+        // `claude "<mensaje>"`, asi que sin este test un `/manager ` copiado por
+        // simetria pondria un bucle autonomo de desarrollo en una sesion con
+        // acceso a produccion.
+        let msg = deploy_context_msg(Path::new("/w/.ckan/deploy.md"));
+        assert!(!msg.contains("/manager"), "{}", msg);
+        // Y NINGUNA linea empieza por un comando slash, que es como se lanzaria un
+        // bucle. Buscar "/" a secas no valdria: la ruta lleva barras.
+        for l in msg.lines() {
+            assert!(!l.trim_start().starts_with('/'), "{}", l);
+        }
+        // SONDA DE CONTROL: la medida tiene que distinguir. El mensaje de `s` con
+        // el MISMO metodo SI lo lleva, asi que lo de arriba no es una asercion
+        // vacia sobre un texto que nunca podria llevarlo.
+        let de_s = context_msg(
+            &story(),
+            "/w",
+            "feat/rm-9",
+            &Attachments::default(),
+            &Description::default(),
+            &a_manager(),
+        );
+        assert!(de_s.starts_with("/manager "), "la sonda no disparo: {}", de_s);
+    }
+
+    #[test]
+    fn the_three_manager_paths_are_relative_to_the_worktree() {
+        // Las rutas viajan RELATIVAS porque el pane arranca con el `cwd` puesto en
+        // el worktree. Una absoluta gastaria columnas del `argv` para decir algo
+        // que la sesion ya sabe, y ademas dejaria de funcionar si el worktree se
+        // moviera. Se ata aqui porque es un invariante de las CONSTANTES, y una
+        // barra inicial colada en cualquiera de ellas lo rompe en silencio.
+        for p in [STORY_FILE, CKAN_STYLE_FILE, MEMORY_DIR, REPO_STYLE_FILE] {
+            assert!(!p.starts_with('/'), "{} tiene que ser relativa", p);
+            assert!(!p.contains(".."), "{} no puede salir del worktree", p);
+        }
+        // Y la memoria es un DIRECTORIO: sin la barra final, la skill la leeria
+        // como un fichero.
+        assert!(MEMORY_DIR.ends_with('/'), "{}", MEMORY_DIR);
     }
 
     #[test]

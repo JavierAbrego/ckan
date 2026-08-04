@@ -272,6 +272,38 @@ impl DisposableServer {
             .unwrap_or_default()
     }
 
+    /// EL COMANDO CON EL QUE ARRANCO CADA PANE, tal y como lo guarda tmux.
+    ///
+    /// Es la unica forma de leer LO QUE EL PRODUCTO LE MANDO A LA SESION sin
+    /// depender de que dentro del pane haya un Claude de verdad: el contexto viaja
+    /// en el `argv` de `claude`, y `#{pane_start_command}` es ese `argv`.
+    ///
+    /// Se lee de TMUX y no del `String` que compuso el producto a proposito: un
+    /// test que llama a `context_msg` y compara con lo que espera mide la funcion,
+    /// no la cadena. Si alguien quitara la llamada de `open_pane`, ese test
+    /// seguiria verde y el pane recibiria otra cosa.
+    pub fn pane_start_commands(&self) -> Vec<String> {
+        std::process::Command::new("tmux")
+            .args([
+                "-L",
+                &self.socket,
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_start_command}",
+            ])
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// EL INDICE DE LA VENTANA ACTIVA de la sesion del test.
     ///
     /// Es como se mide que el foco NO salta: se lee antes y despues de la accion y
