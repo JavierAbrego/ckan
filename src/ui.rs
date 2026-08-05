@@ -1676,6 +1676,7 @@ const JIRA_HELP: &str = "\
    ←  →        move between cards; at the edge of a section
                it switches column (TODO / IN PROGRESS / WAITING)
    ↑  ↓        move up/down within the card column
+   Enter       jump to the session working on it
    s           start the selected story
    m           merge its pull request (asks first)
    p           prepare its deployment once merged (asks first)

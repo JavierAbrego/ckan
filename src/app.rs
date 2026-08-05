@@ -1641,6 +1641,29 @@ impl App {
                 ids.push(id.clone());
             }
         }
+        // Y LOS BLOQUEADOS, que es donde acaba una sesion a la que se le pidio la
+        // frase. MEDIDO usando ckan: la sesion de IK-3 escribio su `done`, el
+        // fichero se quedo en disco horas y nadie lo leyo nunca.
+        //
+        // Son dos huecos que se suman y por eso ninguno se veia solo:
+        //
+        //   1. `awaiting_answer` VIVE SOLO EN MEMORIA. Al reiniciar ckan, la lista
+        //      de a quien se le pidio algo nace vacia, asi que la sesion avisada
+        //      antes del reinicio deja de estar en la poblacion del bucle.
+        //   2. Contestar apaga continuous (`clear_continuous` mas abajo) y mete el
+        //      pane en `blocked`. O sea que una sesion que ya dijo "blocked" una
+        //      vez sale de `continuous` PARA SIEMPRE — y cuando despues escribe su
+        //      `done`, ya no queda ninguna lista que la contenga.
+        //
+        // `blocked` SI se persiste, asi que anadirla cierra los dos: la senal de
+        // una sesion bloqueada se lee tambien despues de reiniciar. Y es la lista
+        // correcta por lo que significa: un pane bloqueado es exactamente aquel
+        // del que ESTAMOS ESPERANDO NOTICIAS.
+        for id in self.store.blocked.clone() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
         let mut dirty = false;
         // Bloqueos detectados en esta pasada, para publicarlos una vez cerrado
         // el estado local. Se acumulan en vez de publicarse al vuelo porque el
@@ -1672,6 +1695,12 @@ impl App {
             if let Some(sig) = tmux::read_signal(&self.state, &id) {
                 tmux::clear_signal(&self.state, &id);
                 self.store.clear_continuous(&id);
+                // Y SALE DE `blocked` AL CONTESTAR. Ahora esa lista entra en la
+                // poblacion de este bucle, asi que un pane que se quedara dentro
+                // se remiraria cada refresco para siempre. El brazo `Blocked` de
+                // mas abajo lo vuelve a meter si la respuesta fue otro bloqueo, o
+                // sea que la marca solo sobrevive mientras es cierta.
+                self.store.clear_blocked(&id);
                 self.cont_armed.remove(&id);
                 // Contesto: deja de esperarsele respuesta. Si no se quitara, su
                 // senal se seguiria buscando cada refresco sobre un fichero que
@@ -3485,6 +3514,64 @@ impl App {
         } else {
             tmux::focus_pane(&self.panes[i].id);
             self.status = format!("→ {}", self.panes[i].loc);
+        }
+    }
+
+    /// Salta al pane de la story seleccionada, como `Enter` en el tablero de tmux.
+    ///
+    /// La MISMA tecla que alli, y no una nueva: hace exactamente lo mismo —llevar
+    /// el foco a la sesion que trabaja— y el usuario ya la tiene en los dedos.
+    /// Faltaba solo porque `on_jira_board_key` nacio sin atarla.
+    ///
+    /// El pane se resuelve POR EL REGISTRO (`pane_for_story`) y no indexando
+    /// `self.panes[i]` como hace la version de tmux: alli el indice de la tarjeta
+    /// ES el del pane, y aqui apunta a la lista de STORIES. Con el indice crudo se
+    /// saltaria a un pane cualquiera —o se saldria del vector— segun cuantas
+    /// stories haya delante.
+    ///
+    /// `Silent` vale igual que `Marked`: un pane recien abierto tarda en pintar su
+    /// marca, y exigirla dejaria la tecla muerta justo despues de arrancar la
+    /// story, que es cuando mas se quiere mirar. Mismo criterio que
+    /// `continuous_target`.
+    pub fn focus_story_pane(&mut self) {
+        let Source::Jira(j) = &self.source else {
+            return;
+        };
+        let Some((lane, i)) = self.selected() else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let Some(story) = j.board.stories(lane, self.col).get(i) else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let key = story.key.clone();
+        match self.pane_for_story(&key) {
+            StoryPane::Marked(p) => {
+                let (id, loc) = (p.id.clone(), p.loc.clone());
+                self.status = format!("→ {}  {}", key, loc);
+                tmux::focus_pane(&id);
+            }
+            // Vivo pero sin marca todavia: se salta igual. Lo unico que no se
+            // tiene es la posicion para el mensaje, asi que se nombra por su id.
+            StoryPane::Silent => {
+                let id = j
+                    .assignments
+                    .for_story(&key)
+                    .map(|a| a.pane_id.clone())
+                    .unwrap_or_default();
+                if id.is_empty() {
+                    self.status = format!("{} · no pane to jump to", key);
+                    return;
+                }
+                self.status = format!("→ {}  {}", key, id);
+                tmux::focus_pane(&id);
+            }
+            // Se dice QUE HACER, que es lo accionable: sin sesion abierta la tecla
+            // no tiene destino, y `s` es la que lo crea.
+            StoryPane::None => {
+                self.status = format!("{} · no pane yet · [s] starts one", key);
+            }
         }
     }
 
@@ -9079,6 +9166,92 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         a.live_panes = vec![pane_id.to_string()];
         waited_for(&mut a, pane_id, waited);
         a
+    }
+
+    #[test]
+    fn enter_jumps_to_the_pane_of_the_selected_story() {
+        // ENTER SALTA AL PANE, la misma tecla y el mismo significado que en el
+        // tablero de tmux. Faltaba en el de Jira: `on_jira_board_key` nacio sin
+        // atarla, asi que la tecla no hacia NADA.
+        //
+        // Entra POR EL DESPACHADOR (`on_key`) y no llamando al metodo: lo que se
+        // rompio es el MAPEO, y un test que llamara a `focus_story_pane`
+        // directamente seguiria verde con la tecla desatada — que es exactamente
+        // el estado que este test existe para impedir.
+        //
+        // Se mide el STATUS y no el salto: `focus_pane` habla con tmux, y lo que
+        // decide si la tecla funciona es que RESUELVA LA STORY correcta. El pane
+        // real lo cubre el click-path de `c`, que usa la misma resolucion.
+        let mut a = a_stalled_session("%19051", 0);
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%19051".into(),
+                worktree_path: "/tmp/wt".into(),
+                branch: "rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        a.status.clear();
+        crate::on_key(
+            &mut a,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+        assert!(
+            a.status.starts_with('→'),
+            "Enter tiene que llevar al pane de la story y decirlo: {:?}",
+            a.status
+        );
+    }
+
+    #[test]
+    fn a_blocked_session_that_finally_says_done_is_heard() {
+        // EL DEFECTO QUE APARECIO USANDO CKAN: la sesion de una story bloqueada
+        // escribio su `done`, el fichero se quedo en disco horas, y NADIE LO LEYO.
+        //
+        // La poblacion del bucle era `continuous` mas `awaiting_answer`, y un pane
+        // bloqueado no esta en ninguna de las dos:
+        //
+        //   - Contestar `blocked` APAGA continuous, asi que sale de esa lista para
+        //     siempre.
+        //   - `awaiting_answer` solo vive en memoria: al reiniciar ckan nace
+        //     vacia, y la sesion avisada antes del reinicio desaparece de ella.
+        //
+        // Los dos huecos se tapan solos por separado —mientras ckan siga abierto,
+        // `awaiting_answer` la lleva— y por eso hacia falta usarlo para verlo.
+        //
+        // Aqui se monta EXACTAMENTE ese estado: bloqueado, fuera de continuous, y
+        // `awaiting_answer` vacia como despues de un reinicio.
+        let mut a = a_stalled_session("%19041", MUCHO_DESPUES);
+        a.store.continuous.clear();
+        a.awaiting_answer.clear();
+        a.store.set_blocked("%19041");
+
+        crate::tmux::ensure_signal_dir(a.state());
+        std::fs::write(
+            crate::tmux::signal_path(a.state(), "%19041"),
+            "done\n",
+        )
+        .expect("la senal de prueba");
+
+        a.drive_continuous();
+
+        assert!(
+            !crate::tmux::signal_path(a.state(), "%19041").exists(),
+            "la senal tiene que CONSUMIRSE: mientras siga en disco, la sesion ya \
+             dijo que termino y ckan le sigue preguntando"
+        );
+        // Y deja de estar bloqueado, que es lo que la senal significa. Sin esto el
+        // pane se quedaria en la lista que ahora recorre el bucle, remirandose en
+        // cada refresco para siempre.
+        assert!(
+            !a.store.is_blocked("%19041"),
+            "quien contesta deja de estar bloqueado: {:?}",
+            a.store.blocked
+        );
     }
 
     #[test]

@@ -722,6 +722,11 @@ fn on_jira_board_key(app: &mut App, k: KeyEvent) {
         // directorios y mover tarjetas en Jira" es como se dispara algo sin
         // querer. Aqui solo se PREPARA: nada se crea hasta confirmar.
         KeyCode::Char('s') => app.start_selected(),
+        // Enter SALTA AL PANE, exactamente igual que en el tablero de tmux. Esta
+        // es la otra mitad de la decision de arriba: `s` no es Enter PORQUE Enter
+        // ya significa "llevame a la sesion", y ese significado tiene que valer en
+        // los dos tableros o la tecla miente en uno de ellos. Faltaba, sin mas.
+        KeyCode::Enter => app.focus_story_pane(),
         // `c` de continuous, la MISMA tecla que en el tablero de tmux y con el
         // mismo significado. NO se reutiliza `s`: `s` arranca la story, y juntar
         // "arrancar" con "empezar a teclear en tu sesion" en una tecla es como se
