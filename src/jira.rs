@@ -106,7 +106,13 @@ const COMMENT_PATH: &str = "/comment";
 /// suyos de los que escribe el equipo, y sin una marca puesta desde el primer
 /// comentario habria que tratar dos formatos — los de antes de la marca y los de
 /// despues. Ponerla ya sale gratis.
-const COMMENT_PREFIX: &str = "ckan · ";
+///
+/// Y ESE MOMENTO LLEGO: `orchestrator` la usa para dejar fuera del contexto de la
+/// sesion los comentarios que escribio ckan. Sin filtrarlos, la sesion leeria sus
+/// propios hitos —"blocked: ...", "pull request abierto"— como si fueran
+/// instrucciones del equipo. Publica para que el filtro compare contra ESTA
+/// constante y no contra una copia que se quedaria vieja.
+pub const COMMENT_PREFIX: &str = "ckan · ";
 
 /// Lo que se dice cuando un POST de comentario contesta 2xx con un cuerpo que ni
 /// siquiera es JSON.
@@ -149,7 +155,18 @@ Check that [jira].token is still valid";
 /// el comentario de arriba se felicitaba por no traer, y es un coste aceptado a
 /// sabiendas: sin el texto, la sesion ve las capturas de la story y no lo que
 /// las explica. `MAX_DESCRIPTION_BYTES` acota lo que de ahi acaba en disco.
-const SEARCH_FIELDS: &str = "summary,status,attachment,description";
+/// `comment` entra por la misma puerta que los otros dos y con el mismo
+/// argumento: viaja en la peticion que ya se hacia, sin llamadas extra. Lo pidio
+/// el usuario —*"los comentarios de jira todos"*— y la razon es que en sus
+/// tickets la discusion vive ahi: la descripcion dice el que, y los comentarios
+/// las decisiones que se tomaron despues. Una sesion que solo lee la descripcion
+/// repite trabajo ya descartado en la conversacion.
+///
+/// TODOS y no los ultimos N, que es lo que se pidio explicitamente. Lo que acota
+/// el tamano es `MAX_COMMENTS_BYTES` sobre el texto ya aplanado, no un recuento:
+/// asi una conversacion larga de mensajes cortos cabe entera, que es el caso
+/// normal, y lo que se frena es el volcado patologico.
+const SEARCH_FIELDS: &str = "summary,status,attachment,description,comment";
 
 /// Tope de lo que se escribe de una descripcion, en BYTES.
 ///
@@ -410,6 +427,41 @@ pub struct Story {
     /// ocupa, asi que comparar el tamano final contra el tope daria falsos
     /// negativos. Un recorte se dice, como cualquier descarte.
     pub description_truncated: bool,
+    /// LA CONVERSACION de la tarjeta, en el orden en que Jira la devuelve (del
+    /// mas antiguo al mas nuevo), con el cuerpo YA APLANADO.
+    ///
+    /// TODOS los comentarios, que es lo que el usuario pidio. En sus tickets la
+    /// discusion vive aqui: la descripcion dice el QUE y los comentarios las
+    /// decisiones tomadas despues. Una sesion que solo lee la descripcion repite
+    /// trabajo que la conversacion ya descarto.
+    ///
+    /// Vacio cubre los dos casos que no hace falta distinguir, igual que en la
+    /// descripcion: la story sin comentarios (Jira ni manda el campo) y aquella
+    /// cuyos comentarios aplanan a nada.
+    ///
+    /// Tampoco cuesta una peticion extra: ver `SEARCH_FIELDS`.
+    pub comments: Vec<Comment>,
+}
+
+/// Un comentario de una story, con lo justo para reconstruir la conversacion.
+///
+/// Se queda con autor, fecha y cuerpo, y descarta el resto de lo que Jira manda
+/// (`id`, `self`, `updateAuthor`, `visibility`, `jsdPublic`): quien lee esto es
+/// una sesion de Claude que necesita ENTENDER la discusion, no auditarla.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    /// El nombre visible de quien lo escribio, o `(unknown)` si Jira no lo trae.
+    pub author: String,
+    /// La marca de tiempo TAL Y COMO la manda Jira, sin parsear.
+    ///
+    /// Sin parsear a proposito: lo unico que se hace con ella es ensenarla, y un
+    /// formato que no entendamos se lee mejor crudo que convertido en un error.
+    pub created: String,
+    /// El texto YA APLANADO desde ADF, por lo mismo que la descripcion: ese
+    /// formato no sale de este modulo.
+    pub body: String,
+    /// Si el cuerpo se recorto por pasar del tope de `flatten_adf`.
+    pub truncated: bool,
 }
 
 /// Un fichero adjunto a una story, con lo justo para decidir si se baja y donde.
@@ -2327,6 +2379,49 @@ struct Fields {
     /// literalmente `null`, que `Option` tambien recoge.
     #[serde(default)]
     description: Option<serde_json::Value>,
+    /// La conversacion de la tarjeta. Viaja en la MISMA peticion que ya se hacia,
+    /// igual que `attachment` y `description`.
+    ///
+    /// `Option` porque Jira OMITE el campo en una story sin comentarios, que es
+    /// el estado de toda tarjeta recien creada.
+    #[serde(default)]
+    comment: Option<RawComments>,
+}
+
+/// El sobre en el que Jira envuelve los comentarios: `comment.comments[]`.
+///
+/// Se modela el sobre en vez de leer el array directamente porque es la forma
+/// que la API devuelve, y aplanarlo aqui haria que el `Deserialize` mintiera
+/// sobre lo que hay en el JSON.
+#[derive(Debug, Default, Deserialize)]
+struct RawComments {
+    #[serde(default)]
+    comments: Vec<RawComment>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawComment {
+    /// Quien lo escribio. `Option` porque un comentario de un usuario borrado
+    /// puede venir sin autor, y perder el comentario entero por eso seria peor
+    /// que atribuirlo a alguien desconocido.
+    #[serde(default)]
+    author: Option<CommentAuthor>,
+    /// El cuerpo, en ADF sin interpretar. Mismo tratamiento que `description`, y
+    /// por lo mismo: aplanarlo es del modulo que habla con Jira.
+    #[serde(default)]
+    body: Option<serde_json::Value>,
+    /// Cuando se escribio, tal y como Jira lo manda. No se parsea a fecha: lo
+    /// unico que se hace con esto es ENSENARLO, y un formato que no entendamos
+    /// se ve mejor crudo que convertido en un error.
+    #[serde(default)]
+    created: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommentAuthor {
+    #[serde(rename = "displayName")]
+    #[serde(default)]
+    display_name: Option<String>,
 }
 
 /// Forma real de un elemento de `fields.attachment`, MEDIDA contra el Jira real.
@@ -2539,6 +2634,37 @@ impl From<Issue> for Story {
                 .collect(),
             description,
             description_truncated,
+            comments: i
+                .fields
+                .comment
+                .map(|c| c.comments)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Comment::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<RawComment> for Comment {
+    fn from(c: RawComment) -> Comment {
+        // El cuerpo se aplana AQUI, igual que la descripcion: `orchestrator` no
+        // recibe ADF. Dos aplanadores acabarian divergiendo.
+        let (body, truncated) = match &c.body {
+            Some(v) => flatten_adf(v),
+            None => (String::new(), false),
+        };
+        Comment {
+            // Un comentario de un usuario borrado puede venir sin autor. Se
+            // degrada a un texto visible en vez de perder el comentario: lo que
+            // importa es LO QUE DICE, y quien lo dijo es contexto.
+            author: c
+                .author
+                .and_then(|a| a.display_name)
+                .unwrap_or_else(|| "(unknown)".into()),
+            created: c.created.unwrap_or_default(),
+            body,
+            truncated,
         }
     }
 }
@@ -2765,6 +2891,60 @@ mod tests {
     }
 
     #[test]
+    fn the_comments_of_a_card_are_read_with_their_author() {
+        // LA FORMA REAL: Jira envuelve los comentarios en `comment.comments[]`, y
+        // cada cuerpo es ADF. Se mide contra ese JSON y no contra structs
+        // construidas a mano: lo que puede romperse es el MAPEO, y un test que
+        // construya `Comment` directamente no lo tocaria.
+        let raw = r#"{
+            "issues": [{
+              "key": "RM-9",
+              "fields": {
+                "summary": "Arreglar el reproductor",
+                "comment": {
+                  "comments": [
+                    {
+                      "id": "10001",
+                      "author": {"displayName": "Ana", "accountId": "x"},
+                      "body": {"type":"doc","version":1,"content":[
+                        {"type":"paragraph","content":[{"type":"text","text":"Con websockets."}]}]},
+                      "created": "2026-08-05T10:00:00.000+0000"
+                    },
+                    {
+                      "id": "10002",
+                      "body": {"type":"doc","version":1,"content":[
+                        {"type":"paragraph","content":[{"type":"text","text":"Sin autor."}]}]},
+                      "created": "2026-08-05T11:00:00.000+0000"
+                    }
+                  ]
+                }
+              }
+            }]
+        }"#;
+        let page: SearchPage = serde_json::from_str(raw).expect("la forma real de Jira");
+        let s: Story = page.issues.into_iter().next().expect("una story").into();
+        assert_eq!(s.comments.len(), 2, "los dos comentarios: {:?}", s.comments);
+        assert_eq!(s.comments[0].author, "Ana");
+        assert_eq!(s.comments[0].body, "Con websockets.");
+        // SIN AUTOR NO SE PIERDE EL COMENTARIO: un usuario borrado deja el campo
+        // fuera, y lo que importa es LO QUE DICE. Degradar es mejor que descartar.
+        assert_eq!(s.comments[1].author, "(unknown)");
+        assert_eq!(s.comments[1].body, "Sin autor.");
+    }
+
+    #[test]
+    fn a_card_with_no_comments_is_not_a_failure() {
+        // SONDA DE CONTROL: Jira OMITE el campo en una story sin comentarios, que
+        // es el estado de toda tarjeta recien creada. Sin el `default`, la story
+        // mas comun del tablero fallaria al deserializar y se perderia el proyecto
+        // entero — el mismo defecto que el `default` de `attachment` ya cubria.
+        let raw = r#"{"issues":[{"key":"RM-9","fields":{"summary":"x"}}]}"#;
+        let page: SearchPage = serde_json::from_str(raw).expect("sin comentarios tambien vale");
+        let s: Story = page.issues.into_iter().next().expect("una story").into();
+        assert!(s.comments.is_empty(), "{:?}", s.comments);
+    }
+
+    #[test]
     fn only_the_used_fields_are_deserialised() {
         // Forma real (recortada) de una respuesta de Jira, con campos de sobra
         // que tenemos que ignorar sin fallar.
@@ -2808,6 +2988,7 @@ mod tests {
                 // ensenar, igual que si el campo no viniera.
                 description: String::new(),
                 description_truncated: false,
+                comments: Vec::new(),
             }]
         );
     }

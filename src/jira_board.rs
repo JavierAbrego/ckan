@@ -202,6 +202,7 @@ mod tests {
             attachments: Vec::new(),
             description: String::new(),
             description_truncated: false,
+            comments: Vec::new(),
         }
     }
 

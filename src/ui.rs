@@ -4090,6 +4090,7 @@ mod tests {
             attachments: Vec::new(),
             description: description.into(),
             description_truncated: truncated,
+            comments: Vec::new(),
             // Estas confirmaciones miden la descripcion, no el Pull Request: sin
             // PR registrado el cuadro queda como estaba antes de que la fila
             // existiera, que es justo lo que esos tests dan por supuesto.
@@ -4144,6 +4145,7 @@ mod tests {
             ],
             description: "linea\n".repeat(900),
             description_truncated: true,
+            comments: Vec::new(),
             pr_effect: crate::app::PrEffect::Dropped,
         }
     }
@@ -4296,6 +4298,7 @@ mod tests {
                     ],
                     description: "linea\n".repeat(900),
                     description_truncated: true,
+                    comments: Vec::new(),
                 }],
             )],
         };
@@ -5007,6 +5010,7 @@ mod tests {
                     attachments: Vec::new(),
                     description: String::new(),
                     description_truncated: false,
+                    comments: Vec::new(),
                 }],
             )],
         };
@@ -5507,6 +5511,7 @@ mod tests {
                 attachments: Vec::new(),
                 description: String::new(),
                 description_truncated: false,
+                comments: Vec::new(),
             })
             .collect();
         App::empty(scratch_state(), Source::Jira(Jira {
@@ -5735,6 +5740,7 @@ mod tests {
                     attachments: Vec::new(),
                     description: String::new(),
                     description_truncated: false,
+                    comments: Vec::new(),
                 });
             }
         };

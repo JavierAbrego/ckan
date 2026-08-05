@@ -501,6 +501,13 @@ pub struct Start {
     pub description: String,
     /// Si esa descripcion venia recortada por pasar del tope.
     pub description_truncated: bool,
+    /// La CONVERSACION de la tarjeta, ya aplanada por `jira.rs`.
+    ///
+    /// Se copia aqui por el mismo motivo que los adjuntos y la descripcion: lo que
+    /// el usuario acepta tiene que ser EXACTAMENTE lo que se escribe, y una
+    /// recarga entre la pregunta y la respuesta la cambiaria bajo los pies. Vino
+    /// en el mismo `fields` que el resto, asi que no cuesta ninguna peticion.
+    pub comments: Vec<crate::jira::Comment>,
     /// Que le va a pasar al Pull Request de esta story al arrancarla. Ver
     /// `PrEffect`.
     ///
@@ -3908,6 +3915,7 @@ impl App {
             attachments: story.attachments.clone(),
             description: story.description.clone(),
             description_truncated: story.description_truncated,
+            comments: story.comments.clone(),
             // El efecto sobre el Pull Request sale del MISMO dato con el que
             // `run_start` decide (`polling_stopped` sobre una story publicada), y
             // no de una regla paralela: la confirmacion tiene que anunciar lo que
@@ -3953,6 +3961,7 @@ impl App {
             attachments: &s.attachments,
             description: &s.description,
             description_truncated: s.description_truncated,
+            comments: &s.comments,
         };
         let existing = j.assignments.for_story(&s.story_key).cloned();
         // `None` en produccion: la ventana sale en la sesion del tablero, que es lo
@@ -6407,6 +6416,7 @@ mod tests {
                         attachments: Vec::new(),
                         description: String::new(),
                         description_truncated: false,
+                        comments: Vec::new(),
                     },
                     Story {
                         key: "RM-12".into(),
@@ -6416,6 +6426,7 @@ mod tests {
                         attachments: Vec::new(),
                         description: String::new(),
                         description_truncated: false,
+                        comments: Vec::new(),
                     },
                 ],
             )],
@@ -6455,6 +6466,7 @@ mod tests {
             attachments: Vec::new(),
             description: String::new(),
             description_truncated: false,
+            comments: Vec::new(),
             // Ninguna de estas stories tiene Pull Request registrado.
             pr_effect: crate::app::PrEffect::None,
         });
@@ -8469,6 +8481,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             attachments: Vec::new(),
             description: String::new(),
             description_truncated: false,
+            comments: Vec::new(),
             // Ninguna de estas stories tiene Pull Request registrado.
             pr_effect: crate::app::PrEffect::None,
         });
@@ -8580,6 +8593,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             attachments: Vec::new(),
             description: String::new(),
             description_truncated: false,
+            comments: Vec::new(),
             // Ninguna de estas stories tiene Pull Request registrado.
             pr_effect: crate::app::PrEffect::None,
         });
@@ -11576,10 +11590,28 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// Cuantas veces se invoco `gh pr merge`. CONTADO por el `gh` de mentira, que
     /// es lo unico que distingue "no mergeo" de "mergeo una vez" y de "mergeo dos".
     fn merges(repo: &std::path::Path) -> usize {
-        gh_log(repo)
-            .iter()
+        let lineas: Vec<String> = gh_log(repo)
+            .into_iter()
             .filter(|l| l.starts_with("pr merge"))
-            .count()
+            .collect();
+        // CADA `pr merge` LLEVA SU ESTRATEGIA, y se comprueba aqui —donde ya se
+        // cuentan— para que lo herede TODO test que mida un merge en vez de vivir
+        // en uno solo que alguien pueda no mirar.
+        //
+        // No es cosmetico: `gh pr merge` SIN TTY aborta con *"--merge, --rebase,
+        // or --squash required when not running interactively"*, y ckan nunca
+        // tiene TTY. Sin el flag el merge no funciona NUNCA — le paso al usuario,
+        // y la suite entera seguia verde porque el `gh` falso contesta a
+        // `'pr merge'*` con o sin estrategia.
+        for l in &lineas {
+            assert!(
+                l.contains("--squash") || l.contains("--merge") || l.contains("--rebase"),
+                "un `pr merge` sin estrategia falla fuera de una terminal, que es \
+                 donde ckan siempre corre: {:?}",
+                l
+            );
+        }
+        lineas.len()
     }
 
     /// Manda UNA tecla POR EL DESPACHADOR DE VERDAD, el de `main.rs`.
@@ -12234,6 +12266,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             attachments: Vec::new(),
             description: String::new(),
             description_truncated: false,
+            comments: Vec::new(),
         };
         // Las DOS en desarrollo: asi la columna sirve de sonda: la que publica se
         // va a revision y la que falla se queda, que es la decision de T12.
@@ -13615,6 +13648,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             attachments: Vec::new(),
             description: String::new(),
             description_truncated: false,
+            comments: Vec::new(),
             // Ninguna de estas stories tiene Pull Request registrado.
             pr_effect: crate::app::PrEffect::None,
         };
@@ -14357,6 +14391,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             attachments: s.attachments.clone(),
             description: s.description.clone(),
             description_truncated: s.description_truncated,
+            comments: Vec::new(),
             pr_effect: s.pr_effect,
         };
         // `confirm_start` deja el arranque PEDIDO y es `main.rs` quien lo ejecuta:
@@ -20830,6 +20865,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                     attachments: Vec::new(),
                     description: String::new(),
                     description_truncated: false,
+                    comments: Vec::new(),
                 }],
             )],
         };

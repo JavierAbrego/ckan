@@ -37,7 +37,7 @@
 //! perdida de un worktree y una sesion que ya estaban bien.
 
 use crate::github::{Gh, GhError};
-use crate::jira::{Attachment, JiraClient, JiraError};
+use crate::jira::{self, Attachment, JiraClient, JiraError};
 use crate::store::Assignment;
 use crate::tmux;
 use crate::worktree::{self, WorktreeError};
@@ -519,6 +519,10 @@ pub struct StoryRef<'a> {
     pub description: &'a str,
     /// Si esa descripcion venia recortada por pasar del tope de Jira.
     pub description_truncated: bool,
+    /// LA CONVERSACION de la tarjeta, del comentario mas antiguo al mas nuevo y
+    /// con el cuerpo ya aplanado. Se pasa entera y sin filtrar, igual que los
+    /// adjuntos: quien decide que entra en el fichero es este modulo.
+    pub comments: &'a [jira::Comment],
 }
 
 /// Arranca una story: worktree, ventana y transicion, en ese orden.
@@ -1063,11 +1067,29 @@ fn write_goal(worktree: &Path, story: &StoryRef) -> Goal {
     // blanco: es un markdown que alguien lee de arriba abajo, y el trabajo va
     // antes que como entregarlo. Una story sin descripcion deja SOLO la
     // instruccion, sin encabezado huerfano delante.
-    let body = if has_description {
-        format!("{}\n\n{}", text, COMMIT_INSTRUCTION)
-    } else {
-        COMMIT_INSTRUCTION.to_string()
-    };
+    // Y LA CONVERSACION EN MEDIO: la descripcion dice el QUE, los comentarios las
+    // decisiones que se tomaron despues. Sin ellos la sesion repite trabajo que la
+    // discusion ya descarto, que es lo que el usuario pidio cerrar.
+    //
+    // Van DETRAS de la descripcion y DELANTE de la instruccion de commitear, que
+    // es el orden en que alguien los leeria: el encargo, lo que se hablo, y como
+    // entregarlo.
+    let conversation = comments_section(story.comments);
+
+    let mut body = String::new();
+    if has_description {
+        body.push_str(text);
+    }
+    if !conversation.is_empty() {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(&conversation);
+    }
+    if !body.is_empty() {
+        body.push_str("\n\n");
+    }
+    body.push_str(COMMIT_INSTRUCTION);
 
     // Atomica (`.tmp` + rename) como el resto de escrituras del proyecto: una
     // escritura cortada a mitad dejaria media descripcion en el worktree, y la
@@ -1112,6 +1134,74 @@ fn write_goal(worktree: &Path, story: &StoryRef) -> Goal {
 ///
 /// NUNCA aborta el arranque, igual que el goal y los adjuntos: si algo de esto no
 /// se puede dejar en disco, la sesion abre sin `/manager` y se cuenta.
+/// Tope de lo que se escribe de la CONVERSACION entera, en BYTES.
+///
+/// Acota el conjunto y no el numero de comentarios, que es lo que permite
+/// cumplir el "todos" que se pidio: una discusion larga de mensajes cortos —el
+/// caso normal— cabe entera, y lo que frena es el volcado patologico (alguien
+/// pegando un log de mil lineas en un comentario). Un tope por recuento cortaria
+/// conversaciones normales y dejaria pasar la patologica.
+///
+/// 64 KB son unas mil lineas de texto: el doble que la descripcion, porque aqui
+/// se acumulan N mensajes en vez de uno.
+const MAX_COMMENTS_BYTES: usize = 64 * 1024;
+
+/// La conversacion de la tarjeta como markdown, o vacio si no hay nada que decir.
+///
+/// # Que se deja fuera, y por que
+///
+/// **Los comentarios que escribio ckan** (`jira::COMMENT_PREFIX`). Son sus
+/// propios hitos —"blocked: ...", "pull request abierto"— y devolverselos a la
+/// sesion como contexto le haria leer sus mensajes como si fueran del equipo.
+/// Es el unico filtro: del resto se pasa TODO, que es lo que el usuario pidio.
+///
+/// **Los que aplanan a vacio**: un comentario que solo lleva una imagen o una
+/// tabla vacia no aporta texto, y su encabezado sin cuerpo solo seria ruido.
+///
+/// # El recorte
+///
+/// Se corta por COMENTARIOS ENTEROS y no a mitad de uno: medio comentario deja a
+/// la sesion leyendo una frase truncada sin saberlo. Y el recorte SE DICE, como
+/// cualquier descarte de este proyecto.
+fn comments_section(comments: &[jira::Comment]) -> String {
+    let utiles: Vec<&jira::Comment> = comments
+        .iter()
+        .filter(|c| !c.body.trim().is_empty())
+        .filter(|c| !c.body.starts_with(jira::COMMENT_PREFIX))
+        .collect();
+    if utiles.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::from("## Conversation on the card\n");
+    let mut escritos = 0usize;
+    for c in &utiles {
+        // Autor y fecha en el encabezado: quien lo dijo y cuando cambia como se
+        // lee una decision, sobre todo cuando dos comentarios se contradicen.
+        let bloque = format!(
+            "\n### {} — {}\n\n{}\n",
+            c.author,
+            c.created,
+            c.body.trim()
+        );
+        if out.len() + bloque.len() > MAX_COMMENTS_BYTES {
+            break;
+        }
+        out.push_str(&bloque);
+        escritos += 1;
+    }
+
+    // EL DESCARTE SE DICE. Sin esto la sesion creeria que esta leyendo la
+    // conversacion entera y decidiria sobre una discusion a medias.
+    if escritos < utiles.len() {
+        out.push_str(&format!(
+            "\n_({} more comment(s) not shown: the conversation is too long.)_\n",
+            utiles.len() - escritos
+        ));
+    }
+    out
+}
+
 fn write_manager_scaffold(worktree: &Path, goal: &Goal) -> Manager {
     let failed = |source: String| Manager {
         paths: None,
@@ -3334,6 +3424,7 @@ pub(crate) mod tests {
             attachments: &[],
             description: "",
             description_truncated: false,
+            comments: &[],
         }
     }
 
@@ -3459,6 +3550,7 @@ pub(crate) mod tests {
             attachments: &[],
             description: "",
             description_truncated: false,
+            comments: &[],
         };
         let msg = context_msg(
             &s,
@@ -3489,6 +3581,7 @@ pub(crate) mod tests {
             attachments: &[],
             description: "",
             description_truncated: false,
+            comments: &[],
         };
         let msg = context_msg(
             &s,
@@ -4136,6 +4229,7 @@ pub(crate) mod tests {
             attachments: &list,
             description: "",
             description_truncated: false,
+            comments: &[],
         };
         let _ = fetch_attachments(&client, root, &probe);
         assert!(
@@ -4171,6 +4265,7 @@ pub(crate) mod tests {
                 attachments: Vec::new(),
                 description: String::new(),
                 description_truncated: false,
+                comments: Vec::new(),
             };
             assert_eq!(
                 crate::jira_board::column_for(&s),
@@ -4198,6 +4293,7 @@ pub(crate) mod tests {
                 attachments: Vec::new(),
                 description: String::new(),
                 description_truncated: false,
+                comments: Vec::new(),
             };
             assert_eq!(
                 crate::jira_board::column_for(&s),
@@ -4227,6 +4323,7 @@ pub(crate) mod tests {
                 attachments: Vec::new(),
                 description: String::new(),
                 description_truncated: false,
+                comments: Vec::new(),
             };
             assert_eq!(
                 crate::jira_board::column_for(&s),
@@ -4817,6 +4914,93 @@ pub(crate) mod tests {
             description,
             ..story()
         }
+    }
+
+    /// Un comentario de mentira, con lo justo para reconstruir la conversacion.
+    fn comment(author: &str, body: &str) -> crate::jira::Comment {
+        crate::jira::Comment {
+            author: author.to_string(),
+            created: "2026-08-05T10:00:00.000+0000".to_string(),
+            body: body.to_string(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn the_conversation_on_the_card_reaches_the_session() {
+        // LO QUE EL USUARIO PIDIO: *"los comentarios de jira todos"*. En sus
+        // tickets la discusion vive ahi —la descripcion dice el QUE y los
+        // comentarios las decisiones tomadas despues—, asi que una sesion que solo
+        // lee la descripcion repite trabajo que la conversacion ya descarto.
+        //
+        // Se mide CONTRA EL FICHERO, que es lo que la sesion abre de verdad.
+        let root = scratch("story-comments");
+        let comentarios = vec![
+            comment("Ana", "Al final lo hacemos con websockets, no con polling."),
+            // EL DE CKAN, que NO puede aparecer: son sus propios hitos, y
+            // devolverselos a la sesion le haria leer sus mensajes como si fueran
+            // del equipo.
+            comment("ckan", "ckan · blocked: falta la API key"),
+            // Uno vacio: sin texto no hay nada que ensenar, y su encabezado
+            // huerfano solo seria ruido.
+            comment("Bea", "   "),
+        ];
+        let story = StoryRef {
+            description: "Arreglar el reproductor.",
+            comments: &comentarios,
+            ..story()
+        };
+
+        write_goal(&root, &story);
+        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+
+        assert!(
+            on_disk.contains("websockets"),
+            "la conversacion tiene que llegar al fichero:\n{}",
+            on_disk
+        );
+        assert!(
+            on_disk.contains("Ana"),
+            "y con su autor, que es lo que da peso a una decision:\n{}",
+            on_disk
+        );
+        assert!(
+            !on_disk.contains("falta la API key"),
+            "los comentarios de ckan NO entran: la sesion leeria sus propios \
+             hitos como instrucciones del equipo:\n{}",
+            on_disk
+        );
+        assert!(
+            !on_disk.contains("Bea"),
+            "un comentario sin texto no deja encabezado huerfano:\n{}",
+            on_disk
+        );
+        // Y NO DESPLAZA A LO QUE YA HABIA: la descripcion sigue delante y la
+        // instruccion de commitear detras. El orden es el que alguien leeria: el
+        // encargo, lo que se hablo, y como entregarlo.
+        let pos_desc = on_disk.find("Arreglar el reproductor").expect("la descripcion");
+        let pos_conv = on_disk.find("websockets").expect("la conversacion");
+        assert!(
+            pos_desc < pos_conv,
+            "la descripcion va primero:\n{}",
+            on_disk
+        );
+    }
+
+    #[test]
+    fn a_story_with_no_comments_writes_no_conversation_heading() {
+        // SONDA DE CONTROL: sin comentarios no aparece la seccion. Sin esta mitad,
+        // el test de arriba no distingue "escribe la conversacion" de "escribe
+        // siempre el encabezado", y una story sin discusion —la mayoria— llevaria
+        // un titulo vacio que solo gasta contexto de la sesion.
+        let root = scratch("story-no-comments");
+        write_goal(&root, &story_with("Arreglar el reproductor."));
+        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+        assert!(
+            !on_disk.contains("Conversation"),
+            "sin comentarios no hay seccion que abrir:\n{}",
+            on_disk
+        );
     }
 
     /// Un worktree de mentira para las pruebas que tocan disco.

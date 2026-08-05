@@ -921,10 +921,19 @@ impl Gh {
     ///   —"la peticion pudo haberse aplicado ya en el servidor"— aplicada a la
     ///   operacion mas cara que hay. Quien llama recibe el error y lo cuenta; nadie
     ///   vuelve a llamar solo.
-    /// - **NO SE PASA ESTRATEGIA** (`--squash`, `--rebase`, `--merge`). El metodo
-    ///   es POLITICA DEL REPO y GitHub ya la tiene configurada: elegirla aqui seria
-    ///   que ckan decidiera por el equipo como queda su historia, y ademas fallaria
-    ///   en los repos que no permiten el metodo elegido.
+    /// - **SE PASA `--squash`, Y HAY QUE PASAR ALGO.** Antes no se pasaba
+    ///   ninguna estrategia, con el argumento de que el metodo es politica del
+    ///   repo y GitHub ya la tiene configurada. **Esa premisa es falsa y costo un
+    ///   merge fallido al usuario**: `gh pr merge` SIN TTY no consulta la politica
+    ///   del repo, exige el flag y aborta con *"--merge, --rebase, or --squash
+    ///   required when not running interactively"*. ckan nunca tiene TTY —corre
+    ///   dentro de su propio bucle—, asi que ese camino no podia funcionar NUNCA.
+    ///   MEDIDO ejecutando `gh pr merge --help`.
+    ///
+    ///   `--squash` porque es el que encaja con como trabaja ckan: la sesion hace
+    ///   commits frecuentes mientras avanza —se lo pide el goal— y en `main` lo
+    ///   que interesa es LA STORY, no los quince pasos intermedios. Elegido por el
+    ///   usuario sobre las otras dos opciones.
     ///
     /// Y no se comprueba nada aqui: quien llama ya resolvio con `pr_state` que el
     /// PR esta `OPEN` y mergeable. Repetir la lectura dentro abriria una segunda
@@ -934,7 +943,7 @@ impl Gh {
     /// `pr_is_unconfirmed` que ya usa la creacion del PR: un `gh pr merge` cortado
     /// deja el mismo "puede haber ocurrido" que un `gh pr create` cortado.
     pub fn merge_pr(&self, worktree: &Path, branch: &str) -> Result<(), GhError> {
-        let out = self.run(worktree, &["pr", "merge", branch], GH_TIMEOUT)?;
+        let out = self.run(worktree, &["pr", "merge", "--squash", branch], GH_TIMEOUT)?;
         if !out.ok {
             return Err(GhError::MergeFailed {
                 detail: first_line(&out.combined()),
@@ -2840,11 +2849,17 @@ mod tests {
     }
 
     #[test]
-    fn the_merge_never_picks_a_strategy_for_the_repo() {
-        // EL METODO ES POLITICA DEL REPO, no de ckan: elegirlo aqui decidiria por
-        // el equipo como queda su historia, y ademas fallaria en los repos que no
-        // permiten el metodo elegido. Se mide CONTANDO lo que se le paso a `gh`,
-        // no leyendo el codigo.
+    fn the_merge_asks_for_squash_and_never_bypasses_the_repo_rules() {
+        // `gh pr merge` SIN TTY EXIGE LA ESTRATEGIA, y ckan nunca tiene TTY.
+        //
+        // Este test decia lo contrario —que no se pasara ninguna— sobre la premisa
+        // de que GitHub aplicaria la politica del repo. ES FALSA: sin terminal
+        // interactiva `gh` aborta con *"--merge, --rebase, or --squash required
+        // when not running interactively"*, o sea que ese camino NO PODIA
+        // FUNCIONAR NUNCA. Le paso al usuario al pulsar `m`, y la suite seguia
+        // verde porque el `gh` falso contesta igual con estrategia o sin ella.
+        //
+        // Se mide CONTANDO lo que se le paso a `gh`, no leyendo el codigo.
         let cwd = scratch_cwd("gh-merge-strategy");
         Gh::at(fake_gh("gh-merge-ok"))
             .merge_pr(&cwd, "feat/rm-9")
@@ -2854,10 +2869,22 @@ mod tests {
             .iter()
             .find(|l| l.starts_with("pr merge"))
             .unwrap_or_else(|| panic!("tiene que haberse invocado `pr merge`: {:?}", log));
-        for flag in ["--squash", "--rebase", "--merge", "--admin", "--auto"] {
+        assert!(
+            merge.contains("--squash"),
+            "sin estrategia el merge falla fuera de una terminal, que es donde \
+             ckan siempre corre: {}",
+            merge
+        );
+        // LO QUE SIGUE PROHIBIDO, y es lo que de verdad protegia este test: ckan
+        // no se salta las reglas del repo ni programa nada para despues.
+        // `--admin` mergearia SALTANDOSE las protecciones de la rama, y `--auto`
+        // dejaria un merge armado para cuando pasen los checks — o sea, ocurriendo
+        // cuando el usuario ya no esta mirando.
+        for flag in ["--admin", "--auto"] {
             assert!(
                 !merge.contains(flag),
-                "ckan no elige la estrategia del repo, y paso {}: {}",
+                "ckan no se salta las reglas del repo ni deja merges armados, y \
+                 paso {}: {}",
                 flag,
                 merge
             );
