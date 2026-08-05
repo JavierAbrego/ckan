@@ -4165,8 +4165,37 @@ impl App {
         let Source::Jira(j) = &self.source else {
             return None;
         };
-        let a = j.assignments.for_story(key)?;
-        let (worktree, branch) = (a.worktree_path.clone(), a.branch.clone());
+        // La asignacion es la fuente buena, pero PUEDE NO ESTAR: se poda cuando su
+        // pane muere, asi que una story cuya sesion se cerro pierde el registro
+        // aunque su worktree y su PR sigan ahi. MEDIDO con IK-4:
+        // `assignments.json` vacio, worktree en disco y PR #1 abierta.
+        //
+        // Cuando falta, la ruta y la rama SE DERIVAN de la clave, que es
+        // exactamente lo que hace `s` al arrancar. No es adivinar: es la misma
+        // funcion que decidio el nombre, asi que si el worktree existe esta ahi.
+        let (worktree, branch) = match j.assignments.for_story(key) {
+            Some(a) => (a.worktree_path.clone(), a.branch.clone()),
+            None => {
+                let repo = j
+                    .board
+                    .lanes
+                    .iter()
+                    .find(|l| key.starts_with(&format!("{}-", l.key)))
+                    .and_then(|l| j.repos.get(&l.key))?;
+                let slug = crate::worktree::slug_for_key(key);
+                let path = crate::worktree::path_for_slug(repo, &slug);
+                // Solo si EXISTE. Preguntar a `gh` desde un directorio que no esta
+                // daria un error de proceso, no un "no hay PR", y el usuario veria
+                // una causa que no es la suya.
+                if !path.is_dir() {
+                    return None;
+                }
+                (
+                    path.display().to_string(),
+                    crate::worktree::branch_for_slug(&slug),
+                )
+            }
+        };
         let url = match j.gh.open_pr_url(std::path::Path::new(&worktree), &branch) {
             Ok(Some(u)) => u,
             // Ni PR ni forma de preguntar: las dos son "no hay nada que adoptar".
@@ -20134,6 +20163,23 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let mut a = published_and_ready_to_poll(&base, &repo, "gh-merge-e2e");
         a.store.published.clear();
         a.store.merged.clear();
+        // Y SIN ASIGNACION TAMPOCO, que es el estado REAL del usuario: se poda
+        // cuando el pane muere, asi que una story cuya sesion se cerro pierde el
+        // registro aunque su worktree y su PR sigan ahi. MEDIDO con IK-4:
+        // `assignments.json` vacio, worktree en disco, PR #1 abierta.
+        //
+        // Sin esto el test pasaria por la rama facil —la asignacion da la ruta— y
+        // dejaria sin medir justo el camino que le fallo al usuario.
+        // Y el worktree que ckan derivaria de la clave, EN DISCO: es de donde
+        // invoca a `gh`, y la funcion se niega a preguntar desde un directorio que
+        // no existe para no confundir "no hay PR" con "no hay directorio".
+        let slug = crate::worktree::slug_for_key("RM-9");
+        let derivado = crate::worktree::path_for_slug(&repo, &slug);
+        let _ = std::fs::create_dir_all(&derivado);
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.items.clear();
+            j.repos.insert("RM".to_string(), repo.to_path_buf());
+        }
         assert!(
             a.store.published.get("RM-9").is_none(),
             "el montaje tiene que empezar SIN registro, que es el caso del usuario"
