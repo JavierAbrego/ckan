@@ -4136,6 +4136,55 @@ impl App {
     /// Ninguna de las tres se salta en silencio: cada una dice QUE PASA y, cuando
     /// hay algo que hacer, con que tecla. Un descarte silencioso dejaria al usuario
     /// pulsando `m` sin enterarse de por que no ocurre nada.
+    /// Busca en GITHUB el Pull Request abierto de una story que no esta en el
+    /// registro, y lo adopta si existe.
+    ///
+    /// # Por que hace falta
+    ///
+    /// `store.published` solo lleva las stories cuyo PR abrio ckan. Un PR abierto
+    /// a mano, o por la propia sesion de Claude —que es lo que el goal le pide—,
+    /// no esta ahi, y `m` se rendia con "no pull request registered" sobre una
+    /// story que SI tenia PR abierto. MEDIDO con IK-4.
+    ///
+    /// El registro es una CACHE de lo que ckan hizo, no la verdad sobre lo que
+    /// existe; cuando la cache no sabe, se pregunta a la fuente.
+    ///
+    /// # De donde salen la rama y el worktree
+    ///
+    /// De LA ASIGNACION, que es lo que ckan sabe de la story aunque no publicara
+    /// su PR: la escribio al arrancarla con `s`. Sin asignacion no hay nada que
+    /// preguntar —ni worktree desde donde invocar a `gh`— y se devuelve `None`.
+    ///
+    /// # Y se GUARDA
+    ///
+    /// Adoptarlo sin registrarlo obligaria a repetir la llamada en cada tecla que
+    /// mire el PR (`m`, el ciclo de reviews, `p`). Se persiste por el mismo motivo
+    /// que todo lo demas: lo que decide si algo se vuelve a procesar tiene que
+    /// llegar al disco.
+    fn adopt_open_pr(&mut self, key: &str) -> Option<crate::store::PublishedPr> {
+        let Source::Jira(j) = &self.source else {
+            return None;
+        };
+        let a = j.assignments.for_story(key)?;
+        let (worktree, branch) = (a.worktree_path.clone(), a.branch.clone());
+        let url = match j.gh.open_pr_url(std::path::Path::new(&worktree), &branch) {
+            Ok(Some(u)) => u,
+            // Ni PR ni forma de preguntar: las dos son "no hay nada que adoptar".
+            // El motivo concreto no se cuenta aqui porque quien llama ya dice lo
+            // unico accionable —que no hay PR— y un fallo de `gh` se ve en la
+            // tecla que lo necesita de verdad.
+            _ => return None,
+        };
+        let pr = crate::store::PublishedPr {
+            worktree_path: worktree,
+            branch,
+            url: Some(url),
+        };
+        self.store.published.insert(key.to_string(), pr.clone());
+        self.persist();
+        Some(pr)
+    }
+
     pub fn merge_selected(&mut self) {
         let Source::Jira(j) = &self.source else {
             // La tecla no esta atada en el tablero de tmux; esto es la segunda
@@ -4189,9 +4238,27 @@ impl App {
         }
         // 3. Por donde preguntar. Del registro de PUBLICADAS, que es donde se
         // guardo al abrir el Pull Request y lo unico que sobrevive al pane.
-        let Some(pr) = self.store.published.get(&key) else {
-            self.status = format!("{} · no pull request registered · nothing merged", key);
-            return;
+        //
+        // Y SI NO ESTA, SE LE PREGUNTA A GITHUB antes de rendirse. El registro solo
+        // tiene las stories cuyo PR abrio CKAN; uno abierto a mano —o por la propia
+        // sesion, que es lo que el goal le pide— no esta ahi, y `m` se rendia sobre
+        // una story que SI tenia PR. Le paso al usuario con IK-4: PR #1 abierta en
+        // GitHub y ckan diciendo que no habia ninguna.
+        //
+        // La llamada extra solo ocurre cuando falta el registro, o sea nunca en el
+        // camino normal. La rama y el worktree salen de LA ASIGNACION, que es lo
+        // que ckan sabe de la story aunque no publicara su PR.
+        let registrado = self.store.published.get(&key).cloned();
+        let pr = match registrado {
+            Some(pr) => pr,
+            None => match self.adopt_open_pr(&key) {
+                Some(pr) => pr,
+                None => {
+                    self.status =
+                        format!("{} · no pull request found · nothing merged", key);
+                    return;
+                }
+            },
         };
         self.mode = Mode::MergeConfirm(Merge {
             story_key: key,
@@ -11593,8 +11660,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // El PR aprobado, abierto y mergeable: el camino feliz entero.
         (
             "gh-merge-e2e",
+            // El brazo de `url,state` va PRIMERO: `*state*` casa con las dos
+            // consultas y sin este orden la adopcion recibiria un JSON sin `url`.
             "echo \"$@\" >> ../.gh-log\n\
              case \"$*\" in\n\
+             *url,state*) echo '{\"url\":\"https://github.com/me/repo/pull/7\",\"state\":\"OPEN\"}'; exit 0;;\n\
              *state*) echo '{\"state\":\"OPEN\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\"}'; exit 0;;\n\
              *reviews*) echo '{\"url\":\"https://github.com/me/repo/pull/80\",\"reviews\":[\
              {\"id\":\"r1\",\"state\":\"APPROVED\",\"submittedAt\":\"2026-01-02T00:00:00Z\"}]}'; exit 0;;\n\
@@ -20039,6 +20109,60 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             !on_disk.merge_unconfirmed("RM-9"),
             "una story no puede estar mergeada Y en duda: {:?}",
             on_disk.merge_unconfirmed
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn m_finds_a_pull_request_that_ckan_did_not_open() {
+        // EL CASO DEL USUARIO: IK-4 tenia su PR #1 abierta en GitHub y `m` decia
+        // "no pull request registered · nothing merged".
+        //
+        // `store.published` solo lleva las stories cuyo PR abrio CKAN. Un PR
+        // abierto a mano —o por la propia sesion de Claude, que es lo que el goal
+        // le pide— no esta ahi, y la tecla se rendia sobre una story que SI tenia
+        // PR. El registro es una cache de lo que ckan hizo, no la verdad sobre lo
+        // que existe.
+        //
+        // Se monta EXACTAMENTE ese estado: asignacion puesta (la story se arranco)
+        // y `published` VACIO (su PR no lo abrio ckan).
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-adopt-pr") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_also_merges();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-merge-e2e");
+        a.store.published.clear();
+        a.store.merged.clear();
+        assert!(
+            a.store.published.get("RM-9").is_none(),
+            "el montaje tiene que empezar SIN registro, que es el caso del usuario"
+        );
+
+        send_key(&mut a, 'm');
+
+        match &a.mode {
+            Mode::MergeConfirm(m) => assert_eq!(
+                m.branch, "feat/rm-9",
+                "la rama sale de la asignacion, que es lo que ckan sabe de la story"
+            ),
+            _ => panic!(
+                "con un PR abierto en GitHub, `m` tiene que ofrecerlo aunque no lo \
+                 abriera ckan: {}",
+                a.status
+            ),
+        }
+        // Y SE ADOPTA EN EL REGISTRO, para no volver a preguntar en cada tecla que
+        // mire el PR. Al disco, que es lo que sobrevive al reinicio.
+        let on_disk = crate::store::Store::load(a.state());
+        assert!(
+            on_disk
+                .published
+                .get("RM-9")
+                .and_then(|p| p.url.as_deref())
+                .is_some(),
+            "el PR adoptado tiene que llegar al disco: {:?}",
+            on_disk.published
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));

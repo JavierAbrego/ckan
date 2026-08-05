@@ -909,6 +909,55 @@ impl Gh {
         parse_pr_state(&out.stdout)
     }
 
+    /// LA URL del Pull Request ABIERTO de una rama, si lo hay.
+    ///
+    /// # Para que existe
+    ///
+    /// El registro de publicadas solo tiene las stories cuyo PR abrio CKAN. Un PR
+    /// abierto a mano —o por la propia sesion de Claude, que es lo que le pide el
+    /// goal— no esta ahi, y `m` se rendia con "no pull request registered" sobre
+    /// una story que SI tiene PR. Le paso al usuario con IK-4: PR #1 abierta en
+    /// GitHub, y ckan sin verla.
+    ///
+    /// Se pregunta a GITHUB, que es la fuente buena: el registro es una cache de
+    /// lo que ckan hizo, no la verdad sobre lo que existe.
+    ///
+    /// # Que devuelve, y que NO
+    ///
+    /// `Ok(None)` cuando la rama no tiene PR abierto —incluido el caso de que lo
+    /// tenga cerrado o mergeado—, que es una respuesta y no un fallo: `gh pr view`
+    /// contesta con codigo distinto de cero cuando no hay nada, igual que ya trata
+    /// `pr_state`.
+    ///
+    /// NO decide nada con ella: quien llama mira el estado por su cuenta con
+    /// `pr_state`. Esta funcion solo dice DONDE esta el PR.
+    pub fn open_pr_url(&self, worktree: &Path, branch: &str) -> Result<Option<String>, GhError> {
+        let out = self.run(
+            worktree,
+            &["pr", "view", branch, "--json", "url,state"],
+            GH_TIMEOUT,
+        )?;
+        if !out.ok {
+            // Sin PR, `gh` sale con error. Es "no hay", no "se rompio": el mismo
+            // criterio que `pr_state` aplica a su propia lectura.
+            return Ok(None);
+        }
+        let v: serde_json::Value = match serde_json::from_str(out.stdout.trim()) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        // SOLO SI ESTA ABIERTO. Registrar la url de un PR cerrado dejaria a `m`
+        // ofreciendo mergear algo que ya no se puede, y el error saldria mas tarde
+        // y peor: despues de que el usuario confirmara.
+        if v.get("state").and_then(|s| s.as_str()) != Some("OPEN") {
+            return Ok(None);
+        }
+        Ok(v.get("url")
+            .and_then(|u| u.as_str())
+            .filter(|u| !u.is_empty())
+            .map(|u| u.to_string()))
+    }
+
     /// MERGEA el Pull Request de una rama.
     ///
     /// # LA PRIMERA ESCRITURA IRREVERSIBLE DEL PROYECTO
@@ -1702,8 +1751,11 @@ mod tests {
         // Un PR abierto y mergeable, y el `pr merge` que sale bien.
         (
             "gh-merge-ok",
+            // El brazo de `url,state` va PRIMERO: `*state*` casa con las dos
+            // consultas y sin este orden la adopcion recibiria un JSON sin `url`.
             "echo \"$@\" >> ../.gh-log\n\
              case \"$*\" in\n\
+             *url,state*) echo '{\"url\":\"https://github.com/me/repo/pull/7\",\"state\":\"OPEN\"}'; exit 0;;\n\
              *state*) echo '{\"state\":\"OPEN\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\"}'; exit 0;;\n\
              'pr merge'*) exit 0;;\n\
              esac\nexit 0",
