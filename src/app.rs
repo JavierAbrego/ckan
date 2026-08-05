@@ -1527,12 +1527,23 @@ impl App {
         for (id, loc, state) in parados {
             match state {
                 State::Working => {
-                    // Vuelve a trabajar: rearmada para el proximo paron largo, y
-                    // ya no se le espera respuesta a la peticion anterior. Si
-                    // contesto, la senal ya se leyo en su refresco; si no, cuando
-                    // se vuelva a parar el minuto se le pedira otra vez.
-                    self.ask_armed.insert(id.clone(), true);
-                    self.awaiting_answer.retain(|p| *p != id);
+                    // Vuelve a trabajar. NO SE REARMA MIENTRAS SE LE SIGA
+                    // ESPERANDO RESPUESTA, y eso es lo que corta el bucle.
+                    //
+                    // El rearme incondicional era el defecto: una sesion de Claude
+                    // alterna `Working` y `Waiting` CONSTANTEMENTE —piensa,
+                    // responde, vuelve a esperar— asi que cada vuelta la rearmaba y
+                    // el minuto siguiente le pedia lo mismo otra vez. MEDIDO en la
+                    // sesion del usuario: el mismo mensaje una y otra vez sobre el
+                    // mismo pane, y el comentario ya escrito.
+                    //
+                    // Quien sale de `awaiting_answer` es LA SENAL, al leerse en
+                    // `drive_continuous`: contestar es lo unico que vuelve a armar
+                    // el aviso. Asi se pide UNA VEZ y no se repite hasta que haya
+                    // algo nuevo que preguntar.
+                    if !self.awaiting_answer.contains(&id) {
+                        self.ask_armed.insert(id.clone(), true);
+                    }
                 }
                 State::Waiting => {
                     // Un pane del que aun no sabemos cuando entro en este estado
@@ -9422,6 +9433,69 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn a_session_that_keeps_working_and_waiting_is_asked_only_once() {
+        // EL BUCLE QUE EL USUARIO SIGUIO VIENDO, y es el hueco que dejo el
+        // arreglo anterior: aquel cerro el rearme por PERDER LA ENTRADA al podar,
+        // pero quedaba el rearme EXPLICITO del brazo `Working`.
+        //
+        // Una sesion de Claude no se queda quieta en `Waiting`: alterna
+        // `Working`/`Waiting` todo el rato —piensa, responde, vuelve a esperar—.
+        // Con el rearme incondicional, cada vuelta la volvia a armar y el minuto
+        // siguiente le pedia LO MISMO otra vez, indefinidamente, con el comentario
+        // ya publicado en la tarjeta.
+        //
+        // Aqui se recorre ese ciclo TRES veces sin que la sesion conteste. La
+        // peticion tiene que salir UNA sola vez.
+        let mut a = a_stalled_session("%19071", MUCHO_DESPUES);
+        assert_eq!(a.ask_stalled_sessions().len(), 1, "el primer aviso sale");
+
+        for vuelta in 0..3 {
+            // Se pone a trabajar: aqui es donde el codigo viejo la rearmaba.
+            a.apply_refresh(
+                vec![a_pane("%19071", "0:1.0", State::Working)],
+                Some(vec!["%19071".to_string()]),
+            );
+            let _ = a.ask_stalled_sessions();
+            // Y vuelve a esperar, otra vez por encima del minuto.
+            a.apply_refresh(
+                vec![a_pane("%19071", "0:1.0", State::Waiting)],
+                Some(vec!["%19071".to_string()]),
+            );
+            waited_for(&mut a, "%19071", MUCHO_DESPUES);
+            assert!(
+                a.ask_stalled_sessions().is_empty(),
+                "vuelta {}: ya se le pidio y NO ha contestado, asi que preguntar \
+                 otra vez solo repite el mismo mensaje",
+                vuelta
+            );
+        }
+
+        // SONDA DE CONTROL: cuando CONTESTA, el aviso vuelve a armarse. Sin esta
+        // mitad, un `ask_stalled_sessions` que no pidiera nunca mas pasaria el
+        // bucle de arriba — y una sesion que se bloquea DE VERDAD por segunda vez
+        // se quedaria muda, que es peor que repetirse.
+        crate::tmux::ensure_signal_dir(a.state());
+        std::fs::write(crate::tmux::signal_path(a.state(), "%19071"), "done\n")
+            .expect("la senal de prueba");
+        a.drive_continuous();
+        a.apply_refresh(
+            vec![a_pane("%19071", "0:1.0", State::Working)],
+            Some(vec!["%19071".to_string()]),
+        );
+        let _ = a.ask_stalled_sessions();
+        a.apply_refresh(
+            vec![a_pane("%19071", "0:1.0", State::Waiting)],
+            Some(vec!["%19071".to_string()]),
+        );
+        waited_for(&mut a, "%19071", MUCHO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "quien contesta vuelve a la cola: un paron NUEVO si merece pregunta"
+        );
+    }
+
+    #[test]
     fn a_session_that_stops_showing_the_mark_is_not_asked_all_over_again() {
         // EL BUCLE QUE EL USUARIO VIO, y es el defecto de verdad: la misma story
         // recibiendo la peticion una y otra vez, indefinidamente, aunque hubiera
@@ -9598,45 +9672,70 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
-    fn the_ask_is_armed_again_when_the_session_goes_back_to_work() {
-        // CRITERIO 4. La otra mitad del patron: si la sesion contesta, trabaja y
-        // se vuelve a parar, el segundo paron es un paron NUEVO y merece su aviso.
-        // Sin el rearme, una sesion solo avisaria la primera vez en toda su vida.
+    fn the_ask_is_armed_again_only_once_the_session_answers() {
+        // QUIEN REARMA EL AVISO ES LA RESPUESTA, no volver a trabajar.
         //
-        // Se pasa por `apply_refresh` de VERDAD para que el rearme lo dispare el
-        // camino real (`Working` en la lista de panes) y no una escritura a mano
-        // en `ask_armed`: *si un test repite la secuencia de produccion en vez de
+        // Este test exigia lo contrario —que un paron nuevo mereciera su propio
+        // aviso aunque la sesion no hubiera contestado— y esa politica era EL
+        // BUCLE que el usuario sufrio: una sesion de Claude alterna
+        // `Working`/`Waiting` constantemente, asi que "un paron nuevo" ocurre cada
+        // pocos segundos y el mismo mensaje salia una y otra vez, con el
+        // comentario ya publicado en la tarjeta.
+        //
+        // Se pasa por `apply_refresh` de VERDAD para que el camino sea el real
+        // (`Working` en la lista de panes) y no una escritura a mano en
+        // `ask_armed`: *si un test repite la secuencia de produccion en vez de
         // llamarla, borrar el enganche real no lo tumba*.
         let mut a = a_stalled_session("%19003", MUCHO_DESPUES);
         assert_eq!(a.ask_stalled_sessions().len(), 1, "el primer paron avisa");
         assert!(
             a.ask_stalled_sessions().is_empty(),
-            "sonda: sin volver a trabajar no se repite"
+            "sonda: sin contestar no se repite"
         );
 
-        // Vuelve a trabajar. Esto cambia de estado, asi que `apply_refresh`
-        // reinicia `since` sola: el segundo paron empieza a contar de cero.
+        // Vuelve a trabajar y se para otra vez, SIN contestar. Aqui es donde el
+        // codigo viejo rearmaba.
         a.apply_refresh(
             vec![a_pane("%19003", "0:1.0", State::Working)],
             Some(vec!["%19003".into()]),
         );
-        // Y se para otra vez.
         a.apply_refresh(
             vec![a_pane("%19003", "0:1.0", State::Waiting)],
             Some(vec!["%19003".into()]),
         );
-        // SONDA DE CONTROL DEL REARME: rearmada no es "avisa ya". El segundo paron
+        waited_for(&mut a, "%19003", MUCHO_DESPUES);
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "sin respuesta no hay nada nuevo que preguntar: repetirlo es el bucle"
+        );
+
+        // AHORA CONTESTA. `drive_continuous` lee la senal y la saca de la cola de
+        // espera, que es lo unico que vuelve a armar el aviso.
+        crate::tmux::ensure_signal_dir(a.state());
+        std::fs::write(crate::tmux::signal_path(a.state(), "%19003"), "done\n")
+            .expect("la senal de prueba");
+        a.drive_continuous();
+        a.apply_refresh(
+            vec![a_pane("%19003", "0:1.0", State::Working)],
+            Some(vec!["%19003".into()]),
+        );
+        let _ = a.ask_stalled_sessions();
+        a.apply_refresh(
+            vec![a_pane("%19003", "0:1.0", State::Waiting)],
+            Some(vec!["%19003".into()]),
+        );
+        // SONDA DE CONTROL DEL REARME: rearmada no es "avisa ya". El paron nuevo
         // tiene que cumplir su propio minuto.
         assert!(
             a.ask_stalled_sessions().is_empty(),
-            "sonda: el segundo paron empieza a contar de cero, no hereda el minuto"
+            "sonda: el paron nuevo empieza a contar de cero, no hereda el minuto"
         );
 
         waited_for(&mut a, "%19003", MUCHO_DESPUES);
         assert_eq!(
             a.ask_stalled_sessions().len(),
             1,
-            "un paron nuevo merece su propio aviso"
+            "quien contesto vuelve a la cola: un bloqueo NUEVO si merece pregunta"
         );
     }
 
