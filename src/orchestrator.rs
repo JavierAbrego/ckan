@@ -1524,7 +1524,11 @@ pub struct BlockedStory {
     /// las 78 de la barra, asi que de el solo se veria la url; la frase corta
     /// que la barra si puede pintar tiene que decir la causa, y afirmar "check
     /// the token" ante un corte de red seria un aviso que miente.
-    pub comment_rejected: bool,
+    pub comment_rejected: bool,    /// Si el comentario NO se escribio porque decia LO MISMO que el anterior.
+    ///
+    /// Se distingue de "se escribio" y de "fallo" porque son tres cosas: aqui no
+    /// hay nada que arreglar ni nada nuevo que contar al equipo.
+    pub comment_repeated: bool,
 }
 
 /// Lleva un bloqueo a la tarjeta: la mueve a un estado de bloqueo y comenta lo
@@ -1541,7 +1545,12 @@ pub struct BlockedStory {
 /// transicion se resuelve contra la lista viva, asi que una tarjeta que ya esta
 /// ahi simplemente no encuentra destino y se reporta como no movida, que es la
 /// verdad.
-pub fn block_story(client: &JiraClient, key: &str, reason: &str) -> BlockedStory {
+pub fn block_story(
+    client: &JiraClient,
+    key: &str,
+    reason: &str,
+    last: Option<&str>,
+) -> BlockedStory {
     let mut out = BlockedStory::default();
     match move_to_blocked(client, key) {
         Ok(to) => out.moved_to = Some(to),
@@ -1558,6 +1567,23 @@ pub fn block_story(client: &JiraClient, key: &str, reason: &str) -> BlockedStory
     // producto. El prefijo `ckan · ` no entra en esta cadena — lo pone
     // `add_comment`, que es quien tiene que garantizar que TODO lo que ckan
     // escribe lleve la firma, incluso lo que se escriba en el futuro.
+    //
+    // Y NO SE REPITE. `last` es lo ultimo que se comento de ESTA story: si el
+    // motivo es el mismo, el comentario no aporta nada y su coste es real —un POST
+    // a Jira y una notificacion a todo el equipo por cada refresco—. MEDIDO en la
+    // tarjeta del usuario: ONCE comentarios identicos seguidos.
+    //
+    // Se compara el texto YA NORMALIZADO (sin espacios de sobra en los bordes):
+    // una sesion que reescribe su senal puede colar un salto de linea distinto, y
+    // eso no es un motivo nuevo.
+    //
+    // Lo que NO se salta es el resto: la tarjeta se mueve igual, porque mover a
+    // Blocked es idempotente y ademas alguien pudo cambiarla de estado por fuera.
+    let nuevo = reason.trim();
+    if last.map(|l| l.trim() == nuevo).unwrap_or(false) {
+        out.comment_repeated = true;
+        return out;
+    }
     if let Err(e) = client.add_comment(key, &format!("blocked: {}", reason)) {
         // Igual que arriba con el movimiento: "contesto que si pero no escribio
         // nada" se separa de "no se pudo hablar" AQUI, con el error aun tipado.
@@ -2411,6 +2437,13 @@ pub struct MergeRef<'a> {
     pub worktree_path: &'a Path,
     /// La rama cuyo Pull Request se mergea.
     pub branch: &'a str,
+    /// EL REPO PRINCIPAL, no el worktree: es el que se pone al dia tras el merge.
+    ///
+    /// Va aparte del worktree porque son dos directorios distintos con dos
+    /// papeles: en el worktree vive la rama de la story y es desde donde se
+    /// invoca a `gh`; el repo es donde el usuario tiene su rama base, y es el
+    /// que se queda sin el commit que acaba de aterrizar en GitHub.
+    pub repo: &'a Path,
 }
 
 /// EN QUE ACABO el merge de una story.
@@ -2610,7 +2643,11 @@ pub struct Landed {
     pub comment_failed: Option<String>,
     /// Si el fallo al comentar fue "el servidor contesto 2xx con algo que no es el
     /// comentario". Aparte por el mismo motivo, y decidido igual.
-    pub comment_rejected: bool,
+    pub comment_rejected: bool,    /// Que paso al poner el repo al dia. Ver `worktree::pull_base`.
+    ///
+    /// `Option` porque el camino "ya estaba mergeado" no lo intenta: ahi no hay
+    /// nada nuevo que traerse, y hacer red por costumbre es peor que no hacerla.
+    pub pulled: Option<crate::worktree::Pulled>,
 }
 
 /// MERGEA el Pull Request de una story y lleva su tarjeta al estado terminal.
@@ -2696,6 +2733,20 @@ pub fn merge_story(
     // lo que sobrevive a un corte aqui es el fichero, no la memoria.
     mark();
     let mut out = Landed::default();
+    // 3b. EL REPO AL DIA. El merge ocurrio EN GITHUB, asi que la copia local se
+    // queda sin el commit que acaba de aterrizar — y `p` abre la sesion de
+    // despliegue sobre ESE repo, que miraria codigo sin el trabajo que va a
+    // desplegar. Lo pidio el usuario despues de verlo.
+    //
+    // VA DESPUES DE `mark()` a proposito: la marca en disco es lo que impide que
+    // un segundo `m` vuelva a mergear, y nada que pueda fallar puede colarse
+    // delante de ella. Un `pull` que falle deja el repo viejo, que es recuperable;
+    // una marca que no se escriba deja un merge repetible, que no lo es.
+    //
+    // Y NO SE INTENTA cuando ya estaba mergeado: no hay nada nuevo que traerse.
+    if !already {
+        out.pulled = Some(crate::worktree::pull_base(story.repo));
+    }
     // 4. EL COMENTARIO, con la url... NO: con lo que consta. Es UN solo comentario
     // —el hito es el merge y solo hay uno— y su texto distingue quien lo mergeo,
     // porque decir "merged by ckan" de un merge ajeno seria afirmar lo que no
@@ -5980,6 +6031,7 @@ pub(crate) mod tests {
                 key: "RM-9",
                 worktree_path: &cwd,
                 branch: "feat/rm-9",
+                repo: &std::path::PathBuf::from("/tmp/r"),
             },
             &mut || {
                 let n = seen_for_cb.lock().expect("el contador del servidor").len();
@@ -6046,6 +6098,7 @@ pub(crate) mod tests {
                 key: "RM-9",
                 worktree_path: &cwd,
                 branch: "feat/rm-9",
+                repo: &std::path::PathBuf::from("/tmp/r"),
             },
             &mut || {},
         );

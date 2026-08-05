@@ -162,6 +162,23 @@ pub struct Store {
     /// limpia solo cuando reactivas el modo continuous en ese pane.
     #[serde(default)]
     pub blocked: Vec<String>,
+    /// El ULTIMO motivo de bloqueo comentado en cada story, para no repetirlo.
+    ///
+    /// MEDIDO en la tarjeta del usuario: **once comentarios identicos seguidos**,
+    /// uno por cada vez que la sesion reescribio su senal. Cada uno era un POST a
+    /// Jira y una notificacion a todo el equipo, diciendo exactamente lo mismo que
+    /// el anterior.
+    ///
+    /// Se guarda EL TEXTO y no un booleano ni una marca de tiempo: lo que decide
+    /// si el comentario aporta algo es SI DICE ALGO DISTINTO. Un booleano
+    /// silenciaria un bloqueo nuevo por haber comentado ya una vez, y una ventana
+    /// de tiempo dejaria pasar el mismo texto repetido pasado un rato — que es
+    /// justo lo que el usuario vio.
+    ///
+    /// Se persiste porque el registro tiene que sobrevivir a un reinicio de ckan:
+    /// en memoria, cerrar y abrir volveria a publicar el mismo motivo.
+    #[serde(default)]
+    pub last_block_reason: HashMap<String, String>,
     /// Stories ya PUBLICADAS: hay Pull Request abierto, y por donde preguntar por
     /// sus reviews.
     ///
@@ -742,6 +759,7 @@ impl Default for Store {
             // siendo lo correcto para un board que nunca ha corrido un ciclo.
             review_cursor: 0,
             approved_cursor: 0,
+            last_block_reason: HashMap::new(),
         }
     }
 }

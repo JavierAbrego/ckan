@@ -168,6 +168,27 @@ Check that [jira].token is still valid";
 /// normal, y lo que se frena es el volcado patologico.
 const SEARCH_FIELDS: &str = "summary,status,attachment,description,comment";
 
+/// Tipos de issue que NO son trabajo y no entran en el tablero.
+///
+/// Una epica es un CONTENEDOR: agrupa el trabajo de otros issues y no se
+/// desarrolla por si misma, asi que arrancarla abriria un worktree y una sesion
+/// de Claude para algo que no tiene codigo que escribir. Lo pidio el usuario
+/// despues de verlas en el tablero.
+///
+/// `Subtask` va con ella por lo mismo y no es un extra: cuelga de un issue padre
+/// que YA esta en el tablero, asi que pintarla duplicaria el mismo trabajo en dos
+/// tarjetas — y dos sesiones sobre el mismo worktree es exactamente lo que este
+/// proyecto evita en todas partes.
+///
+/// Se filtra EN EL JQL y no al pintar: lo que no se pide no viaja, no se
+/// deserializa y no se pagina. Un filtro en la vista traeria las epicas enteras
+/// —con su descripcion en ADF y sus comentarios— para tirarlas despues.
+///
+/// Los nombres son los MEDIDOS en esta instancia (`jira.sh types IK`). Un
+/// proyecto que no tenga alguno de los dos no falla: `NOT IN` sobre un tipo que
+/// no existe simplemente no descarta nada.
+const CONTAINER_TYPES: &[&str] = &["Epic", "Subtask"];
+
 /// Tope de lo que se escribe de una descripcion, en BYTES.
 ///
 /// SUPUESTO FRAGIL aislado aqui: es un tope de sentido comun, no un limite de
@@ -1731,7 +1752,7 @@ impl JiraClient {
     /// Opera sobre UN proyecto y propaga su error; tolerar el fallo de un
     /// proyecto y seguir con el siguiente es decision del llamante.
     pub fn list_stories(&self, project_key: &str) -> Result<Vec<Story>, JiraError> {
-        let jql = format!("project = {} ORDER BY created DESC", quote_jql(project_key));
+        let jql = stories_jql(project_key);
         let url = format!("{}{}{}", self.base, API_BASE, SEARCH_PATH);
 
         let mut stories = Vec::new();
@@ -2674,6 +2695,23 @@ impl From<RawComment> for Comment {
 /// Sin esto, una clave con punto (`vortextual.com`, que el usuario tiene en su
 /// config) rompe la sintaxis del JQL. Las comillas dobles internas se escapan
 /// para que nadie pueda cerrar la cadena y colar clausulas propias.
+/// El JQL con el que se piden las stories de un proyecto.
+///
+/// Funcion aparte y PURA para poder medir lo que se pide sin levantar un
+/// servidor: lo que decide que entra en el tablero es esta cadena, y un test que
+/// solo cuente las stories que vuelven mediria el fixture, no el filtro.
+fn stories_jql(project_key: &str) -> String {
+    format!(
+        "project = {} AND issuetype NOT IN ({}) ORDER BY created DESC",
+        quote_jql(project_key),
+        CONTAINER_TYPES
+            .iter()
+            .map(|t| quote_jql(t))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 fn quote_jql(key: &str) -> String {
     format!("\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -2869,6 +2907,52 @@ mod tests {
         assert_eq!(s.matches("\"type\":\"text\"").count(), 1);
         // La comilla del motivo viaja escapada, no cerrando la cadena JSON.
         assert!(s.contains("\\\"comillas\\\""), "{}", s);
+    }
+
+    #[test]
+    fn epics_are_never_asked_for() {
+        // LAS EPICAS NO ENTRAN EN EL TABLERO, y se descartan EN LA PETICION.
+        //
+        // Una epica es un contenedor: agrupa el trabajo de otros issues y no se
+        // desarrolla sola, asi que arrancarla con `s` abriria un worktree y una
+        // sesion de Claude para algo que no tiene codigo que escribir. Lo pidio el
+        // usuario despues de ver una en su tablero (IK-7).
+        //
+        // Se mide LA CADENA QUE SE PIDE y no las stories que vuelven: lo que
+        // decide que entra es el JQL, y contar lo que devuelve un fixture mediria
+        // el fixture. El JQL esta ademas VALIDADO contra el Jira real —devuelve 6
+        // issues en IK, ninguna epica— antes de escribir esto.
+        let jql = stories_jql("IK");
+        assert!(
+            jql.contains("issuetype NOT IN"),
+            "el filtro tiene que ir en la peticion, no al pintar: {}",
+            jql
+        );
+        assert!(
+            jql.contains("\"Epic\""),
+            "la epica es lo que el usuario pidio quitar: {}",
+            jql
+        );
+        // Y LA SUBTAREA CON ELLA: cuelga de un padre que YA esta en el tablero,
+        // asi que pintarla duplicaria el mismo trabajo en dos tarjetas — y dos
+        // sesiones sobre el mismo worktree es lo que este proyecto evita en todas
+        // partes.
+        assert!(
+            jql.contains("\"Subtask\""),
+            "la subtarea duplicaria el trabajo de su padre: {}",
+            jql
+        );
+        // El proyecto SIGUE ENTRECOMILLADO: los nombres con punto
+        // (`vortextual.com`) rompen el JQL sin comillas, y anadir un filtro no
+        // puede deshacer eso.
+        assert!(
+            stories_jql("vortextual.com").contains("project = \"vortextual.com\""),
+            "el proyecto sigue entrecomillado: {}",
+            stories_jql("vortextual.com")
+        );
+        // Y EL ORDEN SE CONSERVA: es lo que hace que las tarjetas no bailen entre
+        // refrescos.
+        assert!(jql.contains("ORDER BY created DESC"), "{}", jql);
     }
 
     #[test]

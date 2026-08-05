@@ -6313,6 +6313,7 @@ mod tests {
                 branch: "feat/project-1234".into(),
                 target: crate::orchestrator::done_state_label(),
                 unreviewed: true,
+                repo: std::path::PathBuf::from("/tmp/r"),
             });
             render_board(&a, 80, 24)
         };
@@ -6325,6 +6326,7 @@ mod tests {
                 branch: "feat/project-1234".into(),
                 target: crate::orchestrator::done_state_label(),
                 unreviewed: false,
+                repo: std::path::PathBuf::from("/tmp/r"),
             });
             render_board(&a, 80, 24)
         };
@@ -6382,6 +6384,7 @@ mod tests {
             branch: "feat/project-1234".into(),
             target: crate::orchestrator::done_state_label(),
             unreviewed: false,
+            repo: std::path::PathBuf::from("/tmp/r"),
         });
         let screen = render_board(&a, 80, 24);
 
@@ -6558,6 +6561,7 @@ mod tests {
                 branch: branch.into(),
                 target: crate::orchestrator::done_state_label(),
                 unreviewed: false,
+                repo: std::path::PathBuf::from("/tmp/r"),
             });
             render_board(&a, 80, 24)
                 .lines()
@@ -6659,6 +6663,7 @@ mod tests {
             branch: "feat/project-1234".into(),
             target: crate::orchestrator::done_state_label(),
             unreviewed: false,
+            repo: std::path::PathBuf::from("/tmp/r"),
         });
         // Una terminal MAS BAJA del minimo que soportamos.
         let screen = render_board(&a, 80, 12);

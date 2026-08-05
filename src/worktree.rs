@@ -506,6 +506,82 @@ pub fn base_branch(repo: &Path) -> String {
     main_branch(repo)
 }
 
+/// Que paso al intentar poner el repo al dia tras un merge.
+///
+/// Los tres desenlaces se distinguen porque SE CUENTAN distinto: uno es trabajo
+/// hecho, otro es una decision de no tocar nada, y el tercero es un fallo. Un
+/// booleano juntaria los dos ultimos y el usuario no sabria si su repo esta al
+/// dia o no.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pulled {
+    /// El repo esta al dia.
+    Ok,
+    /// NO se hizo, y por que. El repo se queda EXACTAMENTE como estaba.
+    Skipped(String),
+    /// Se intento y git dijo que no. El motivo, en una linea.
+    Failed(String),
+}
+
+/// Pone la rama base del repo al dia despues de un merge, SI ES SEGURO.
+///
+/// # Por que hace falta
+///
+/// El merge ocurre EN GITHUB, asi que el repo local se queda sin el commit que
+/// acaba de aterrizar en la base. Lo noto el usuario en el sitio donde importa:
+/// `p` abre la sesion de despliegue sobre ese repo, y esa sesion miraria una
+/// copia que NO incluye el trabajo que va a desplegar.
+///
+/// # Las dos guardas, y por que no se levantan
+///
+/// **Solo si estas EN la rama base y el arbol esta LIMPIO.** Fuera de eso no se
+/// hace nada y se dice. Es el mismo criterio que `w`, que se niega a borrar un
+/// worktree con trabajo sin commitear: *ckan no mueve ficheros del usuario bajo
+/// sus pies*. Un `pull` sobre otra rama la mezclaria con la base, y sobre un
+/// arbol sucio puede abortar a medias o dejar conflictos que el usuario no pidio
+/// y que tiene que resolver el.
+///
+/// **NUNCA aborta lo que venia antes.** Quien llama ya mergeo: el merge no se
+/// deshace, asi que esto es lo ultimo y lo mas suave del camino. Un fallo aqui se
+/// CUENTA, no se propaga como si el merge hubiera ido mal.
+pub fn pull_base(repo: &Path) -> Pulled {
+    let base = base_branch(repo);
+
+    // 1. ¿En que rama esta? Una respuesta que no se puede leer se trata como "no
+    // lo se", y ahi no se toca nada: es el caso recuperable.
+    let actual = match run(repo, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+        Ok(s) => s.trim().to_string(),
+        Err(e) => return Pulled::Skipped(format!("cannot tell the branch: {}", short(&e))),
+    };
+    if actual != base {
+        return Pulled::Skipped(format!("you are on {}", actual));
+    }
+
+    // 2. ¿Arbol limpio? Mismo criterio con el error: sin saberlo, no se toca.
+    match is_clean(repo) {
+        Ok(true) => {}
+        Ok(false) => return Pulled::Skipped("you have uncommitted changes".to_string()),
+        Err(e) => return Pulled::Skipped(format!("cannot tell if it is clean: {}", short(&e))),
+    }
+
+    // 3. Y ahora si. `--ff-only` no es un adorno: sin el, un `pull` con divergencia
+    // crearia un commit de merge en la rama del usuario —o abriria un editor— que
+    // es justo lo que estas guardas existen para no hacer. Si no avanza en linea
+    // recta, se cuenta y se deja como estaba.
+    match run(repo, &["pull", "--ff-only", REMOTE, &base]) {
+        Ok(_) => Pulled::Ok,
+        Err(e) => Pulled::Failed(short(&e)),
+    }
+}
+
+/// La primera linea de un error de git, para que quepa en la barra de estado.
+fn short(e: &WorktreeError) -> String {
+    e.to_string()
+        .lines()
+        .next()
+        .unwrap_or("git failed")
+        .to_string()
+}
+
 /// Si la rama tiene commits que el remoto todavia no conoce.
 ///
 /// Sirve para CONTAR lo que paso, no para decidir si se empuja: se empuja igual,
@@ -1347,6 +1423,142 @@ mod tests {
             _dir: dir,
             repo: root,
         }
+    }
+
+    #[test]
+    fn the_pull_brings_the_commit_that_landed_on_the_remote() {
+        // LA MITAD POSITIVA, Y ES LA QUE DA SENTIDO A LAS GUARDAS: en condiciones
+        // buenas el repo TIENE que quedarse con el commit nuevo. Sin esto, un
+        // `pull_base` que devolviera `Skipped` siempre pasaria el test de las
+        // guardas — y el usuario seguiria con el repo viejo, que es el defecto que
+        // esto viene a cerrar.
+        //
+        // Se monta un remoto DE VERDAD y se le mete un commit por fuera, que es
+        // exactamente lo que hace GitHub al mergear un Pull Request.
+        let dir = crate::testtmp::Scratch::new("wt-pull-ok");
+        let bare = dir.join("remote.git");
+        let repo = dir.join("repo");
+        let otro = dir.join("otro");
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            Command::new("git").arg("-C").arg(cwd).args(args).output()
+        };
+        if Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&bare)
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&repo);
+        let _ = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&bare)
+            .arg(&repo)
+            .output();
+        for a in [
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "t"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+            vec!["push", "-q", "origin", "main"],
+        ] {
+            let _ = git(&repo, &a);
+        }
+
+        // OTRO clon mete un commit en el remoto: es lo que pasa cuando el merge
+        // ocurre en GitHub y no en la maquina del usuario.
+        let _ = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&bare)
+            .arg(&otro)
+            .output();
+        for a in [
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "t"],
+            vec!["commit", "-q", "--allow-empty", "-m", "el merge de la story"],
+            vec!["push", "-q", "origin", "main"],
+        ] {
+            let _ = git(&otro, &a);
+        }
+
+        // SONDA DE CONTROL: antes del pull, el repo NO lo tiene. Sin esta mitad,
+        // encontrarlo despues no distinguiria "lo trajo el pull" de "ya estaba".
+        let antes = String::from_utf8_lossy(
+            &git(&repo, &["log", "--oneline"]).expect("git log").stdout,
+        )
+        .to_string();
+        if antes.contains("el merge de la story") {
+            // Sin remoto utilizable el montaje no vale; el resto de la suite cubre
+            // la parte pura.
+            return;
+        }
+
+        assert_eq!(pull_base(&repo), Pulled::Ok, "el repo estaba limpio y en main");
+
+        let despues = String::from_utf8_lossy(
+            &git(&repo, &["log", "--oneline"]).expect("git log").stdout,
+        )
+        .to_string();
+        assert!(
+            despues.contains("el merge de la story"),
+            "el commit que aterrizo en el remoto tiene que estar ahora en el repo: \
+             sin el, `p` abre la sesion de despliegue sobre codigo viejo:\n{}",
+            despues
+        );
+    }
+
+    #[test]
+    fn the_pull_is_skipped_when_the_tree_is_dirty_or_you_are_elsewhere() {
+        // LAS DOS GUARDAS, medidas con git DE VERDAD y cada una por separado.
+        //
+        // `pull_base` toca el arbol de trabajo del usuario, que es de las pocas
+        // cosas que este proyecto no hace sin mirar antes: sobre otra rama la
+        // mezclaria con la base, y sobre un arbol sucio git puede abortar a mitad
+        // o dejar conflictos que el usuario no pidio. Mismo criterio que `w`, que
+        // se niega a borrar un worktree con trabajo dentro.
+        //
+        // Se comprueba que devuelve `Skipped` Y CON SU MOTIVO: las dos causas se
+        // cuentan distinto en la barra, y un `Skipped` mudo dejaria al usuario sin
+        // saber que arreglar.
+        let repo = scratch_repo("wt-pull-guards");
+
+        // 1. EN OTRA RAMA.
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&*repo)
+            .args(["checkout", "-q", "-b", "feat/otra"])
+            .output();
+        match pull_base(&repo) {
+            Pulled::Skipped(why) => assert!(
+                why.contains("feat/otra"),
+                "el motivo tiene que NOMBRAR la rama, que es lo accionable: {}",
+                why
+            ),
+            otro => panic!("en otra rama no se toca el arbol: {:?}", otro),
+        }
+
+        // 2. DE VUELTA EN LA BASE, PERO SUCIA.
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&*repo)
+            .args(["checkout", "-q", "main"])
+            .output();
+        std::fs::write(repo.join("sin-commitear.txt"), "trabajo del usuario").expect("escribir");
+        match pull_base(&repo) {
+            Pulled::Skipped(why) => assert!(
+                why.contains("uncommitted"),
+                "el motivo tiene que decir que hay trabajo sin commitear: {}",
+                why
+            ),
+            otro => panic!("con el arbol sucio no se toca nada: {:?}", otro),
+        }
+
+        // Y EL FICHERO SIGUE AHI, que es lo que de verdad se protege: el resultado
+        // se puede contar mal, pero el trabajo del usuario no se puede perder.
+        assert!(
+            repo.join("sin-commitear.txt").exists(),
+            "el trabajo sin commitear no se toca NUNCA"
+        );
     }
 
     #[test]

@@ -452,6 +452,12 @@ pub struct Merge {
     /// tarjeta antes de aceptar. Se nombran todos y no uno: cual se aplica depende
     /// del workflow del proyecto (ver `orchestrator::done_state_label`).
     pub target: String,
+    /// EL REPO PRINCIPAL de la story, para ponerlo al dia tras el merge.
+    ///
+    /// Viaja aqui con lo demas por el mismo motivo que la rama: lo que el usuario
+    /// acepta tiene que ser EXACTAMENTE sobre lo que se actua, y una recarga entre
+    /// la pregunta y la respuesta podria cambiar el mapeo bajo sus pies.
+    pub repo: PathBuf,
     /// Si NADIE ha aprobado el Pull Request todavia.
     ///
     /// El merge sin aprobacion se ofrece porque en un repo de un solo
@@ -2767,7 +2773,19 @@ impl App {
             };
         };
         let key = a.story_key.clone();
-        let moved = orchestrator::block_story(&j.client, &key, &b.reason);
+        // LO ULTIMO QUE SE COMENTO de esta story, para no repetirlo. Ver
+        // `store.last_block_reason`: once comentarios identicos seguidos es lo que
+        // el usuario vio antes de que esto existiera.
+        let last = self.store.last_block_reason.get(&key).cloned();
+        let moved = orchestrator::block_story(&j.client, &key, &b.reason, last.as_deref());
+        // Y SE ANOTA LO PUBLICADO, solo si de verdad se escribio: apuntarlo cuando
+        // el POST fallo silenciaria el reintento del refresco siguiente, que es el
+        // que tiene que llevar el aviso a la tarjeta.
+        if moved.comment_failed.is_none() && !moved.comment_repeated {
+            self.store
+                .last_block_reason
+                .insert(key.clone(), b.reason.trim().to_string());
+        }
         let msg = block_summary(&key, b, &moved);
         self.land_card(&key, moved.moved_to.as_deref(), follow);
         Published {
@@ -4124,6 +4142,20 @@ impl App {
         };
         let key = story.key.clone();
         let summary = story.summary.clone();
+        // EL REPO, para ponerlo al dia tras el merge. Se resuelve AQUI porque es
+        // donde se conoce la lane —o sea el proyecto—, y porque lo que el usuario
+        // acepta tiene que ser exactamente sobre lo que se actua.
+        //
+        // Sin mapeo NO se bloquea el merge: el merge ocurre en GitHub y no lo
+        // necesita. Lo unico que se pierde es poner el repo al dia, y eso se
+        // cuenta despues en vez de impedir la operacion entera.
+        let repo = j
+            .board
+            .lanes
+            .get(lane)
+            .and_then(|l| j.repos.get(&l.key))
+            .cloned()
+            .unwrap_or_default();
         // 1. Sin aprobacion el merge SE OFRECE IGUAL, pero el cuadro lo dice.
         //
         // Antes era una puerta cerrada, y en un repo de un solo desarrollador esa
@@ -4158,6 +4190,7 @@ impl App {
             // Todos los candidatos y no el preferido: cual se aplica depende del
             // workflow del proyecto. Ver `orchestrator::done_state_label`.
             target: orchestrator::done_state_label(),
+            repo,
             unreviewed,
         });
     }
@@ -4213,6 +4246,7 @@ impl App {
             key: &m.story_key,
             worktree_path: &m.worktree_path,
             branch: &m.branch,
+            repo: &m.repo,
         };
         // EL CLIENTE DE SIEMPRE, sin acotar, al reves que en el ciclo de reviews.
         // Aquel corre SOLO y sus peticiones se suman contra `REVIEW_POLL`; esta la
@@ -5322,6 +5356,25 @@ fn merged_summary(key: &str, out: &orchestrator::Landed, already: bool) -> Strin
             }
         }
     }
+    // EL PULL SOLO HABLA CUANDO NO SE HIZO. El caso bueno no se anuncia: la barra
+    // tiene 77 columnas para toda la linea y ya lleva cuatro desenlaces, asi que
+    // gastar sitio en decir "y ademas tu repo esta al dia" empujaria fuera algo
+    // que el usuario si necesita. *Un aviso vale cuando dice algo que no se
+    // supone.*
+    //
+    // Lo que NO se supone es que se haya saltado: ahi el repo se queda viejo y `p`
+    // abriria la sesion de despliegue sobre codigo sin este merge dentro.
+    // Y CABE: frase FIJA y corta, sin el motivo. La barra son 77 columnas para la
+    // linea entera y esta ya lleva cuatro desenlaces; MEDIDO, `pull skipped: you
+    // are on feat/jira-orchestrator` la dejaba en 95. El motivo es lo que se cae,
+    // no el aviso: lo que el usuario necesita saber aqui es QUE SU REPO NO ESTA AL
+    // DIA, y el porque lo tiene delante —sabe en que rama esta y si su arbol esta
+    // sucio—. Mismo reparto que `not moved: no done state`.
+    match &out.pulled {
+        Some(crate::worktree::Pulled::Skipped(_)) => msg.push_str(" · repo not pulled"),
+        Some(crate::worktree::Pulled::Failed(_)) => msg.push_str(" · pull failed"),
+        Some(crate::worktree::Pulled::Ok) | None => {}
+    }
     msg
 }
 
@@ -5657,6 +5710,15 @@ fn block_summary(key: &str, b: &Blocked, done: &orchestrator::BlockedStory) -> S
         // usuario tiene delante en el pane; lo que se salva es por que no hay
         // nada en la tarjeta.
         Some(why) => msg.push_str(&format!(" · NOT commented · {}", why)),
+        // NI FALLO NI SE ESCRIBIO: decia lo mismo que el comentario anterior. Se
+        // dice —y no se calla ni se cuenta como "commented"— porque son cosas
+        // distintas: el equipo no tiene una linea nueva en la tarjeta, y el
+        // usuario que mira la barra tiene que poder distinguir "ya lo sabian" de
+        // "acabo de contarselo".
+        None if done.comment_repeated => {
+            msg.push_str(" · same reason, not commented again");
+            msg.push_str(&format!(" · {}", b.reason));
+        }
         None => {
             msg.push_str(" · commented");
             msg.push_str(&format!(" · {}", b.reason));
@@ -6855,6 +6917,7 @@ mod tests {
             no_blocked_state: false,
             comment_failed: None,
             comment_rejected: false,
+            comment_repeated: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("VT-3 blocked"), "{}", msg);
@@ -6876,6 +6939,7 @@ mod tests {
             no_blocked_state: true,
             comment_failed: None,
             comment_rejected: false,
+            comment_repeated: false,
         };
         let msg = block_summary("RM-9", &b, &done);
         assert!(msg.contains("not moved"), "{}", msg);
@@ -6898,6 +6962,7 @@ mod tests {
             no_blocked_state: false,
             comment_failed: Some("Jira rejected the credentials (401)".into()),
             comment_rejected: false,
+            comment_repeated: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("NOT commented"), "{}", msg);
@@ -7009,6 +7074,7 @@ mod tests {
             no_blocked_state: false,
             comment_failed: Some(real_bad_response_error()),
             comment_rejected: true,
+            comment_repeated: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("NOT commented"), "{}", msg);
@@ -7098,6 +7164,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             no_blocked_state: true,
             comment_failed: None,
             comment_rejected: false,
+            comment_repeated: false,
         };
         let msg = block_summary("RM-9", &b, &done);
         // TODO lo que ckan hizo cabe en la barra, incluido el comentario: se
@@ -7137,6 +7204,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             no_blocked_state: false,
             comment_failed: None,
             comment_rejected: false,
+            comment_repeated: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("NOT moved"), "{}", msg);
@@ -9219,6 +9287,91 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "Enter tiene que llevar al pane de la story y decirlo: {:?}",
             a.status
         );
+    }
+
+    #[test]
+    fn the_same_block_reason_is_never_commented_twice() {
+        // ONCE COMENTARIOS IDENTICOS, que es lo que el usuario vio en su tarjeta:
+        // cada vez que la sesion reescribia su senal, ckan volvia a publicar la
+        // MISMA frase — un POST a Jira y una notificacion a todo el equipo por
+        // cada refresco, diciendo lo que ya decia el comentario de arriba.
+        //
+        // Se mide CONTANDO LOS POST que llegan al servidor, no el estado interno:
+        // lo que le pasa al equipo es el comentario, y un contador propio podria
+        // decir "uno" mientras el cable lleva dos.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-block-dup") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_also_merges();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-merge-e2e");
+        let pane = "%19061".to_string();
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: pane.clone(),
+                worktree_path: "/tmp/wt".into(),
+                branch: "rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        let antes = comments(&seen).len();
+        let motivo = "necesito que decidas si lo despliego yo o lo revisas antes";
+        let b = Blocked {
+            pane_id: pane.clone(),
+            loc: "0:1.0".into(),
+            reason: motivo.to_string(),
+        };
+
+        // 1. La primera vez SI se comenta: el equipo tiene que enterarse.
+        a.publish_block(&b, false);
+        let tras_uno = comments(&seen).len();
+        assert_eq!(
+            tras_uno - antes,
+            1,
+            "el primer bloqueo tiene que llegar a la tarjeta: {:?}",
+            comments(&seen)
+        );
+
+        // 2. LA MISMA FRASE OTRA VEZ: no se vuelve a publicar. Y con un salto de
+        // linea de mas, que es lo que cambia entre dos escrituras de la senal y
+        // NO es un motivo nuevo.
+        let otra_vez = Blocked {
+            pane_id: pane,
+            loc: "0:1.0".into(),
+            reason: format!("{}\n", motivo),
+        };
+        let p = a.publish_block(&otra_vez, false);
+        assert_eq!(
+            comments(&seen).len(),
+            tras_uno,
+            "el mismo motivo NO se comenta dos veces: {:?}",
+            comments(&seen)
+        );
+        // Y SE DICE. Callar dejaria al usuario sin saber si el equipo se entero.
+        assert!(
+            p.msg.contains("same reason"),
+            "la barra tiene que distinguir «ya lo sabian» de «acabo de \
+             contarselo»: {}",
+            p.msg
+        );
+
+        // 3. UN MOTIVO DISTINTO SI PASA. Es la sonda de control: sin ella, un
+        // `publish_block` que no comentara NUNCA pasaria el punto 2 — y un
+        // bloqueo nuevo se perderia, que es peor que repetirlo.
+        let nuevo = Blocked {
+            pane_id: "%19061".into(),
+            loc: "0:1.0".into(),
+            reason: "ahora me falta la credencial del despliegue".into(),
+        };
+        a.publish_block(&nuevo, false);
+        assert_eq!(
+            comments(&seen).len(),
+            tras_uno + 1,
+            "un motivo NUEVO tiene que llegar al equipo: {:?}",
+            comments(&seen)
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
 
     #[test]
@@ -19872,6 +20025,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 no_done_state: no_done,
                 comment_failed: why.map(|s| s.to_string()),
                 comment_rejected: rejected,
+                pulled: None,
             }
         };
         let cases = [
