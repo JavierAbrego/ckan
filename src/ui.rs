@@ -2871,6 +2871,19 @@ const CONFIRM_CLOSING: &str = "A Claude session opens in that worktree. Focus st
 /// directorios del usuario. La limpieza es otra cosa y va aparte (T14b).
 const MERGE_CLOSING: &str = "This cannot be undone. Your worktree is left alone.";
 
+/// El aviso de que NADIE ha revisado el Pull Request que se va a mergear.
+///
+/// Se ofrece el merge igualmente porque en un repo de un solo desarrollador la
+/// aprobacion no puede llegar nunca —GitHub no deja aprobar tu propio PR— y una
+/// puerta que no se puede abrir no protege: solo deja la story parada.
+///
+/// Dice NOBODY HAS REVIEWED y no "not approved": *un mensaje dice lo que pasa, no
+/// el nombre interno del estado*. "Not approved" se lee como un tramite pendiente;
+/// lo que de verdad importa es que ningun par ha mirado ese codigo.
+///
+/// Fuera de la funcion para que el test mida SU ancho y no una copia.
+const MERGE_UNREVIEWED: &str = "NOT APPROVED — nobody has reviewed this pull request.";
+
 /// LAS TECLAS DEL CUADRO DEL MERGE, en UN solo sitio.
 ///
 /// La pintan DOS superficies —el pie del cuadro y la barra de estado— y antes eran
@@ -2956,6 +2969,28 @@ fn draw_merge_confirm(f: &mut Frame, area: Rect, m: &Merge) {
             value(format!("{}  {}", m.story_key, m.summary)),
         ]),
         Line::from(""),
+    ];
+
+    // EL AVISO VA ARRIBA DEL TODO, antes que la rama y que el worktree.
+    //
+    // Este cuadro DESCARTA POR ABAJO cuando no cabe (ver el recorte del final), asi
+    // que lo que se pone al principio es lo unico que no se puede caer. Y es el
+    // sitio correcto por lo que dice: que NADIE ha revisado esto. Un merge sin
+    // revisar es legitimo en un repo de un solo desarrollador —GitHub no deja
+    // aprobar tu propio PR, o sea que la aprobacion no llegaria nunca— pero deja
+    // de serlo en cuanto haya alguien mas, y entonces el usuario tiene que
+    // enterarse ANTES de pulsar `y`, no despues.
+    if m.unreviewed {
+        lines.push(Line::from(Span::styled(
+            clip_value(MERGE_UNREVIEWED, inner.width as usize),
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    lines.extend([
         // LA RAMA PRIMERO de los tres datos: es lo que `gh pr merge` recibe y lo
         // que decide sobre que cae la operacion. En rojo, porque es EL dato que
         // hay que mirar antes de aceptar.
@@ -2991,7 +3026,7 @@ fn draw_merge_confirm(f: &mut Frame, area: Rect, m: &Merge) {
             clip_value(MERGE_CLOSING, inner.width as usize),
             Style::default().fg(Color::Red),
         )),
-    ];
+    ]);
 
     // EL SOBRANTE SE DICE, igual que en el cuadro de arranque: por debajo del
     // minimo declarado seguiria cayendose algo por abajo, y aqui lo que se caeria
@@ -6246,6 +6281,81 @@ mod tests {
     }
 
     #[test]
+    fn merging_something_nobody_reviewed_says_so_before_accepting() {
+        // EL MERGE SIN REVISAR SE OFRECE, PERO SE DICE.
+        //
+        // Antes esto era una puerta cerrada, y en un repo de un solo desarrollador
+        // no se podia abrir NUNCA: GitHub no deja aprobar tu propio Pull Request,
+        // asi que la aprobacion que se exigia no llegaba por ningun camino. Una
+        // condicion que el usuario no puede cumplir no protege de nada.
+        //
+        // Lo que la sustituye es un aviso, y por eso hay que medir que SE DIBUJA:
+        // *un texto que no se renderiza no existe*, y si se cayera del cuadro el
+        // merge sin revisar pasaria callando, que es peor que la puerta.
+        //
+        // Se mide a 80x24, el minimo declarado, Y CON LA SONDA DE CONTROL en el
+        // mismo test: la misma story con `unreviewed: false` NO lo pinta. Sin esa
+        // mitad, encontrar el aviso no distinguiria "avisa cuando toca" de "avisa
+        // siempre" — y un cuadro que grita en todos los merges deja de decir nada.
+        let sin_revisar = {
+            let mut a = board_with_assigned_pane("%261", true);
+            a.mode = crate::app::Mode::MergeConfirm(Merge {
+                story_key: "PROJECT-1234".into(),
+                summary: "Arreglar el reproductor de audio en Safari".into(),
+                worktree_path: std::path::PathBuf::from("/home/me/rm-project-1234"),
+                branch: "feat/project-1234".into(),
+                target: crate::orchestrator::done_state_label(),
+                unreviewed: true,
+            });
+            render_board(&a, 80, 24)
+        };
+        let aprobada = {
+            let mut a = board_with_assigned_pane("%262", true);
+            a.mode = crate::app::Mode::MergeConfirm(Merge {
+                story_key: "PROJECT-1234".into(),
+                summary: "Arreglar el reproductor de audio en Safari".into(),
+                worktree_path: std::path::PathBuf::from("/home/me/rm-project-1234"),
+                branch: "feat/project-1234".into(),
+                target: crate::orchestrator::done_state_label(),
+                unreviewed: false,
+            });
+            render_board(&a, 80, 24)
+        };
+
+        // La aguja sale de LA CONSTANTE y no de una copia escrita a mano: si el
+        // texto cambiara, el test lo sigue en vez de medir una cadena que ya no se
+        // pinta. Se busca un trozo que quepa entero en el ancho del cuadro.
+        let aguja = "nobody has reviewed";
+        assert!(
+            sin_revisar.contains(aguja),
+            "el cuadro tiene que decir que NADIE lo ha revisado antes de que el \
+             usuario acepte un merge irreversible. Buscando «{}» en:\n{}",
+            aguja,
+            sin_revisar
+        );
+        assert!(
+            MERGE_UNREVIEWED.contains(aguja),
+            "la aguja tiene que salir de la constante que se dibuja, o el test \
+             mide una cadena que el producto ya no usa: {}",
+            MERGE_UNREVIEWED
+        );
+        // SONDA DE CONTROL: aprobada, el aviso NO sale.
+        assert!(
+            !aprobada.contains(aguja),
+            "una story APROBADA no puede llevar el aviso: un cuadro que avisa \
+             siempre deja de avisar de nada:\n{}",
+            aprobada
+        );
+        // Y los datos de siempre siguen ahi: el aviso se suma, no desplaza a la
+        // rama, que es EL dato que decide sobre que cae la operacion.
+        assert!(
+            sin_revisar.contains("feat/project-1234"),
+            "el aviso no puede haber empujado la rama fuera del cuadro:\n{}",
+            sin_revisar
+        );
+    }
+
+    #[test]
     fn the_merge_confirmation_says_what_is_going_to_happen_and_fits_at_80x24() {
         // UNA ACCION CON CONSECUENCIAS AVISA ANTES DE ACEPTAR, Y EL AVISO CABE.
         // Aqui las consecuencias no se deshacen, asi que el cuadro tiene que
@@ -6264,6 +6374,7 @@ mod tests {
             ),
             branch: "feat/project-1234".into(),
             target: crate::orchestrator::done_state_label(),
+            unreviewed: false,
         });
         let screen = render_board(&a, 80, 24);
 
@@ -6439,6 +6550,7 @@ mod tests {
                 worktree_path: std::path::PathBuf::from("/home/me/x"),
                 branch: branch.into(),
                 target: crate::orchestrator::done_state_label(),
+                unreviewed: false,
             });
             render_board(&a, 80, 24)
                 .lines()
@@ -6539,6 +6651,7 @@ mod tests {
             worktree_path: std::path::PathBuf::from("/home/me/x"),
             branch: "feat/project-1234".into(),
             target: crate::orchestrator::done_state_label(),
+            unreviewed: false,
         });
         // Una terminal MAS BAJA del minimo que soportamos.
         let screen = render_board(&a, 80, 12);

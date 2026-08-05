@@ -452,6 +452,14 @@ pub struct Merge {
     /// tarjeta antes de aceptar. Se nombran todos y no uno: cual se aplica depende
     /// del workflow del proyecto (ver `orchestrator::done_state_label`).
     pub target: String,
+    /// Si NADIE ha aprobado el Pull Request todavia.
+    ///
+    /// El merge sin aprobacion se ofrece porque en un repo de un solo
+    /// desarrollador la aprobacion NO PUEDE LLEGAR NUNCA —GitHub no deja aprobar
+    /// tu propio PR— y una puerta infranqueable no protege, solo estorba. Pero se
+    /// DICE, y por eso el dato viaja hasta el cuadro en vez de decidirse callando:
+    /// *quien acepta tiene que saber que acepta*.
+    pub unreviewed: bool,
 }
 
 /// El arranque que espera confirmacion.
@@ -4020,13 +4028,18 @@ impl App {
         };
         let key = story.key.clone();
         let summary = story.summary.clone();
-        // 1. Sin aprobacion no se ofrece el merge. Se dice lo que FALTA, que es lo
-        // accionable: no hay tecla que pulsar porque lo que tiene que pasar ocurre
-        // en GitHub y ckan lo detecta solo en el ciclo siguiente.
-        if !self.store.is_approved(&key) {
-            self.status = format!("{} · not approved yet · nothing merged", key);
-            return;
-        }
+        // 1. Sin aprobacion el merge SE OFRECE IGUAL, pero el cuadro lo dice.
+        //
+        // Antes era una puerta cerrada, y en un repo de un solo desarrollador esa
+        // puerta no se puede abrir NUNCA: GitHub no deja aprobar tu propio Pull
+        // Request, asi que la marca que se exigia no podia llegar por ningun
+        // camino. Una condicion que el usuario no puede cumplir no protege de
+        // nada; solo deja la story parada sin decir como seguir.
+        //
+        // El aviso viaja al cuadro —no al status, que se pierde— porque es JUSTO
+        // donde el usuario esta a punto de aceptar. *Un aviso vale donde el
+        // usuario ya esta mirando*, y el merge es irreversible.
+        let unreviewed = !self.store.is_approved(&key);
         // 2. LA IDEMPOTENCIA, primera mitad: la marca del disco corta antes de
         // gastar un proceso. La segunda mitad es la lectura del `state` en
         // `merge_story`, que cubre el caso de que esta marca no exista (otra
@@ -4049,6 +4062,7 @@ impl App {
             // Todos los candidatos y no el preferido: cual se aplica depende del
             // workflow del proyecto. Ver `orchestrator::done_state_label`.
             target: orchestrator::done_state_label(),
+            unreviewed,
         });
     }
 
@@ -19571,13 +19585,24 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
-    fn m_is_never_offered_on_a_story_that_has_no_verdict() {
-        // La primera puerta de `merge_selected`, y su SONDA DE CONTROL: la MISMA
-        // story, con y sin aprobacion.
+    fn m_offers_an_unreviewed_merge_but_marks_it_as_such() {
+        // SIN VEREDICTO SE OFRECE EL MERGE, PERO MARCADO — y con su SONDA DE
+        // CONTROL: la MISMA story, con y sin aprobacion, tiene que dar cuadros
+        // DISTINTOS.
         //
-        // Sin ella, un `merge_selected` que no ofreciera nunca la confirmacion
-        // pasaria la mitad negativa — y con ella se comprueba ademas que lo que
-        // decide es la aprobacion y no otra cosa.
+        // Antes esto era una puerta cerrada. Se abrio porque en un repo de un solo
+        // desarrollador NO SE PODIA ABRIR NUNCA: GitHub no deja aprobar tu propio
+        // Pull Request, asi que `is_approved` no llegaba a ser cierto por ningun
+        // camino y la story se quedaba parada para siempre. *Una condicion que el
+        // usuario no puede cumplir no protege: solo bloquea.*
+        //
+        // Lo que sustituye a la puerta es el aviso del cuadro, asi que aqui se
+        // mide QUE EL DATO LLEGA marcado. Que se dibuje lo mide
+        // `merging_something_nobody_reviewed_says_so_before_accepting`, leyendolo
+        // de la pantalla: son las dos mitades y ninguna basta sola.
+        //
+        // Y lo que NO cambia: el merge sigue necesitando la confirmacion. La
+        // puerta que se quito era la de la APROBACION, no la del `y`.
         let Some((repo, _bare)) = scratch_repo_with_remote("e2e-merge-unapproved") else {
             return;
         };
@@ -19586,35 +19611,40 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let mut a = published_and_ready_to_poll(&base, &repo, "gh-merge-e2e");
         assert!(!a.store.is_approved("RM-9"), "el montaje no aprueba nada");
 
-        assert!(
-            !press_m(&mut a),
-            "sin veredicto no se ofrece la confirmacion: {}",
-            a.status
-        );
-        assert_eq!(merges(&repo), 0, "y no se mergea nada: {:?}", gh_log(&repo));
-        // Y SE DICE POR QUE. Un descarte silencioso dejaria al usuario pulsando
-        // sin enterarse.
-        assert!(
-            a.status.contains("not approved yet"),
-            "la tecla tiene que decir que falta: {}",
-            a.status
-        );
-        assert!(
-            a.status.chars().count() <= STATUS_COLS,
-            "{} columnas: {}",
-            a.status.chars().count(),
-            a.status
+        // Se pulsa `m` A SECAS y se para AHI: `press_m` teclea ademas la `y` y
+        // completa el merge, y lo que se mide aqui es el CUADRO.
+        send_key(&mut a, 'm');
+        match &a.mode {
+            Mode::MergeConfirm(m) => assert!(
+                m.unreviewed,
+                "y llega MARCADO como no revisado, que es lo que el cuadro pinta"
+            ),
+            _ => panic!("tenia que ofrecer la confirmacion: {}", a.status),
+        }
+        // ABRIR EL CUADRO NO MERGEA. La confirmacion sigue siendo obligatoria: lo
+        // que se quito es la puerta de la aprobacion, no la del `y`.
+        assert_eq!(
+            merges(&repo),
+            0,
+            "abrir el cuadro no puede mergear nada: {:?}",
+            gh_log(&repo)
         );
 
-        // LA SONDA: la misma story, ya aprobada, SI la ofrece.
+        // LA SONDA DE CONTROL: la misma story, ya aprobada, se ofrece SIN la marca.
+        // Sin esta mitad, un `unreviewed: true` constante pasaria el test de
+        // arriba — y el cuadro gritaria en todos los merges, que es dejar de
+        // avisar.
         assert!(a.poll_reviews(), "el ciclo trae el veredicto");
         assert!(a.store.is_approved("RM-9"), "{}", a.status);
+        a.mode = Mode::Board;
         a.merge_selected();
-        assert!(
-            matches!(a.mode, Mode::MergeConfirm(_)),
-            "con veredicto SI se ofrece: {}",
-            a.status
-        );
+        match &a.mode {
+            Mode::MergeConfirm(m) => assert!(
+                !m.unreviewed,
+                "una story APROBADA no puede llevar la marca de no revisada"
+            ),
+            _ => panic!("con veredicto tambien se ofrece: {}", a.status),
+        }
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
