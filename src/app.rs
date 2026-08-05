@@ -1477,9 +1477,23 @@ impl App {
         let mut asked = Vec::new();
         // Copia de lo que hace falta: el bucle manda texto y muta `ask_armed`,
         // asi que no puede tener prestada `self.panes`.
+        //
+        // SOLO LOS PANES CON STORY DETRAS. `self.panes` sale de
+        // `list_claude_panes`, que devuelve TODAS las sesiones de Claude de la
+        // maquina — incluida la ventana desde la que se maneja el tablero. Esa
+        // ventana esta en `Waiting` siempre que espera a su duenno, asi que cruza
+        // el minuto una y otra vez: se le pide el fichero, lo escribe, vuelve a
+        // esperar y se le vuelve a pedir. MEDIDO usando ckan: seis peticiones
+        // seguidas al mismo pane, tres senales consumidas, y el bucle sin cortarse.
+        //
+        // El filtro sale del PROPOSITO, no de la lista que habia a mano: el aviso
+        // existe para publicar una frase EN UNA TARJETA, asi que sin tarjeta no
+        // hay a quien avisar ni donde publicar. Derivar la poblacion de lo que se
+        // quiere proteger es lo que evita que el filtro se mueva con otra cosa.
         let parados: Vec<(String, String, State)> = self
             .panes
             .iter()
+            .filter(|p| self.story_of_pane(&p.id).is_some())
             .map(|p| (p.id.clone(), p.loc.clone(), p.state))
             .collect();
         for (id, loc, state) in parados {
@@ -2854,6 +2868,36 @@ impl App {
             Some(p) => StoryPane::Marked(p),
             None => StoryPane::None,
         }
+    }
+
+    /// La story que hay DETRAS de un pane, o `None` si ese pane no lleva ninguna.
+    ///
+    /// Es la inversa de `pane_for_story` y resuelve por las MISMAS DOS VIAS, en el
+    /// mismo orden: primero el registro de asignaciones, que es la respuesta
+    /// buena, y si no hay, la marca en el nombre de la ventana o del pane.
+    /// Resolverlo de otra forma haria que un pane fuera de una story para una
+    /// funcion y de otra para su hermana.
+    ///
+    /// Fuera del modo Jira NO HAY STORIES: `ckan` a secas devuelve `None` para
+    /// todos sus panes, que es lo que deja su comportamiento identico.
+    pub fn story_of_pane(&self, pane_id: &str) -> Option<String> {
+        let Source::Jira(j) = &self.source else {
+            return None;
+        };
+        if let Some(a) = j.assignments.for_pane(pane_id) {
+            return Some(a.story_key.clone());
+        }
+        let p = self.panes.iter().find(|p| p.id == pane_id)?;
+        j.board
+            .lanes
+            .iter()
+            .flat_map(|l| {
+                [Col::Todo, Col::InProgress, Col::Waiting]
+                    .into_iter()
+                    .flat_map(move |c| l.stories_in(c))
+            })
+            .find(|s| mentions_key(&p.window, &s.key) || mentions_key(&p.title, &s.key))
+            .map(|s| s.key.clone())
     }
 
     pub fn elapsed(&self, pane_id: &str) -> Option<u64> {
@@ -8970,8 +9014,43 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     ///
     /// El camino real —refrescar y que el refresco pida sola— lo cubren los tests
     /// que SI pasan por `apply_refresh`: el del rearme y el click-path.
+    /// Una sesion parada CON SU STORY DETRAS, que es la unica poblacion a la que
+    /// el aviso se aplica.
+    ///
+    /// El fixture monta el modo Jira y REGISTRA LA ASIGNACION a proposito: con
+    /// `Source::Tmux` no hay stories, asi que estos tests medirian el umbral sobre
+    /// una poblacion vacia y pasarian aunque el aviso no llegara a nadie. Es el
+    /// mismo defecto que persigue el resto de la suite —una sonda cuya poblacion
+    /// no es la que se quiere proteger— y aqui se cerro DESPUES de que el bucle
+    /// apareciera usando ckan.
     fn a_stalled_session(pane_id: &str, waited: u64) -> ScratchApp {
-        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board: board_with("To Do"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: "http://127.0.0.1:1".to_string(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments { items: Vec::new() },
+                    gh: crate::github::Gh::unusable(),
+                }),
+            )
+        });
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: pane_id.to_string(),
+                worktree_path: "/tmp/wt".into(),
+                branch: "rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
         a.store.continuous.clear();
         a.store.blocked.clear();
         a.tmux_answered = true;
@@ -8979,6 +9058,32 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         a.live_panes = vec![pane_id.to_string()];
         waited_for(&mut a, pane_id, waited);
         a
+    }
+
+    #[test]
+    fn the_board_window_is_never_asked_to_document_anything() {
+        // EL DEFECTO QUE APARECIO USANDO CKAN, y es el que da sentido al filtro.
+        //
+        // `self.panes` sale de `list_claude_panes`, que devuelve TODAS las
+        // sesiones de Claude de la maquina — incluida la ventana desde la que se
+        // maneja el tablero. Esa ventana esta en `Waiting` siempre que espera a su
+        // duenno, o sea que cruza el minuto CONSTANTEMENTE: se le pide el fichero,
+        // lo escribe, vuelve a esperar y se le vuelve a pedir. MEDIDO: seis
+        // peticiones seguidas al mismo pane, con tres senales consumidas por el
+        // medio, y el bucle sin cortarse.
+        //
+        // El pane de este test lleva parado el DOBLE del umbral: si el filtro
+        // desaparece, el aviso sale y el test muere. Es la sonda de la POBLACION,
+        // no del umbral — por eso el tiempo es holgado y no un literal de frontera.
+        let mut a = a_stalled_session("%19021", JUSTO_DESPUES * 2);
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.items.clear();
+        }
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "a un pane sin story detras no hay a quien avisarle ni tarjeta donde \
+             publicar la frase: pedirsela deja al usuario en un bucle de preguntas"
+        );
     }
 
     #[test]
@@ -9226,9 +9331,23 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // Se agregan nombrando la poblacion, y se comprueba que las TRES
         // recibieron la peticion: contar solo la linea dejaria pasar un bucle que
         // avisara a una y anunciara tres.
-        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
-        a.store.continuous.clear();
         let ids = ["%19005", "%19006", "%19007"];
+        // Cada una con SU story: el aviso solo alcanza a los panes que llevan una
+        // detras, asi que sin las asignaciones la poblacion seria vacia y el test
+        // mediria la agregacion de cero eventos.
+        let mut a = a_stalled_session(ids[0], MUCHO_DESPUES);
+        if let Source::Jira(j) = &mut a.source {
+            for (i, id) in ids.iter().enumerate() {
+                j.assignments.set(crate::store::Assignment {
+                    story_key: format!("RM-{}", 90 + i),
+                    pane_id: id.to_string(),
+                    worktree_path: "/tmp/wt".into(),
+                    branch: format!("rm-{}", 90 + i),
+                    project_key: "RM".into(),
+                });
+            }
+        }
+        a.store.continuous.clear();
         a.apply_refresh(
             ids.iter()
                 .enumerate()
@@ -9534,8 +9653,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let Some(pane) = srv.pane_ids().into_iter().next() else {
             return;
         };
-        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
-        a.store.continuous.clear();
+        // Modo Jira y CON LA STORY ASIGNADA al pane real: el aviso solo alcanza a
+        // los panes que llevan una detras. Montarlo con `Source::Tmux` dejaria la
+        // poblacion vacia y el click-path mediria el envio de cero mensajes.
+        let mut a = a_stalled_session(&pane, 0);
         a.store.blocked.clear();
         // El socket del servidor desechable. SIN ESTO el `-t %0` resolveria en el
         // servidor POR DEFECTO —ese id existe en los dos— y el mensaje acabaria
