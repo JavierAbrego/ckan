@@ -1260,16 +1260,23 @@ impl App {
         self.since.retain(|k, _| seen.contains(k));
         self.prev_state.retain(|k, _| seen.contains(k));
         self.cont_armed.retain(|k, _| seen.contains(k));
-        self.ask_armed.retain(|k, _| seen.contains(k));
-        // La espera de respuesta se poda contra los panes VIVOS y no contra
-        // `seen`, al reves que los dos mapas de armado. La diferencia es la de
-        // siempre: `seen` solo lleva los panes que ENSENAN marca en el titulo, y
-        // *la marca dice que esta haciendo, no si existe*. Una sesion que deja de
-        // pintarla —MEDIDO, pasa— seguiria viva y su respuesta se dejaria de leer.
+        // `ask_armed` SE PODA CONTRA LOS VIVOS, igual que la espera de respuesta y
+        // AL REVES que `cont_armed`. La diferencia esta en lo que significa perder
+        // la entrada: la de continuous se relee del store, pero la del aviso NO —
+        // `unwrap_or(true)` la reconstruye como ARMADA, o sea que podarla es
+        // REARMAR.
         //
-        // Y si tmux NO CONTESTO (`None`) no se poda nada: no saber que panes viven
+        // Y `seen` solo lleva los panes que ENSENAN marca en el titulo, mientras
+        // que *la marca dice que esta haciendo, no si existe*: una sesion que se
+        // pone a trabajar y deja de pintarla —MEDIDO, pasa— salia de `seen`,
+        // perdia su entrada y volvia a estar armada. Ese es el bucle que el
+        // usuario vio: avisada, desarmada, podada, rearmada, avisada otra vez,
+        // indefinidamente y aunque hubiera contestado.
+        //
+        // Si tmux NO CONTESTO (`None`) no se poda nada: no saber que panes viven
         // no es saber que no vive ninguno.
         if let Some(live) = &live {
+            self.ask_armed.retain(|k, _| live.contains(k));
             self.awaiting_answer.retain(|p| live.contains(p));
         }
 
@@ -9058,6 +9065,45 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         a.live_panes = vec![pane_id.to_string()];
         waited_for(&mut a, pane_id, waited);
         a
+    }
+
+    #[test]
+    fn a_session_that_stops_showing_the_mark_is_not_asked_all_over_again() {
+        // EL BUCLE QUE EL USUARIO VIO, y es el defecto de verdad: la misma story
+        // recibiendo la peticion una y otra vez, indefinidamente, aunque hubiera
+        // contestado.
+        //
+        // `ask_armed` se podaba contra `seen`, que solo lleva los panes que
+        // ENSENAN LA MARCA en el titulo. Una sesion avisada que se pone a trabajar
+        // deja de pintarla, sale de `seen`, PIERDE SU ENTRADA — y `unwrap_or(true)`
+        // la reconstruye como armada. O sea que podarla no era olvidar un pane
+        // muerto: era REARMAR uno vivo.
+        //
+        // El pane sigue VIVO en los dos refrescos (va en `live`); lo unico que
+        // cambia es que deja de aparecer en la lista de los que llevan marca, que
+        // es exactamente lo que pasa cuando una sesion se pone a trabajar.
+        let mut a = a_stalled_session("%19031", MUCHO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "el primer aviso tiene que salir"
+        );
+
+        // Refresco SIN la marca: `list_claude_panes` no lo devuelve, pero
+        // `list_pane_ids` si. La sesion no ha muerto, esta trabajando.
+        a.apply_refresh(Vec::new(), Some(vec!["%19031".to_string()]));
+        // Y vuelve a estar parada, otra vez por encima del minuto.
+        a.apply_refresh(
+            vec![a_pane("%19031", "0:1.0", State::Waiting)],
+            Some(vec!["%19031".to_string()]),
+        );
+        waited_for(&mut a, "%19031", MUCHO_DESPUES);
+
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "ya se le pidio una vez y no ha vuelto a trabajar: pedirselo otra vez \
+             deja al usuario en un bucle de mensajes identicos"
+        );
     }
 
     #[test]
