@@ -115,6 +115,25 @@ pub fn signal_path(state: &StateDir, pane_id: &str) -> std::path::PathBuf {
     signal_dir(state).join(signal_name(pane_id))
 }
 
+/// Crea el directorio de senales si no esta.
+///
+/// Lo crea CKAN y no la sesion cuando el mensaje que se le manda le pide
+/// ESCRIBIR UN FICHERO en vez de ejecutar un comando: `signal_cmd` lleva su
+/// `mkdir -p` dentro porque es una linea de shell, pero pedirle a la sesion que
+/// escriba con su propia herramienta de ficheros —que es lo que el usuario pidio
+/// literalmente, *"documenta el input que esperas en el fichero ..."*— deja el
+/// directorio sin nadie que lo cree. Y un fichero que no se puede escribir es una
+/// instruccion que no se puede cumplir: la sesion se quedaria parada igual y sin
+/// dejar rastro, que es el defecto entero.
+///
+/// Un fallo al crearlo no se propaga: quien lo llama esta a punto de mandar un
+/// aviso, y no mandarlo por no poder crear un directorio seria cambiar un
+/// problema por otro. Si el directorio no aparece, `read_signal` simplemente no
+/// leera nada y todo queda como antes de este aviso.
+pub fn ensure_signal_dir(state: &StateDir) {
+    let _ = std::fs::create_dir_all(signal_dir(state));
+}
+
 /// Lee la senal que haya dejado un pane, si la hay.
 ///
 /// El verbo es la PRIMERA LINEA y el motivo es todo lo que venga detras. Se
@@ -357,17 +376,43 @@ pub fn send_text(pane_id: &str, text: &str) {
     let _ = tmux(&["send-keys", "-t", pane_id, "-l", text]);
 }
 
-/// Escribe texto en un pane Y manda Enter. Mandamos el texto literal (`-l`) y
-/// el Enter como pulsacion aparte para que no se interprete el propio texto.
+/// Escribe texto en un pane Y manda Enter, EN EL SERVIDOR que se le diga.
+/// Mandamos el texto literal (`-l`) y el Enter como pulsacion aparte para que no
+/// se interprete el propio texto.
 ///
 /// Sirve para hablar con una sesion YA VIVA, que es donde funciona: hay prompt
 /// esperando y nadie compite por las pulsaciones. NO sirve para darle el
 /// contexto inicial a una sesion recien creada — ahi Claude puede estar en el
 /// dialogo de confianza, que se traga el texto y contesta al Enter; eso va en el
 /// `argv` (ver `new_window_on`).
-pub fn send_line(pane_id: &str, text: &str) {
-    let _ = tmux(&["send-keys", "-t", pane_id, "-l", text]);
-    let _ = tmux(&["send-keys", "-t", pane_id, "Enter"]);
+///
+/// # `server`: PRODUCCION PASA `None` Y NO CAMBIA NADA
+///
+/// `None` es el servidor por defecto, exactamente como antes. El parametro existe
+/// por el MISMO motivo MEDIDO que en `new_window_on` y `pane_exists_on`: los ids
+/// de tmux (`%0`, `%1`) existen en TODOS los servidores, asi que un `-t %0` sin
+/// socket resuelve en el servidor POR DEFECTO. Aqui eso no seria un fallo visible
+/// sino TEXTO TECLEADO EN UN PANE DE LA SESION DEL USUARIO, que es el peor efecto
+/// posible de un test.
+///
+/// NO HAY VERSION SIN EL PARAMETRO, y eso es deliberado: un `send_line(pane, txt)`
+/// de comodidad es exactamente la llamada que el siguiente escribe sin pensar, y
+/// el dano no se ve en la suite —sale verde— sino en la ventana del usuario.
+/// *Cerrar la raiz es mejor que documentar la trampa.*
+///
+/// La alternativa —fijar `$TMUX` o `TMUX_TMPDIR` desde el test— es una variable
+/// DEL PROCESO: cambiarla condiciona a los tests que corren en paralelo.
+pub fn send_line_on(server: Option<&str>, pane_id: &str, text: &str) {
+    let mut argv = Vec::new();
+    if let Some(sock) = server {
+        argv.extend_from_slice(&["-L", sock]);
+    }
+    let base = argv.len();
+    argv.extend_from_slice(&["send-keys", "-t", pane_id, "-l", text]);
+    let _ = tmux(&argv);
+    argv.truncate(base);
+    argv.extend_from_slice(&["send-keys", "-t", pane_id, "Enter"]);
+    let _ = tmux(&argv);
 }
 
 /// Abre una VENTANA NUEVA titulada `title`, con `cwd` como directorio de

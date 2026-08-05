@@ -372,6 +372,34 @@ checks at startup, when you open the Jira board — not when you have just
 finished a story and the only step left is the one it cannot take. If `gh` is
 missing the board opens anyway: everything else works without it.
 
+### A session that has been waiting a minute
+
+The `✳ waiting for you` mark is **local**: it lives in tmux, on your screen. A
+session that finishes a stretch of work and stops to ask you something leaves no
+trace at all on its card, so anybody looking at Jira has no way of knowing there
+is finished work waiting on an answer.
+
+So after **one minute** in `waiting for you`, ckan writes to that session and
+asks it to put, in one sentence written for a person, what it needs from you in
+order to continue. The session writes that sentence to its signal file; ckan
+reads it on the next refresh, **moves the card to `Blocked`** and **comments the
+sentence** on it — the same path a session takes when it signals `blocked` on its
+own.
+
+This happens **whether or not continuous mode is on**. With `c` on, the nudge
+usually gets the session moving again well before the minute is up, so only the
+ones genuinely waiting on you reach it; with `c` off, this is the only notice
+that ever leaves your screen.
+
+**It is asked once per stop**, not every refresh, and it is armed again as soon
+as the session goes back to work — so a second stop gets its own notice.
+
+**ckan never reads the session's screen.** A `capture-pane` returns Claude
+Code's interface — boxes, spinners, half-drawn output — and can carry internal
+addresses, tokens or stack traces along with it. Jira is where your teammates
+read: nothing gets published there that was not written to be published. The
+session writes the sentence; ckan only carries it.
+
 ## Where state lives
 
 Swimlanes, prompts, and notes are stored in `~/.local/state/ckan/board.json`

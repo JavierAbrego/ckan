@@ -599,6 +599,36 @@ pub struct App {
     /// "continua". Asi no repetimos el envio mientras sigue parada por lo mismo:
     /// solo tras un nuevo ciclo de trabajo.
     cont_armed: HashMap<String, bool>,
+    /// La peticion de que documente el bloqueo: pane_id -> "armado" para pedirla.
+    ///
+    /// MISMO PATRON QUE `cont_armed`, y a proposito: se arma cada vez que la
+    /// sesion vuelve a `Working` y se consume al pedirla, asi que una sesion que
+    /// no contesta NO recibe la peticion otra vez cada 2 s. Copiar el patron en
+    /// vez de inventar otro es lo que hace que las dos decisiones —cuando insistir
+    /// y cuando rearmar— sigan siendo la misma.
+    ///
+    /// VA APARTE de `cont_armed` y no comparte mapa con el: son dos avisos
+    /// distintos con dos disparadores distintos (el nudge sale en el primer
+    /// refresco parado, esta peticion al minuto) y con continuous encendido los
+    /// dos conviven sobre el mismo pane. Con un solo mapa, mandar el nudge
+    /// desarmaria tambien la peticion y esta no llegaria NUNCA en el unico modo
+    /// donde el usuario mas la necesita.
+    ask_armed: HashMap<String, bool>,
+    /// Los panes a los que se les PIDIO la frase y todavia no han contestado.
+    ///
+    /// Existe porque `drive_continuous` es el UNICO sitio donde se leen las
+    /// senales, y su lista era `store.continuous`. La peticion del minuto corre
+    /// TAMBIEN sin continuous, asi que sin esta lista una sesion fuera del modo
+    /// escribia el fichero que ckan le acababa de pedir y nadie lo leia nunca:
+    /// pedir algo y no recoger la respuesta es peor que no pedirlo.
+    ///
+    /// Vive en MEMORIA y no en disco a proposito, al reves que `store.blocked`.
+    /// Lo que persiste es el resultado —la tarjeta movida y su comentario—, no la
+    /// espera: si ckan se cierra antes de que la sesion conteste, al reabrirse el
+    /// pane sigue parado y vuelve a cumplir el minuto, asi que se le pide otra vez
+    /// y la respuesta se recoge igual. Guardarlo en el board solo anadiria un
+    /// estado que puede quedarse pegado a un pane que ya murio.
+    awaiting_answer: Vec<String>,
     pub col: Col,
     pub row: usize,
     pub mode: Mode,
@@ -797,6 +827,34 @@ pub struct App {
 /// Jira. Y se pollean TODAS y no una por ciclo: con una sola, la tercera story de
 /// una tanda esperaria tres minutos a enterarse de que le han pedido cambios.
 const REVIEW_POLL: Duration = Duration::from_secs(60);
+
+/// Cuanto tiene que llevar una sesion PARADA para que ckan le pida que documente
+/// que espera de ti.
+///
+/// # Por que UN MINUTO y no en cuanto se para
+///
+/// Porque una sesion se para constantemente: cada vez que acaba un tramo, cada
+/// vez que pregunta algo que se contesta solo, cada `Working -> Waiting` del modo
+/// continuous. Pedirle un comentario de Jira en cada uno de esos parones llenaria
+/// la tarjeta de ruido y ensenaria al equipo a no leerla — que es la unica forma
+/// de perder el aviso que esto existe para dar.
+///
+/// El minuto es lo que separa las dos poblaciones: con el modo continuous
+/// encendido, el nudge de `continue_msg` sale en el PRIMER refresco parado (2 s)
+/// y devuelve la sesion a `Working` mucho antes del minuto, asi que aqui solo
+/// llegan las que de verdad esperan a un humano. Y sin continuous no hay nudge
+/// ninguno: entonces esta peticion es el UNICO aviso que sale de la pantalla del
+/// usuario, y por eso se hace en los dos modos.
+///
+/// # NO ES EL RELOJ DE `REVIEW_POLL` aunque el numero coincida
+///
+/// Coinciden en 60 y no tienen nada que ver: aquel es el PERIODO de un ciclo que
+/// lanza procesos `gh`, y su aritmetica (`REVIEW_BUDGET + peor caso por story`)
+/// esta atada aparte. Esto es un UMBRAL medido sobre `App::elapsed`, vive en el
+/// refresco de 2 s y no lanza ningun proceso nuevo: `send_line_on` son los mismos
+/// dos `send-keys` que el nudge ya paga. Cambiar uno no puede tocar al otro, y por
+/// eso son dos constantes y no una compartida.
+const ASK_AFTER: Duration = Duration::from_secs(60);
 
 /// Lo que el ciclo de reviews puede gastar COMO MUCHO, sumando todas las stories.
 ///
@@ -1019,6 +1077,8 @@ impl App {
             since: HashMap::new(),
             prev_state: HashMap::new(),
             cont_armed: HashMap::new(),
+            ask_armed: HashMap::new(),
+            awaiting_answer: Vec::new(),
             col: Col::Todo,
             row: 0,
             mode: Mode::Board,
@@ -1200,6 +1260,18 @@ impl App {
         self.since.retain(|k, _| seen.contains(k));
         self.prev_state.retain(|k, _| seen.contains(k));
         self.cont_armed.retain(|k, _| seen.contains(k));
+        self.ask_armed.retain(|k, _| seen.contains(k));
+        // La espera de respuesta se poda contra los panes VIVOS y no contra
+        // `seen`, al reves que los dos mapas de armado. La diferencia es la de
+        // siempre: `seen` solo lleva los panes que ENSENAN marca en el titulo, y
+        // *la marca dice que esta haciendo, no si existe*. Una sesion que deja de
+        // pintarla —MEDIDO, pasa— seguiria viva y su respuesta se dejaria de leer.
+        //
+        // Y si tmux NO CONTESTO (`None`) no se poda nada: no saber que panes viven
+        // no es saber que no vive ninguno.
+        if let Some(live) = &live {
+            self.awaiting_answer.retain(|p| live.contains(p));
+        }
 
         // El modo continuous escribe en panes vivos, y se conduce en LAS DOS
         // vistas. En la de Jira no se conducia, con el argumento de que el
@@ -1243,7 +1315,27 @@ impl App {
                 }
             }
         }
+        // La peticion de que documenten el bloqueo va ANTES de conducir el modo
+        // continuous, y ese orden es deliberado: `drive_continuous` LEE las
+        // senales, asi que una sesion que conteste dentro del mismo refresco
+        // —imposible con un humano por medio, pero no con un pane de test— se
+        // publica en el acto en vez de esperar al siguiente ciclo.
+        //
+        // Lo que NO puede pasar es que este aviso pise en la barra a un bloqueo o
+        // a una publicacion: aquellos son cosas que ckan HIZO y esto es una
+        // peticion. Por eso el bucle DEVUELVE la lista en vez de escribir, y quien
+        // decide es la linea de abajo — despues de `drive_continuous`, que solo
+        // escribe cuando tuvo eventos.
+        //
+        // `was` es lo que la barra decia ANTES de conducir: es lo que distingue
+        // "`drive_continuous` no dijo nada, la peticion puede hablar" de
+        // "publico un bloqueo y no se le pisa".
+        let asked = self.ask_stalled_sessions();
+        let was = self.status.clone();
         self.drive_continuous();
+        if let Some(msg) = asked_summary(&asked, &was, &self.status) {
+            self.status = msg;
+        }
         // Misma regla para la lista en memoria: sin respuesta de tmux se
         // conserva la anterior. Vaciarla pintaria como huerfanas todas las
         // stories con sesion viva y la pista de la tarjeta invitaria a pulsar
@@ -1296,6 +1388,192 @@ impl App {
         )
     }
 
+    /// Lo que ckan le pide a una sesion que lleva `ASK_AFTER` esperandote: que
+    /// escriba EN UNA FRASE, para un humano, que necesita para seguir.
+    ///
+    /// # QUE PROBLEMA CIERRA
+    ///
+    /// La marca `✳ waiting for you` es LOCAL: sale de tmux y solo existe en la
+    /// pantalla del usuario. Una sesion que termina un tramo y se queda esperando
+    /// una decision no deja NINGUN rastro en la tarjeta, asi que quien mire Jira
+    /// —que es donde leen sus companeros— no se entera de que hay trabajo hecho
+    /// parado. Lo que la sesion escriba aqui lo lee `drive_continuous` en el
+    /// siguiente refresco y acaba en el comentario de la tarjeta, por el camino
+    /// que ya existe.
+    ///
+    /// # POR QUE SE LE PIDE UNA FRASE Y NO SE LEE LA PANTALLA
+    ///
+    /// Porque `capture-pane` devuelve la TUI de Claude Code —cajas, spinners,
+    /// barra de estado, salida a medias— y ADEMAS puede llevar secretos: MEDIDO
+    /// sobre una sesion real, la captura traia IPs internas, y otra podria traer
+    /// un token o una traza. Jira es donde leen los companeros del usuario:
+    /// publicar texto que nadie ha redactado para publicarse es un defecto, no una
+    /// feature. La sesion lo redacta, ckan lo transmite.
+    ///
+    /// # POR QUE SE LE PIDE ESCRIBIR EL FICHERO Y NO EJECUTAR `signal_cmd`
+    ///
+    /// Porque esto tiene que ser UNA SOLA LINEA y el comando de `signal_cmd` para
+    /// un bloqueo NO LO ES: lleva un heredoc, que necesita saltos de linea por
+    /// definicion. MEDIDO con `send-keys -l` sobre un tmux de verdad: el texto
+    /// hasta el primer `\n` se ejecuta y el resto se queda suelto —en una shell
+    /// deja el heredoc abierto esperando, y en la TUI de Claude ese `\n` ENVIA el
+    /// mensaje a medias—. O sea que la instruccion nunca llega entera.
+    ///
+    /// Pedirle el FICHERO cierra esa raiz en vez de documentarla, y es ademas lo
+    /// que el usuario pidio con sus palabras (*"documenta el input que esperas
+    /// para continuar en el fichero ..."*): al otro lado hay una sesion de Claude
+    /// Code, que escribe ficheros con su propia herramienta. Sin shell por medio
+    /// no hay nada que expandir ni ningun delimitador que el texto pueda cerrar,
+    /// que son los dos fallos que `signal_cmd` tuvo que resolver a base de
+    /// heredoc y de un tag que nadie teclea.
+    ///
+    /// El formato es EL MISMO fichero de siempre —verbo en la primera linea,
+    /// frase en la segunda—, asi que lo lee `read_signal` sin tocar nada: cero
+    /// senales nuevas, cero estados nuevos.
+    fn ask_msg(state: &StateDir, pane_id: &str) -> String {
+        format!(
+            "Llevas un rato esperandome y desde fuera no se ve por que. Escribe el \
+             fichero {path} con exactamente dos lineas: la primera, la palabra \
+             blocked; la segunda, EN UNA SOLA FRASE y escrita para una persona, que \
+             necesitas de mi para continuar (una decision, una credencial, una \
+             revision). Esa frase la voy a publicar tal cual donde mi equipo la lee, \
+             asi que no pegues logs, ni trazas, ni nada que lleve tokens, rutas \
+             internas o direcciones de maquinas. Si en realidad ya has terminado, \
+             pon done en la primera linea y nada mas. Este mensaje lo escribe ckan \
+             solo, no lo tecleo yo.",
+            path = tmux::signal_path(state, pane_id).display(),
+        )
+    }
+
+    /// Le pide a cada sesion que lleva `ASK_AFTER` parada que documente que
+    /// espera de ti, y devuelve las que recibieron la peticion.
+    ///
+    /// # CORRE EN LOS DOS MODOS, con continuous y sin el
+    ///
+    /// Un paron largo merece aviso este el modo encendido o no, asi que este bucle
+    /// recorre `self.panes` y no `store.continuous`. Con continuous, el nudge se
+    /// lleva la mayoria de los parones antes del minuto y aqui solo llegan los de
+    /// verdad; sin el, esta peticion es el UNICO aviso que sale de la pantalla.
+    ///
+    /// # EL RELOJ ES `elapsed`, QUE YA EXISTE
+    ///
+    /// `since` se actualiza en `apply_refresh` cada vez que un pane cambia de
+    /// estado, asi que `elapsed` ya dice los segundos que lleva en el actual. Un
+    /// reloj propio aqui daria dos respuestas distintas a la misma pregunta.
+    ///
+    /// # SE PIDE UNA SOLA VEZ, CON REARME
+    ///
+    /// Mismo patron que `cont_armed`: se consume al pedirla y se rearma al volver
+    /// la sesion a `Working`. Sin eso, una sesion que no contesta recibiria la
+    /// peticion cada 2 segundos.
+    ///
+    /// # DEVUELVE LA LISTA en vez de escribir en la barra
+    ///
+    /// Porque un refresco puede traer VARIAS sesiones cruzando el minuto a la vez
+    /// —el limite es de 3 tareas por proyecto y hay varios proyectos abiertos— y
+    /// si cada una escribiera en `self.status` la ultima borraria a las demas. El
+    /// mensaje se decide una sola vez, con todas delante.
+    fn ask_stalled_sessions(&mut self) -> Vec<String> {
+        let mut asked = Vec::new();
+        // Copia de lo que hace falta: el bucle manda texto y muta `ask_armed`,
+        // asi que no puede tener prestada `self.panes`.
+        let parados: Vec<(String, String, State)> = self
+            .panes
+            .iter()
+            .map(|p| (p.id.clone(), p.loc.clone(), p.state))
+            .collect();
+        for (id, loc, state) in parados {
+            match state {
+                State::Working => {
+                    // Vuelve a trabajar: rearmada para el proximo paron largo, y
+                    // ya no se le espera respuesta a la peticion anterior. Si
+                    // contesto, la senal ya se leyo en su refresco; si no, cuando
+                    // se vuelva a parar el minuto se le pedira otra vez.
+                    self.ask_armed.insert(id.clone(), true);
+                    self.awaiting_answer.retain(|p| *p != id);
+                }
+                State::Waiting => {
+                    // Un pane del que aun no sabemos cuando entro en este estado
+                    // no ha cumplido el minuto: `None` es "no lo se", y tratarlo
+                    // como "lleva mucho" pediria el comentario en el primer
+                    // refresco de una sesion recien vista.
+                    let waited = self.elapsed(&id).unwrap_or(0);
+                    if waited < ASK_AFTER.as_secs() {
+                        continue;
+                    }
+                    if !self.ask_armed.get(&id).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    // El directorio ANTES del mensaje: se le pide escribir un
+                    // fichero, no ejecutar un `mkdir`. Ver `ensure_signal_dir`.
+                    tmux::ensure_signal_dir(&self.state);
+                    // A QUE SERVIDOR se escribe. En produccion siempre hay uno; en
+                    // un test sin `tmux_server` declarado no se escribe en NINGUNO,
+                    // que es lo que evita teclear en la sesion del usuario — ver
+                    // `ask_target`.
+                    //
+                    // Solo se salta LA ESCRITURA, no la decision: desarmar, anotar
+                    // la espera y devolver la posicion pasan igual. Si se saltara
+                    // todo, los tests que miden el UMBRAL y el REARME dejarian de
+                    // medirlos —no llegarian ni a decidir— y esta guarda, puesta
+                    // para cerrar una trampa, abriria otra: tests que pasan sin
+                    // ejercitar nada.
+                    if let Some(server) = self.ask_target() {
+                        tmux::send_line_on(
+                            server.as_deref(),
+                            &id,
+                            &Self::ask_msg(&self.state, &id),
+                        );
+                    }
+                    self.ask_armed.insert(id.clone(), false);
+                    // A partir de aqui se le espera respuesta, asi que su senal
+                    // entra en la lista que `drive_continuous` lee. Sin esto la
+                    // sesion escribe el fichero y nadie lo mira. Ver alli.
+                    if !self.awaiting_answer.contains(&id) {
+                        self.awaiting_answer.push(id);
+                    }
+                    asked.push(loc);
+                }
+            }
+        }
+        asked
+    }
+
+    /// A QUE SERVIDOR de tmux escriben los avisos del refresco, o `None` si NO
+    /// HAY QUE ESCRIBIR EN NINGUNO.
+    ///
+    /// # Produccion: siempre se escribe, en el servidor por defecto
+    ///
+    /// `Some(None)` — hay permiso para escribir y el socket es el de siempre, que
+    /// es el unico que existe. `ckan` a secas no cambia ni una llamada.
+    ///
+    /// # Tests: SIN SOCKET DECLARADO NO SE ESCRIBE, y eso cierra una trampa
+    ///
+    /// Un test que monte `self.panes` y refresque manda `send-keys` DE VERDAD. Los
+    /// ids de tmux (`%0`, `%76`) existen en TODOS los servidores, asi que sin `-L`
+    /// ese texto acaba TECLEADO EN UN PANE DE LA SESION DEL USUARIO — y con la
+    /// suite en verde, porque el test no mira ahi. MEDIDO en esta maquina mientras
+    /// se escribia T19: la sesion del usuario tiene `%0`, `%76` y `%77` con
+    /// `claude` dentro.
+    ///
+    /// Devolver `None` cuando el test no declaro servidor hace ese dano
+    /// INEXPRESABLE: quien quiera medir el pane pone su `tmux_server` desechable, y
+    /// quien no lo ponga simplemente no escribe en ninguno. *Cerrar la raiz es
+    /// mejor que documentar la trampa* — un comentario que avise no lo lee quien
+    /// escribe el test de dentro de un ano.
+    fn ask_target(&self) -> Option<Option<String>> {
+        #[cfg(test)]
+        {
+            self.tmux_server
+                .as_ref()
+                .map(|(sock, _)| Some(sock.clone()))
+        }
+        #[cfg(not(test))]
+        {
+            Some(None)
+        }
+    }
+
     /// Motor del modo continuous. En cada refresco:
     /// - Si la sesion dejo una senal (termine / necesito algo), apagamos el
     ///   modo y consumimos la senal.
@@ -1314,7 +1592,26 @@ impl App {
     /// una sesion que ya dijo que no puede seguir.
     fn drive_continuous(&mut self) {
         // Trabajamos sobre una copia de la lista: mutamos el store dentro.
-        let ids: Vec<String> = self.store.continuous.clone();
+        //
+        // LA LISTA NO ES SOLO `store.continuous`, Y ESO LO DESTAPO T19. Una sesion
+        // a la que se le pidio documentar el bloqueo (`ask_stalled_sessions`)
+        // puede NO estar en continuous —el aviso del minuto corre en los dos
+        // modos, que es lo que el usuario pidio— y este bucle es el UNICO sitio
+        // donde se leen las senales. Con la lista de antes, esa sesion escribia el
+        // fichero que ckan acababa de pedirle y NADIE LO LEIA NUNCA: ni tarjeta a
+        // Blocked, ni comentario, y la senal se quedaba en disco para siempre.
+        // Pedir algo y no recoger la respuesta es peor que no pedirlo.
+        //
+        // Se unen sin duplicar: un pane puede estar en las dos listas —con
+        // continuous encendido, una sesion que aguanta el minuto recibe el nudge Y
+        // la peticion—, y procesarlo dos veces leeria la senal, la consumiria y
+        // volveria a mirar un fichero que ya no esta.
+        let mut ids: Vec<String> = self.store.continuous.clone();
+        for id in self.awaiting_answer.iter() {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
         let mut dirty = false;
         // Bloqueos detectados en esta pasada, para publicarlos una vez cerrado
         // el estado local. Se acumulan en vez de publicarse al vuelo porque el
@@ -1347,6 +1644,11 @@ impl App {
                 tmux::clear_signal(&self.state, &id);
                 self.store.clear_continuous(&id);
                 self.cont_armed.remove(&id);
+                // Contesto: deja de esperarsele respuesta. Si no se quitara, su
+                // senal se seguiria buscando cada refresco sobre un fichero que
+                // acaba de consumirse — inofensivo, pero la lista crece con cada
+                // sesion que pasa por aqui y nunca la abandona nadie.
+                self.awaiting_answer.retain(|p| *p != id);
                 match sig {
                     tmux::Signal::Done => {
                         finished.push(Finished {
@@ -1392,9 +1694,35 @@ impl App {
                     self.cont_armed.insert(id.clone(), true);
                 }
                 State::Waiting => {
+                    // EL NUDGE SOLO PARA QUIEN TIENE EL MODO ENCENDIDO. Desde que
+                    // la lista incluye tambien a las sesiones a las que se les
+                    // pidio la frase, este `match` ve panes que NO estan en
+                    // continuous, y sin esta comprobacion les escribia "continua"
+                    // — el modo que el usuario NO activo, tecleando en su sesion
+                    // cada vez que se para. Leer la senal de un pane y conducirlo
+                    // son dos permisos distintos: el primero lo da haberle pedido
+                    // algo, el segundo solo la tecla `c`.
+                    if !self.store.is_continuous(&id) {
+                        continue;
+                    }
                     let armed = self.cont_armed.get(&id).copied().unwrap_or(true);
                     if armed {
-                        tmux::send_line(&id, &Self::continue_msg(&self.state, &id));
+                        // Por el mismo canal que la peticion del minuto, y con la
+                        // misma guarda: en produccion se escribe siempre en el
+                        // servidor por defecto, y en un test sin `tmux_server`
+                        // declarado no se escribe en ninguno. Ver `ask_target`.
+                        //
+                        // Los ids de tmux (`%0`, `%76`) existen en TODOS los
+                        // servidores, asi que un `send-keys` sin `-L` acaba en la
+                        // sesion del usuario. Este nudge lo llevaba haciendo desde
+                        // siempre; se cierra aqui porque es la misma raiz.
+                        if let Some(server) = self.ask_target() {
+                            tmux::send_line_on(
+                                server.as_deref(),
+                                &id,
+                                &Self::continue_msg(&self.state, &id),
+                            );
+                        }
                         self.cont_armed.insert(id.clone(), false);
                         self.status = format!("continuous · nudged {}", p.loc);
                     }
@@ -5416,6 +5744,49 @@ fn dropped_published_notice(d: Dropped) -> Option<String> {
 /// Devuelve `None` SOLO cuando el refresco no trajo ningun evento, para no pisar
 /// lo que la barra estuviera diciendo (un nudge de esta misma pasada, por
 /// ejemplo). Cuando hay alguno, esta linea es la unica que se escribe.
+/// Que dice la barra de las sesiones a las que se les pidio documentar el
+/// bloqueo, o `None` si no hay nada que decir o si no es su turno de hablar.
+///
+/// # POR QUE RECIBE LAS DOS FOTOS DE LA BARRA
+///
+/// `was` es lo que decia antes de conducir el modo continuous y `now` lo que dice
+/// despues. Si cambiaron, `drive_continuous` publico algo —un bloqueo, una story,
+/// un nudge— y esta peticion NO habla: *lo que ckan HIZO va delante*, y una
+/// peticion de comentario no puede tapar que se acaba de abrir un Pull Request o
+/// de mover una tarjeta a Blocked.
+///
+/// Comparar las dos fotos, en vez de mirar si `drive_continuous` devolvio algo,
+/// es lo que cubre TAMBIEN el nudge: aquel escribe directo en la barra desde
+/// dentro del bucle y no viaja en ninguna lista.
+///
+/// # N SESIONES EN UN REFRESCO NO SE PISAN
+///
+/// Pueden cruzar el minuto varias a la vez —el limite es de 3 tareas por proyecto
+/// y hay varios proyectos abiertos—, asi que con mas de una se AGREGAN nombrando
+/// la poblacion en vez de quedarse con la ultima. Con una sola se dice cual, que
+/// es el caso frecuente y el que permite ir a mirarla.
+///
+/// El verbo es "asked" y no "blocked": ckan ha PEDIDO algo y todavia no sabe si
+/// hay bloqueo. Llamarlo bloqueo aqui seria etiquetar una poblacion con el
+/// vocabulario de otra — el aviso de que la sesion esta bloqueada lo escribe
+/// `publish_block`, cuando la sesion lo confirma. MEDIDO con la posicion mas
+/// larga que tmux compone (`0:12.11`, 7 columnas):
+///
+///   47 · `asked 0:12.11 to say what it is waiting for`
+///   45 · `asked 3 sessions to say what they wait for`
+fn asked_summary(asked: &[String], was: &str, now: &str) -> Option<String> {
+    if asked.is_empty() || was != now {
+        return None;
+    }
+    match asked {
+        [one] => Some(format!("asked {} to say what it is waiting for", one)),
+        many => Some(format!(
+            "asked {} sessions to say what they wait for",
+            many.len()
+        )),
+    }
+}
+
 fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<String> {
     match (finished, published) {
         ([], []) => None,
@@ -7683,6 +8054,92 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         base
     }
 
+    /// `answers_by_request` que ademas APUNTA LA PETICION ENTERA, cuerpo incluido.
+    ///
+    /// Existe porque hay criterios que no se cumplen con "llego un POST a
+    /// /comment": lo que hay que demostrar es que LA FRASE QUE ESCRIBIO LA SESION
+    /// viaja dentro de ese comentario. Un servidor que solo apunta la primera
+    /// linea no distingue *"se comento"* de *"se comento otra cosa"*, y con un
+    /// texto de longitud libre por medio esa diferencia es el defecto entero.
+    ///
+    /// Se apunta AL RECIBIR y no al contestar, igual que `recording_jira`: lo que
+    /// se quiere saber es que la peticion LLEGO al cable.
+    fn answers_recording_bodies(
+        routes: Vec<(&'static str, String)>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> String {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("el test necesita un puerto local");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("el socket tiene direccion")
+        );
+        std::thread::spawn(move || {
+            use std::io::Write;
+            while let Ok((mut sock, _)) = listener.accept() {
+                // SE LEE HASTA TENER EL CUERPO ENTERO, y no una sola vez. MEDIDO:
+                // ureq manda las cabeceras y el cuerpo en escrituras distintas, asi
+                // que el primer `read` devolvia SOLO las cabeceras y el registro se
+                // quedaba sin el unico dato que este servidor existe para ver. Un
+                // test contra el habria dicho "la frase no llego" siendo el fallo
+                // de la sonda, que es como se reporta un defecto que no existe.
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = crate::testtmp::read_uninterrupted(&mut sock, &mut buf);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let texto = String::from_utf8_lossy(&raw);
+                    // Sin cabeceras completas todavia no se sabe cuanto cuerpo hay.
+                    let Some((cab, cuerpo)) = texto.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    // Sin `Content-Length` no hay cuerpo que esperar (un GET).
+                    let quedan = cab
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if cuerpo.len() >= quedan {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).into_owned();
+                let head = req.lines().next().unwrap_or("").to_string();
+                if let Ok(mut log) = seen.lock() {
+                    log.push(req.clone());
+                }
+                let r = routes
+                    .iter()
+                    .find(|(pat, _)| pat.split_whitespace().all(|tok| head.contains(tok)))
+                    .map(|(_, r)| r.clone());
+                match r {
+                    Some(r) => {
+                        let _ = sock.write_all(r.as_bytes());
+                    }
+                    // Lo que no se enruta se contesta 404 en vez de callar: un
+                    // cuelgue aqui seria un test que tarda hasta el timeout sin
+                    // decir por que.
+                    None => {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                    }
+                }
+                let _ = sock.flush();
+            }
+        });
+        base
+    }
+
     /// Una respuesta HTTP con cuerpo JSON. `Connection: close` para que ureq no
     /// reuse una conexion ya atendida.
     fn json_response(body: &str) -> String {
@@ -8443,6 +8900,750 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "y el apagado tiene que llegar al disco: si no, al reabrir ckan la \
              sesion vuelve a recibir nudges despues de haber dicho que acabo"
         );
+    }
+
+    // ================= T19: la sesion que lleva un minuto esperandote ==========
+    //
+    // El defecto: una sesion que termina un tramo y se queda esperando una
+    // decision no deja NINGUN rastro en Jira. La marca `✳ waiting for you` es
+    // LOCAL —sale de tmux y solo existe en la pantalla del usuario—, asi que quien
+    // mire la tarjeta no se entera de que hay trabajo hecho parado.
+    //
+    // EL RELOJ DE ESTOS TESTS ES `since`, NO EL DE PARED. `apply_refresh` solo
+    // reinicia `since` cuando el pane CAMBIA de estado, asi que retrasar esa marca
+    // a mano es exactamente "esta sesion lleva N segundos parada" y no cuesta ni
+    // un milisegundo de espera. *No se usa el reloj de pared para elegir que
+    // poblacion entra en un test*: un presupuesto de milisegundos haria que votara
+    // la maquina, y bajo carga el rojo seria del entorno.
+
+    /// Un pane de Claude parado, con el estado que se le diga.
+    fn a_pane(id: &str, loc: &str, state: State) -> crate::tmux::Pane {
+        crate::tmux::Pane {
+            id: id.into(),
+            loc: loc.into(),
+            window: "0".into(),
+            title: "✳ claude".into(),
+            state,
+        }
+    }
+
+    /// Retrasa la marca de entrada en el estado actual `secs` segundos.
+    ///
+    /// Es la inyeccion del reloj: `elapsed()` se calcula contra `since`, asi que
+    /// esto es lo mismo que haber esperado de verdad y es DETERMINISTA.
+    fn waited_for(a: &mut App, pane_id: &str, secs: u64) {
+        let s = crate::store::now().saturating_sub(secs);
+        a.since.insert(pane_id.to_string(), s);
+    }
+
+    /// LOS DOS SEGUNDEROS QUE PONEN EL UMBRAL EN SU SITIO, EN NUMEROS LITERALES.
+    ///
+    /// 59 y 60, escritos a mano y NO derivados de `ASK_AFTER`. La diferencia es
+    /// justo lo que hace que la pareja mida: *una sonda que deriva su poblacion de
+    /// lo que quiere proteger no protege nada*. Con `ASK_AFTER - 1` y `ASK_AFTER`,
+    /// las dos poblaciones se mueven CON la constante, asi que bajarla a 0 y
+    /// subirla al infinito tumbaban EXACTAMENTE los mismos tests — MEDIDO: los
+    /// mismos 9 en las dos mutaciones, o sea que ninguna de las dos decia nada del
+    /// umbral. Con los numeros clavados, cada mutacion mata a una:
+    ///
+    ///   umbral 0        -> `JUSTO_ANTES` (59 s) dispara -> muere el test del NO
+    ///   umbral infinito -> `JUSTO_DESPUES` (60 s) no dispara -> muere el del SI
+    ///
+    /// Y hay un tercer numero, `MUCHO_DESPUES`, para los tests cuyo objeto NO es
+    /// el umbral (el rearme, la unica vez, el agregado): esos quieren una sesion
+    /// clarisimamente parada y no tienen por que caerse si el umbral cambia.
+    const JUSTO_ANTES: u64 = 59;
+    const JUSTO_DESPUES: u64 = 60;
+    const MUCHO_DESPUES: u64 = 3600;
+
+    /// Un `App` de tmux con un pane parado y su `since` ya retrasado, LISTO PARA
+    /// QUE EL TEST DISPARE LA PETICION.
+    ///
+    /// NO PASA POR `apply_refresh`, y eso es deliberado: desde T19 el refresco
+    /// LLAMA a `ask_stalled_sessions`, asi que un helper que refrescara consumiria
+    /// el armado por su cuenta y el `ask_stalled_sessions()` del test encontraria
+    /// la sesion ya desarmada. MEDIDO con la mutacion del umbral a 0: el helper se
+    /// llevaba la peticion y el test del «si» fallaba con la constante puesta a
+    /// cero, o sea lo contrario de lo que la mutacion tenia que demostrar. Un
+    /// helper que consume lo que el test quiere medir no es un atajo: es una
+    /// sonda que mide otra cosa.
+    ///
+    /// El camino real —refrescar y que el refresco pida sola— lo cubren los tests
+    /// que SI pasan por `apply_refresh`: el del rearme y el click-path.
+    fn a_stalled_session(pane_id: &str, waited: u64) -> ScratchApp {
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        a.store.continuous.clear();
+        a.store.blocked.clear();
+        a.tmux_answered = true;
+        a.panes = vec![a_pane(pane_id, "0:1.0", State::Waiting)];
+        a.live_panes = vec![pane_id.to_string()];
+        waited_for(&mut a, pane_id, waited);
+        a
+    }
+
+    #[test]
+    fn the_message_asked_to_a_stalled_session_is_a_single_line() {
+        // CRITERIO 5, y no es cosmetico: el mensaje viaja por `send-keys -l`, que
+        // manda el texto LITERAL. MEDIDO contra un tmux de verdad — un `\n` dentro
+        // del texto se teclea como un ENTER: en una shell la primera mitad se
+        // EJECUTA y la segunda se queda suelta, y en la TUI de Claude ese salto
+        // ENVIA el mensaje a medias. En los dos casos la instruccion no llega
+        // entera, o sea que la sesion no puede cumplirla.
+        //
+        // Es JUSTO por esto por lo que el mensaje pide ESCRIBIR EL FICHERO en vez
+        // de ejecutar `signal_cmd`: el comando de un bloqueo lleva un heredoc, que
+        // necesita saltos de linea por definicion. La segunda asercion ata esa
+        // decision.
+        let state = StateDir::at(std::path::PathBuf::from("/x/y"));
+        let msg = App::ask_msg(&state, "%17");
+        assert!(
+            !msg.contains('\n'),
+            "el mensaje se parte en dos y la sesion recibe la mitad: {:?}",
+            msg
+        );
+        assert!(
+            !msg.contains('\r'),
+            "un retorno de carro tambien se teclea como Enter: {:?}",
+            msg
+        );
+        // Y lleva LA RUTA del fichero de senal, que es lo unico que la sesion no
+        // puede adivinar. Sale de `signal_path`, la misma que `read_signal` lee:
+        // si las dos se separaran, la sesion escribiria donde nadie mira.
+        assert!(
+            msg.contains(&crate::tmux::signal_path(&state, "%17").display().to_string()),
+            "el mensaje tiene que decir DONDE escribir: {:?}",
+            msg
+        );
+        // Y pide una FRASE para una persona, no un volcado. Sin esto el aviso se
+        // convierte en el `capture-pane` que esta feature existe para no hacer.
+        assert!(
+            msg.contains("UNA SOLA FRASE") && msg.contains("para una persona"),
+            "el mensaje tiene que pedir una frase redactada para un humano: {:?}",
+            msg
+        );
+        // Los dos verbos que `parse_signal` reconoce, para que la sesion no tenga
+        // que inventarse ninguno.
+        assert!(msg.contains("blocked"), "{:?}", msg);
+        assert!(msg.contains("done"), "{:?}", msg);
+    }
+
+    #[test]
+    fn a_session_that_has_waited_a_minute_is_asked_to_document_what_it_needs() {
+        // LA MITAD DEL «SI» DEL UMBRAL: a los 60 segundos parada, se le pide.
+        //
+        // Va SEPARADO de la sonda del «no» a proposito, y no es una division
+        // cosmetica: mientras las dos vivian en el mismo test, subir el umbral al
+        // infinito y bajarlo a cero tumbaban EL MISMO test, o sea que la pareja no
+        // distinguia una direccion de la otra. Cada mutacion tiene que matar un
+        // test DISTINTO, y para eso cada direccion necesita el suyo. Este es el que
+        // muere si el umbral sube.
+        //
+        // Se mide el retorno de `ask_stalled_sessions` y no el pane: el pane real
+        // lo mide el click-path contra un tmux propio. Aqui lo que se protege es
+        // el UMBRAL.
+        let mut a = a_stalled_session("%19001", JUSTO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions(),
+            vec!["0:1.0".to_string()],
+            "a los {} segundos parada hay que pedirle que diga que espera",
+            JUSTO_DESPUES
+        );
+    }
+
+    #[test]
+    fn a_session_that_has_just_stopped_is_left_alone() {
+        // LA MITAD DEL «NO», Y ES LA QUE HACE QUE LA OTRA SIGNIFIQUE ALGO: a 59
+        // segundos NO se le pide nada. Sin esto, un test que solo mira el caso de
+        // despues no distingue «avisa al minuto» de «avisa siempre» — y avisar
+        // siempre es el defecto que llenaria la tarjeta de ruido, porque una
+        // sesion se para constantemente.
+        //
+        // Es el test que muere si el umbral BAJA. Su hermano de arriba muere si
+        // SUBE: son dos tests distintos para dos mutaciones distintas.
+        //
+        // 59 y 60 son literales y NO se derivan de `ASK_AFTER`: una sonda que
+        // deriva su poblacion de lo que quiere proteger se mueve con ella y no
+        // protege nada. Ver `JUSTO_ANTES`.
+        let mut a = a_stalled_session("%19011", JUSTO_ANTES);
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "a {} segundos todavia no se le pide nada: por debajo del minuto una \
+             sesion parada es lo NORMAL, no una que te espera",
+            JUSTO_ANTES
+        );
+    }
+
+    #[test]
+    fn a_session_that_does_not_answer_is_asked_only_once() {
+        // CRITERIO 3. Es el patron de `cont_armed`: se pide UNA VEZ por paron. Sin
+        // esto, una sesion que no contesta —el caso normal, porque al otro lado
+        // hay una persona que tarda— recibiria el mensaje CADA DOS SEGUNDOS, que
+        // es teclear en su pane sin parar.
+        //
+        // TRES refrescos seguidos y se CUENTAN, que es lo que pide el criterio.
+        let mut a = a_stalled_session("%19002", MUCHO_DESPUES);
+        let mut veces = 0;
+        for _ in 0..3 {
+            veces += a.ask_stalled_sessions().len();
+        }
+        assert_eq!(
+            veces, 1,
+            "la peticion se manda UNA VEZ por paron, no una por refresco"
+        );
+    }
+
+    #[test]
+    fn the_ask_is_armed_again_when_the_session_goes_back_to_work() {
+        // CRITERIO 4. La otra mitad del patron: si la sesion contesta, trabaja y
+        // se vuelve a parar, el segundo paron es un paron NUEVO y merece su aviso.
+        // Sin el rearme, una sesion solo avisaria la primera vez en toda su vida.
+        //
+        // Se pasa por `apply_refresh` de VERDAD para que el rearme lo dispare el
+        // camino real (`Working` en la lista de panes) y no una escritura a mano
+        // en `ask_armed`: *si un test repite la secuencia de produccion en vez de
+        // llamarla, borrar el enganche real no lo tumba*.
+        let mut a = a_stalled_session("%19003", MUCHO_DESPUES);
+        assert_eq!(a.ask_stalled_sessions().len(), 1, "el primer paron avisa");
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "sonda: sin volver a trabajar no se repite"
+        );
+
+        // Vuelve a trabajar. Esto cambia de estado, asi que `apply_refresh`
+        // reinicia `since` sola: el segundo paron empieza a contar de cero.
+        a.apply_refresh(
+            vec![a_pane("%19003", "0:1.0", State::Working)],
+            Some(vec!["%19003".into()]),
+        );
+        // Y se para otra vez.
+        a.apply_refresh(
+            vec![a_pane("%19003", "0:1.0", State::Waiting)],
+            Some(vec!["%19003".into()]),
+        );
+        // SONDA DE CONTROL DEL REARME: rearmada no es "avisa ya". El segundo paron
+        // tiene que cumplir su propio minuto.
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "sonda: el segundo paron empieza a contar de cero, no hereda el minuto"
+        );
+
+        waited_for(&mut a, "%19003", MUCHO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "un paron nuevo merece su propio aviso"
+        );
+    }
+
+    #[test]
+    fn a_session_in_continuous_still_gets_its_nudge_after_being_asked() {
+        // LA HERMANA del test de abajo, y hace falta: *cerrar un defecto en una
+        // poblacion obliga a mirar las hermanas*. La comprobacion que impide
+        // conducir a un pane fuera del modo no puede haber roto el nudge de los
+        // que SI lo tienen — que es la feature entera del modo continuous.
+        //
+        // Y es la sonda de que `ckan` a secas se comporta IGUAL: sin T19,
+        // `awaiting_answer` esta siempre vacia, asi que la lista del bucle vuelve
+        // a ser exactamente `store.continuous` y todos sus panes pasan la
+        // comprobacion. Este test lo mide con el pane en las DOS listas a la vez,
+        // que es el caso donde las dos features se cruzan.
+        let mut a = a_stalled_session("%19013", MUCHO_DESPUES);
+        a.store.toggle_continuous("%19013");
+        assert!(a.store.is_continuous("%19013"), "sonda: el modo esta encendido");
+        assert_eq!(a.ask_stalled_sessions().len(), 1, "se le pide la frase igual");
+
+        a.status = "ready".into();
+        a.drive_continuous();
+
+        assert!(
+            a.status.contains("nudged"),
+            "un pane CON continuous sigue recibiendo su nudge: {}",
+            a.status
+        );
+    }
+
+    #[test]
+    fn asking_a_session_never_turns_continuous_on_for_it() {
+        // UN DEFECTO QUE APARECIO AL IMPLEMENTAR T19 Y QUE SE VIO EJECUTANDO, no
+        // leyendo: el click-path contra tmux de verdad devolvio `continuous ·
+        // nudged 0:0.0` sobre un pane que NO estaba en continuous.
+        //
+        // LA CAUSA: `drive_continuous` es el unico sitio donde se leen las
+        // senales, asi que T19 tuvo que meter en su lista a las sesiones a las que
+        // se les pidio la frase. Pero ese bucle hace DOS cosas —leer senales Y
+        // mandar nudges— y ampliar la lista amplio las dos: una sesion fuera del
+        // modo empezaba a recibir "continua" cada vez que se paraba. *Media
+        // decision aplicada es peor que ninguna.*
+        //
+        // Leer la senal de un pane y CONDUCIRLO son dos permisos distintos: el
+        // primero lo da haberle pedido algo, el segundo solo la tecla `c`.
+        let mut a = a_stalled_session("%19012", MUCHO_DESPUES);
+        assert!(
+            !a.store.is_continuous("%19012"),
+            "sonda: el pane no tiene el modo encendido"
+        );
+        assert_eq!(a.ask_stalled_sessions().len(), 1, "se le pide la frase");
+
+        // Y ahora el bucle que lee senales pasa por el. NO puede escribirle.
+        a.status = "ready".into();
+        a.drive_continuous();
+
+        assert_eq!(
+            a.status, "ready",
+            "un pane sin continuous no puede recibir nudges por haberle pedido \
+             una frase: la barra dice que se le escribio"
+        );
+        assert!(
+            !a.store.is_continuous("%19012"),
+            "y pedirle la frase tampoco puede ENCENDERLE el modo"
+        );
+    }
+
+    #[test]
+    fn a_session_is_asked_even_with_continuous_mode_off() {
+        // DECISION 5: aplica TAMBIEN sin continuous. Con el modo encendido el
+        // nudge se lleva la mayoria de los parones antes del minuto; SIN el no hay
+        // nudge ninguno, asi que esta peticion es el UNICO aviso que sale de la
+        // pantalla del usuario — y es justo ahi donde no puede faltar.
+        let mut a = a_stalled_session("%19004", MUCHO_DESPUES);
+        assert!(
+            !a.store.is_continuous("%19004"),
+            "sonda: este pane NO esta en continuous"
+        );
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "un paron largo merece aviso este el modo encendido o no"
+        );
+    }
+
+    #[test]
+    fn several_sessions_crossing_the_minute_at_once_do_not_erase_each_other() {
+        // *Si N eventos comparten una linea de estado, el ultimo no puede borrar a
+        // los demas.* Con el limite de 3 tareas por proyecto y varios proyectos
+        // abiertos, tres sesiones pueden cruzar el minuto en el MISMO refresco.
+        //
+        // Se agregan nombrando la poblacion, y se comprueba que las TRES
+        // recibieron la peticion: contar solo la linea dejaria pasar un bucle que
+        // avisara a una y anunciara tres.
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        a.store.continuous.clear();
+        let ids = ["%19005", "%19006", "%19007"];
+        a.apply_refresh(
+            ids.iter()
+                .enumerate()
+                .map(|(i, id)| a_pane(id, &format!("0:1.{}", i), State::Waiting))
+                .collect(),
+            Some(ids.iter().map(|s| s.to_string()).collect()),
+        );
+        for id in ids {
+            waited_for(&mut a, id, MUCHO_DESPUES);
+        }
+
+        let asked = a.ask_stalled_sessions();
+        assert_eq!(asked.len(), 3, "las TRES tienen que recibir la peticion");
+
+        let linea = asked_summary(&asked, "", "").expect("tres peticiones tienen mensaje");
+        assert!(
+            linea.contains('3'),
+            "la barra tiene que decir CUANTAS, no quedarse con la ultima: {}",
+            linea
+        );
+        // Y cabe en la barra del usuario, que no hace wrap: lo que no cabe se
+        // descarta y no existe. EN COLUMNAS, no en caracteres: medirlo con
+        // `chars()` es la misma trampa por la que un recorte se cuela cuando el
+        // texto trae algo de doble ancho.
+        let cols = ratatui::text::Span::raw(&linea).width();
+        assert!(cols <= STATUS_COLS, "{} columnas · {}", cols, linea);
+    }
+
+    #[test]
+    fn the_ask_never_covers_up_what_ckan_actually_did() {
+        // *Lo que ckan HIZO va delante.* Una peticion de comentario no puede tapar
+        // en la barra que se acaba de mover una tarjeta a Blocked o de abrir un
+        // Pull Request: aquello es un hecho y esto solo es una pregunta.
+        //
+        // Se mide con las DOS fotos de la barra, que es como `apply_refresh` lo
+        // decide.
+        let asked = vec!["0:1.0".to_string()];
+        assert!(
+            asked_summary(&asked, "antes", "1 story blocked · RM-9").is_none(),
+            "si `drive_continuous` publico algo, la peticion se calla"
+        );
+        // Y cuando el refresco no trajo ningun evento, si habla: es entonces
+        // cuando la peticion es la unica noticia que hay.
+        let solo = asked_summary(&asked, "antes", "antes").expect("sin eventos, la peticion habla");
+        assert!(
+            solo.contains("0:1.0"),
+            "con una sola sesion se dice CUAL, para poder ir a mirarla: {}",
+            solo
+        );
+        // El verbo NO puede ser "blocked": ckan ha PEDIDO algo y todavia no sabe
+        // si hay bloqueo. Etiquetar una poblacion con el vocabulario de otra ya
+        // costo dos rondas (`2 published` con una fallida, `2 stories blocked` con
+        // dos aprobadas).
+        assert!(
+            !solo.contains("blocked"),
+            "una peticion no es un bloqueo: {}",
+            solo
+        );
+        // Y CABE, medido EN COLUMNAS y barriendo hasta el tope en vez de fijar un
+        // caso: *uno que FIJA una poblacion sin cota superior no cubre el peor
+        // caso*. La posicion (`sesion:ventana.pane`) es el unico campo variable, y
+        // aqui se barre desde la mas corta hasta una absurda.
+        for loc in ["0:0.0", "0:12.11", "12:120.110", "999:9999.9999"] {
+            let uno = asked_summary(&[loc.to_string()], "", "").expect("hay mensaje");
+            let cols = ratatui::text::Span::raw(&uno).width();
+            assert!(cols <= STATUS_COLS, "{} columnas con «{}» · {}", cols, loc, uno);
+        }
+        // Y el agregado, que no nombra ninguna: solo cuenta.
+        for n in [2usize, 12, 999] {
+            let muchas: Vec<String> = (0..n).map(|i| format!("0:1.{}", i)).collect();
+            let msg = asked_summary(&muchas, "", "").expect("hay mensaje");
+            let cols = ratatui::text::Span::raw(&msg).width();
+            assert!(cols <= STATUS_COLS, "{} columnas con {} sesiones · {}", cols, n, msg);
+        }
+    }
+
+    #[test]
+    fn the_ask_notice_is_actually_drawn_on_an_80x24_screen() {
+        // *Un texto que no se renderiza no existe.* Que la cadena quepa en 78
+        // columnas es aritmetica; que se VEA es otra cosa, y ckan vive DENTRO de
+        // tmux, donde los panes son estrechos por definicion. Se mira a 80x24, que
+        // es el tamano con el que se abre el servidor desechable y el suelo real.
+        let mut a = a_stalled_session("%19014", MUCHO_DESPUES);
+        let asked = a.ask_stalled_sessions();
+        a.status = asked_summary(&asked, "", "").expect("hay peticion que anunciar");
+        let pantalla = crate::ui::drawn_screen(&a, 80, 24);
+        assert!(
+            pantalla.contains("asked") && pantalla.contains("0:1.0"),
+            "el aviso tiene que VERSE a 80x24, no solo caber:\n{}",
+            pantalla
+        );
+    }
+
+    #[test]
+    fn a_pane_that_is_working_is_never_asked_no_matter_how_long() {
+        // La poblacion equivocada. `elapsed` cuenta el tiempo en el ESTADO ACTUAL,
+        // y una sesion que lleva media hora TRABAJANDO no espera nada de nadie:
+        // pedirle un comentario de bloqueo la interrumpiria a mitad de trabajo y
+        // llenaria la tarjeta de ruido.
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        a.store.continuous.clear();
+        a.apply_refresh(
+            vec![a_pane("%19008", "0:1.0", State::Working)],
+            Some(vec!["%19008".into()]),
+        );
+        waited_for(&mut a, "%19008", MUCHO_DESPUES);
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "una sesion que TRABAJA no espera nada de ti"
+        );
+    }
+
+    #[test]
+    fn the_ask_creates_the_directory_the_session_is_told_to_write_in() {
+        // El mensaje le pide ESCRIBIR UN FICHERO, no ejecutar un `mkdir`, asi que
+        // el directorio tiene que existir cuando la peticion sale. Sin esto la
+        // instruccion no se puede cumplir: la sesion se quedaria parada igual y
+        // sin dejar rastro, que es el defecto entero.
+        let mut a = a_stalled_session("%19009", MUCHO_DESPUES);
+        let dir = crate::tmux::signal_dir(a.state());
+        // SONDA DE CONTROL: el directorio NO existe antes. Sin ella, encontrarlo
+        // despues no distingue "lo creo la peticion" de "ya estaba".
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!dir.exists(), "sonda: el directorio de senales no existe todavia");
+
+        assert_eq!(a.ask_stalled_sessions().len(), 1, "la peticion sale");
+
+        assert!(
+            dir.is_dir(),
+            "el directorio donde se le pide escribir tiene que existir: {}",
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn the_sentence_the_session_writes_after_the_ask_is_what_reaches_the_jira_card() {
+        // CRITERIO 2, EL CICLO ENTERO Y CONTRA UN SERVIDOR QUE REGISTRA EL CUERPO:
+        //
+        //   1. la sesion lleva el minuto parada  -> ckan le PIDE la frase
+        //   2. la sesion escribe la senal        -> el fichero que el mensaje pide
+        //   3. el refresco siguiente             -> tarjeta a Blocked + COMENTARIO
+        //
+        // El paso 2 lo hace el test escribiendo el fichero, que es lo unico que no
+        // se puede automatizar: al otro lado hay una sesion de Claude. Lo que se
+        // mide es que la frase QUE ELLA REDACTO llega ENTERA al cuerpo del
+        // comentario. Un servidor que solo apuntara la ruta no distinguiria "se
+        // comento" de "se comento otra cosa", y el texto es justo el campo libre.
+        //
+        // La frase lleva ACENTOS Y UN CARACTER NO ASCII a proposito: lo que Claude
+        // redacta en espanol los lleva, y un saneado que parezca correcto con
+        // ASCII puede destruirlos por el camino.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = answers_recording_bodies(
+            vec![
+                (
+                    "GET /transitions",
+                    json_response(
+                        r#"{"transitions":[{"id":"31","name":"Block","to":{"name":"Blocked"}}]}"#,
+                    ),
+                ),
+                (
+                    "POST /transitions",
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+                ),
+                (
+                    "POST /comment",
+                    json_response(r#"{"id":"10001","self":"http://x/rest/api/3/comment/10001"}"#),
+                ),
+            ],
+            std::sync::Arc::clone(&seen),
+        );
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board: board_with("In Progress"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: base.clone(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments {
+                        items: vec![crate::store::Assignment {
+                            story_key: "RM-9".into(),
+                            pane_id: "%19010".into(),
+                            worktree_path: "/tmp/wt".into(),
+                            branch: "feat/rm-9".into(),
+                            project_key: "RM".into(),
+                        }],
+                    },
+                    gh: crate::github::Gh::unusable(),
+                }),
+            )
+        });
+        a.store.continuous.clear();
+        a.store.blocked.clear();
+        a.select_story("RM-9");
+        // SONDA DE CONTROL DEL PUNTO DE PARTIDA: la tarjeta esta EN DESARROLLO y
+        // en Jira no se ha escrito nada. Sin esto, encontrar el comentario despues
+        // no distingue "lo escribio este camino" de "ya estaba".
+        assert_eq!(a.cards_in(0, Col::InProgress), 1, "sonda: RM-9 empieza en desarrollo");
+        assert_eq!(a.cards_in(0, Col::Waiting), 0, "sonda: nada en waiting");
+        assert!(
+            seen.lock().map(|l| l.is_empty()).unwrap_or(false),
+            "sonda: a Jira no ha llegado nada todavia"
+        );
+
+        // 1. LA SESION LLEVA EL MINUTO PARADA Y CKAN LE PIDE LA FRASE.
+        a.apply_refresh(
+            vec![a_pane("%19010", "0:1.0", State::Waiting)],
+            Some(vec!["%19010".into()]),
+        );
+        waited_for(&mut a, "%19010", MUCHO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "la sesion parada tiene que recibir la peticion"
+        );
+
+        // 2. LA SESION CONTESTA escribiendo el fichero que el mensaje le pidio, en
+        // LA RUTA QUE EL MENSAJE DICE — leida del propio mensaje y no escrita a
+        // mano aqui: asi, si el mensaje mandara escribir donde nadie lee, este
+        // test se cae en vez de tapar el fallo con su propia ruta.
+        let frase = "Necesito que decidas si reviso el diff contigo o lanzo el despliegue ✳";
+        let msg = App::ask_msg(a.state(), "%19010");
+        let ruta = crate::tmux::signal_path(a.state(), "%19010");
+        assert!(
+            msg.contains(&ruta.display().to_string()),
+            "el mensaje tiene que nombrar esta ruta: {:?}",
+            msg
+        );
+        std::fs::write(&ruta, format!("blocked\n{}\n", frase))
+            .expect("la sesion escribe su senal donde el mensaje le dijo");
+
+        // 3. EL REFRESCO SIGUIENTE la lee y la publica, por el camino real.
+        a.drive_continuous();
+
+        let peticiones = seen
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_default();
+        let comentario = peticiones
+            .iter()
+            .find(|r| r.lines().next().unwrap_or("").contains("/comment"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "tiene que llegar un comentario a Jira. Lo que llego: {:?} · {}",
+                    peticiones
+                        .iter()
+                        .map(|r| r.lines().next().unwrap_or("").to_string())
+                        .collect::<Vec<_>>(),
+                    a.status
+                )
+            });
+        // LA FRASE, ENTERA Y EN EL CUERPO. Es lo unico que hace util al
+        // comentario: quien mire la tarjeta tiene que leer QUE espera la sesion.
+        assert!(
+            comentario.contains(frase),
+            "la frase que escribio la sesion tiene que viajar ENTERA en el cuerpo: {}",
+            comentario
+        );
+        // Y LA TARJETA SE MUEVE A BLOCKED, que es la otra mitad de lo que el
+        // usuario pidio ("y la movemos a blocked").
+        assert_eq!(
+            a.cards_in(0, Col::Waiting),
+            1,
+            "la tarjeta tiene que aterrizar en la columna de bloqueadas: {}",
+            a.status
+        );
+        assert_eq!(
+            a.cards_in(0, Col::InProgress),
+            0,
+            "y dejar la de desarrollo: {}",
+            a.status
+        );
+        // La marca local, que es lo que evita repetir el aviso en cada refresco.
+        assert!(a.store.is_blocked("%19010"), "el pane queda avisado: {}", a.status);
+    }
+
+    #[test]
+    fn a_real_pane_receives_the_ask_only_after_the_minute() {
+        // CRITERIO 1: EL CLICK-PATH CONTRA UN TMUX DE VERDAD, leyendo del PANE
+        // REAL con `capture-pane`. No del `String` que compuso `ask_msg`: *un test
+        // que llama a la ultima funcion de una cadena no mide la cadena* — si
+        // alguien quitara el `send_line_on` de `ask_stalled_sessions`, un test que
+        // mirara el `String` seguiria verde y el pane no recibiria nada.
+        //
+        // CON SU SONDA DE CONTROL EN EL MISMO PANE Y EN EL MISMO TEST: primero se
+        // refresca SIN cumplir el minuto y se comprueba que el pane NO tiene el
+        // mensaje. Sin esa mitad, encontrarlo despues no distingue "avisa al
+        // minuto" de "avisa siempre", que es exactamente el defecto que llenaria
+        // la tarjeta de ruido.
+        //
+        // Servidor PROPIO (`-L`) que se mata solo: la sesion del usuario no se
+        // toca. El `Drop` de `DisposableServer` retira el socket por su RUTA
+        // EXACTA.
+        let Some(srv) = disposable_tmux_server("t19-ask") else {
+            return;
+        };
+        let Some(pane) = srv.pane_ids().into_iter().next() else {
+            return;
+        };
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        a.store.continuous.clear();
+        a.store.blocked.clear();
+        // El socket del servidor desechable. SIN ESTO el `-t %0` resolveria en el
+        // servidor POR DEFECTO —ese id existe en los dos— y el mensaje acabaria
+        // TECLEADO EN UN PANE DE LA SESION DEL USUARIO.
+        a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
+
+        // La frase por la que se busca en la pantalla. Sale del mensaje REAL, no
+        // se escribe a mano: si el texto cambiara, el test lo sigue en vez de
+        // quedarse midiendo una cadena que ya no se manda.
+        let msg = App::ask_msg(a.state(), &pane);
+        let aguja = msg
+            .split_whitespace()
+            .take(6)
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        // TODO VA POR `apply_refresh`, que es lo que corre cada 2 segundos en
+        // produccion. NO se llama a `ask_stalled_sessions` a mano: un test que
+        // llamara a la ultima funcion de la cadena dejaria el ENGANCHE desnudo, y
+        // quitar la llamada del refresco lo dejaria verde con el pane sin recibir
+        // nada. MEDIDO con esa mutacion exacta.
+        //
+        // Primer refresco: el pane entra en Waiting y `since` queda puesto a
+        // AHORA, o sea que lleva 0 segundos parado.
+        let refresca = |a: &mut App| {
+            a.apply_refresh(
+                vec![a_pane(&pane, "0:0.0", State::Waiting)],
+                Some(vec![pane.clone()]),
+            );
+        };
+        refresca(&mut a);
+
+        // SONDA DE CONTROL, EN EL PANE REAL: sin el minuto, no llega nada.
+        let pronto = srv.pane_text(&pane);
+
+        // Ahora si: el minuto cumplido, inyectado por `since` y no esperandolo con
+        // el reloj de pared —*no se usa el reloj de pared para elegir que
+        // poblacion entra en un test*—. El refresco siguiente es el que pide.
+        waited_for(&mut a, &pane, MUCHO_DESPUES);
+        refresca(&mut a);
+        // tmux entrega las pulsaciones a la shell del pane, que las pinta al
+        // procesarlas. Se reintenta la lectura en vez de dormir un presupuesto
+        // fijo: *"con mas espera funciona" no identifica una causa*, y aqui lo que
+        // se sabe es que el texto o llega o no llega — no cuando.
+        let mut tarde = String::new();
+        for _ in 0..50 {
+            tarde = srv.pane_text(&pane);
+            if tarde.contains(&aguja) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        drop(srv);
+
+        assert!(
+            !pronto.contains(&aguja),
+            "SONDA DE CONTROL: el pane NO puede tener el mensaje antes del minuto. \
+             Sin esta mitad, el test no distingue «avisa al minuto» de «avisa \
+             siempre»:\n{}",
+            pronto
+        );
+        // Y la barra lo dice, que es lo que el usuario ve del refresco.
+        assert!(
+            a.status.contains("asked") && a.status.contains("0:0.0"),
+            "la barra tiene que anunciar la peticion: {}",
+            a.status
+        );
+        assert!(
+            tarde.contains(&aguja),
+            "el pane REAL tiene que recibir el mensaje al cumplir el minuto. \
+             Buscando «{}» en:\n{}",
+            aguja,
+            tarde
+        );
+        // Y la RUTA del fichero de senal, que es lo unico que la sesion no puede
+        // adivinar: un mensaje que llega sin ella no se puede cumplir.
+        let ruta = crate::tmux::signal_path(a.state(), &pane);
+        let nombre = ruta
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            !nombre.is_empty() && tarde.contains(&nombre),
+            "el mensaje que llego al pane tiene que llevar la ruta del fichero \
+             ({}):\n{}",
+            ruta.display(),
+            tarde
+        );
+    }
+
+    #[test]
+    fn asking_after_a_minute_lives_in_the_refresh_and_not_in_the_review_cycle() {
+        // LA COTA DEL POLLING ES INTOCABLE: `REVIEW_BUDGET + (1 + 8 + 6) =
+        // REVIEW_POLL`. T19 vive en el refresco de 2 s, que es OTRO RELOJ, y no
+        // mete ni un proceso nuevo en el ciclo de reviews: `send_line_on` es el
+        // mismo `send-keys` que el nudge ya paga.
+        //
+        // Que los dos numeros valgan 60 es una coincidencia, y este test existe
+        // para que nadie los una "por simetria": son dos constantes distintas con
+        // dos aritmeticas distintas detras.
+        assert_eq!(
+            REVIEW_BUDGET.as_secs() + 1 + 8 + 6,
+            REVIEW_POLL.as_secs(),
+            "la cota del ciclo de reviews no la toca T19"
+        );
+        // Y el umbral es UN MINUTO, que es la decision del usuario.
+        assert_eq!(ASK_AFTER.as_secs(), 60, "el umbral es un minuto");
     }
 
     #[test]

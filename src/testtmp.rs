@@ -329,6 +329,45 @@ impl DisposableServer {
         Some(s)
     }
 
+    /// LO QUE SE VE EN UN PANE de ESTE servidor, en una sola cadena.
+    ///
+    /// Es como se lee lo que el producto ESCRIBIO de verdad en la sesion, en vez
+    /// de comparar contra el `String` que compuso: *un test que llama a la ultima
+    /// funcion de una cadena no mide la cadena*. Si alguien quitara la llamada a
+    /// `send_line_on`, un test que mirara el `String` seguiria verde y el pane no
+    /// recibiria nada.
+    ///
+    /// `-J` junta las lineas que tmux partio por el ancho del pane: el mensaje que
+    /// se manda es UNA linea larga y sin esto habria que buscar sus trozos.
+    ///
+    /// Se pregunta SIEMPRE con `-L` a este servidor. Capturar sin socket leeria un
+    /// pane de la sesion del usuario, que es lo que el servidor desechable existe
+    /// para no tocar.
+    pub fn pane_text(&self, pane_id: &str) -> String {
+        std::process::Command::new("tmux")
+            .args(["-L", &self.socket, "capture-pane", "-p", "-J", "-t", pane_id])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// LOS IDS de los panes de este servidor, en el orden en que tmux los lista.
+    pub fn pane_ids(&self) -> Vec<String> {
+        std::process::Command::new("tmux")
+            .args(["-L", &self.socket, "list-panes", "-a", "-F", "#{pane_id}"])
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// El destino que viaja al producto: socket y SESION.
     pub fn target(&self) -> (&str, &str) {
         (&self.socket, &self.session)
