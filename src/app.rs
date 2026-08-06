@@ -4505,15 +4505,20 @@ impl App {
         });
         match out {
             Ok(orchestrator::Merged::Done(landed)) => {
-                self.status = merged_summary(&key, &landed, false);
+                let base = merged_summary(&key, &landed, false);
                 self.land_card(&key, landed.moved_to.as_deref(), true);
+                // Y SE LIMPIA EL WORKTREE, si esta limpio. Ver `cleanup_after_merge`.
+                let extra = self.cleanup_after_merge(&key, &m.worktree_path, &m.branch);
+                self.status = append_within_status(base, &extra);
             }
             Ok(orchestrator::Merged::AlreadyMerged(landed)) => {
                 // MISMO aterrizaje y MENSAJE DISTINTO: la tarjeta va al estado
                 // terminal igual —el trabajo esta entregado— pero decir "merged" de
                 // un merge ajeno afirmaria algo que ckan no hizo.
-                self.status = merged_summary(&key, &landed, true);
+                let base = merged_summary(&key, &landed, true);
                 self.land_card(&key, landed.moved_to.as_deref(), true);
+                let extra = self.cleanup_after_merge(&key, &m.worktree_path, &m.branch);
+                self.status = append_within_status(base, &extra);
             }
             Err(e) => {
                 // EL DESENLACE AMBIGUO DEJA RASTRO DURABLE EN LA TARJETA, y no solo
@@ -4554,6 +4559,73 @@ impl App {
             }
         }
         self.persist();
+    }
+
+    /// Limpia el worktree de una story recien mergeada, SI ESTA LIMPIO.
+    ///
+    /// # Por que automatico ahora
+    ///
+    /// Un worktree cuya story ya esta en `main` es trabajo terminado, y dejarlos
+    /// se acumula: el usuario los vio apilarse (`ik-2`, `ik-3`...). Es el mismo
+    /// borrado que hace `w`, disparado por el merge en vez de por la tecla.
+    ///
+    /// # La guarda NO se relaja: `remove_for_key` decide
+    ///
+    /// Se reutiliza `remove_for_key`, que MIRA EL DISCO y se niega si el arbol
+    /// tiene cambios sin commitear (`Dirty`) o no puede saberlo (`Unknown`). Ese
+    /// es justo el limite que `w` respeta y que hace segura la automatizacion:
+    /// *ckan no destruye trabajo del usuario sin mirar*. Un worktree sucio se
+    /// queda y se DICE, para que el usuario lo limpie con `w` cuando quiera.
+    ///
+    /// # Devuelve texto para la barra, no lo escribe
+    ///
+    /// El mensaje del merge ya esta puesto por `merged_summary`; esto solo AÑADE
+    /// una clausula corta al final. Un fallo aqui no toca ese mensaje: el merge
+    /// ocurrio, que es lo que importa, y la limpieza es lo ultimo y lo mas suave.
+    fn cleanup_after_merge(&mut self, key: &str, worktree_path: &std::path::Path, branch: &str) -> String {
+        let repo = match &self.source {
+            Source::Jira(j) => j
+                .board
+                .lanes
+                .iter()
+                .find(|l| key.starts_with(&format!("{}-", l.key)))
+                .and_then(|l| j.repos.get(&l.key))
+                .cloned(),
+            _ => None,
+        };
+        let Some(repo) = repo else {
+            return String::new();
+        };
+        let path = worktree_path;
+        // Ya no esta: nada que limpiar, pero el registro se olvida —apuntar a un
+        // directorio que no existe es guardar una respuesta que miente—.
+        if !path.exists() {
+            self.forget_worktree(key);
+            self.persist();
+            return String::new();
+        }
+        // EL CASO LIMPIO NO SE ANUNCIA, y no es un descuido: la barra son 78
+        // columnas y el mensaje del merge con clave larga ya llega a 69 —"card
+        // moved · commented · Done"—. Anadir "worktree removed" lo lleva a 96 y
+        // empuja fuera el desenlace del merge, que es lo que el usuario necesita.
+        // Limpiar tras mergear es EL COMPORTAMIENTO ESPERADO desde que existe esta
+        // automatizacion, asi que su exito no aporta informacion; lo que SI hay que
+        // decir es cuando NO se limpio, que rompe la expectativa. *Un aviso vale
+        // cuando dice algo que no se supone.*
+        match crate::worktree::remove_for_key(&repo, path, branch) {
+            Ok(_) => {
+                self.forget_worktree(key);
+                self.persist();
+                String::new()
+            }
+            // Sucio: se QUEDA y se dice, corto. El usuario lo limpia con `w`. NO se
+            // olvida el registro: el worktree sigue ahi y hay que saber donde.
+            Err(crate::worktree::CleanupError::Dirty { .. }) => {
+                " · worktree kept (uncommitted)".to_string()
+            }
+            // No se pudo saber, o git fallo: se deja, sin afirmar nada.
+            Err(_) => " · worktree kept".to_string(),
+        }
     }
 
     /// Prepara la LIMPIEZA de la story seleccionada. NO borra nada: abre la
@@ -5554,6 +5626,27 @@ fn approved_summary(key: &str) -> String {
 /// MEDIDO con la clave larga (`PROJECT-1234`, no `RM-9`), los seis desenlaces
 /// —tres del merge propio y los mismos tres con `was already merged`— en
 /// `every_merge_outcome_fits_the_status_bar_with_a_long_key`.
+/// Añade una clausula al mensaje del merge SOLO SI CABE ENTERA en la barra.
+///
+/// La barra son `STATUS_COLS` columnas y no hace wrap. El desenlace del merge es
+/// lo prioritario —el usuario tiene que saber que se mergeo, se movio y se
+/// comento—, asi que la clausula del worktree cede: si no cabe entera, no se pone
+/// media, se deja fuera. Media palabra cortada seria peor que nada.
+///
+/// Esto solo puede pasar con la clave larga y el estado terminal juntos ocupando
+/// casi todo; en el caso real del usuario (`IK-2`, `RM-9`) la clausula entra
+/// holgada. Y cuando NO cabe, lo que falta es el aviso "no se limpio", que el
+/// usuario ve igual en su `ls`: el worktree sigue en disco.
+fn append_within_status(mut base: String, extra: &str) -> String {
+    if extra.is_empty() {
+        return base;
+    }
+    if base.chars().count() + extra.chars().count() <= STATUS_COLS {
+        base.push_str(extra);
+    }
+    base
+}
+
 fn merged_summary(key: &str, out: &orchestrator::Landed, already: bool) -> String {
     let lost = out.comment_failed.is_some();
     let mut msg = format!(
@@ -19528,6 +19621,97 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         assert_eq!(transitions_posted(&seen), transitions_before, "no se mueve");
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_clean_worktree_is_removed_after_merge_and_a_dirty_one_is_kept() {
+        // LO QUE EL USUARIO PIDIO: que el worktree se limpie SOLO tras el merge, en
+        // vez de acumularse (`ik-2`, `ik-3`... apilados en su disco). Con la MISMA
+        // guarda que `w`: un arbol con trabajo sin commitear se QUEDA, porque ckan
+        // no destruye trabajo del usuario sin mirar.
+        //
+        // Se mide con git DE VERDAD —un worktree real que existe o no en disco—,
+        // no con un flag: lo que importa es que el directorio desaparezca.
+        use std::process::Command;
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-cleanup") else {
+            return;
+        };
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            Command::new("git").arg("-C").arg(dir).args(args).output()
+        };
+
+        // Dos worktrees reales, uno por rama, colgados del repo.
+        let wt_clean = repo.parent().unwrap().join("wt-clean");
+        let wt_dirty = repo.parent().unwrap().join("wt-dirty");
+        let _ = git(&repo, &["branch", "clean-branch"]);
+        let _ = git(&repo, &["branch", "dirty-branch"]);
+        if git(&repo, &["worktree", "add", wt_clean.to_str().unwrap(), "clean-branch"])
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return; // sin worktrees utilizables, el resto de la suite cubre lo puro
+        }
+        let _ = git(&repo, &["worktree", "add", wt_dirty.to_str().unwrap(), "dirty-branch"]);
+        // El sucio tiene un fichero sin commitear: el trabajo que NO se puede perder.
+        std::fs::write(wt_dirty.join("sin-commitear.txt"), "trabajo del usuario").unwrap();
+
+        // La app, con el repo mapeado bajo la clave `RM` para que
+        // `cleanup_after_merge` lo resuelva por la clave de la story.
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board: board_with("Done"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: "http://127.0.0.1:1".into(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments::default(),
+                    gh: crate::github::Gh::unusable(),
+                }),
+            )
+        });
+        if let Source::Jira(j) = &mut a.source {
+            j.repos.insert("RM".to_string(), repo.to_path_buf());
+        }
+
+        // 1. EL LIMPIO SE BORRA, y su directorio desaparece de verdad.
+        assert!(wt_clean.is_dir(), "sonda: el worktree limpio existe antes");
+        let msg = a.cleanup_after_merge("RM-9", &wt_clean, "clean-branch");
+        assert!(
+            !wt_clean.exists(),
+            "un worktree limpio tiene que borrarse tras el merge"
+        );
+        assert!(
+            msg.is_empty(),
+            "el caso limpio NO habla: es el comportamiento esperado y la barra ya \
+             lleva el desenlace del merge: {:?}",
+            msg
+        );
+
+        // 2. EL SUCIO SE QUEDA, y se DICE. Es la guarda de `w`: trabajo sin
+        //    commitear no se destruye.
+        assert!(wt_dirty.is_dir(), "sonda: el worktree sucio existe antes");
+        let msg = a.cleanup_after_merge("RM-9", &wt_dirty, "dirty-branch");
+        assert!(
+            wt_dirty.is_dir(),
+            "un worktree con trabajo sin commitear NO se puede borrar"
+        );
+        assert!(
+            wt_dirty.join("sin-commitear.txt").exists(),
+            "el trabajo del usuario sigue ahi"
+        );
+        assert!(
+            msg.contains("kept"),
+            "y se dice que se conservo, para que el usuario sepa que le queda: {:?}",
+            msg
+        );
+
+        let _ = git(&repo, &["worktree", "remove", "--force", wt_dirty.to_str().unwrap()]);
     }
 
     #[test]
