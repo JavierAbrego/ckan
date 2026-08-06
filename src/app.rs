@@ -1356,6 +1356,19 @@ impl App {
         // `was` es lo que la barra decia ANTES de conducir: es lo que distingue
         // "`drive_continuous` no dijo nada, la peticion puede hablar" de
         // "publico un bloqueo y no se le pisa".
+        // UNA STORY BLOQUEADA CUYA SESION VOLVIO A TRABAJAR SE DESBLOQUEA SOLA.
+        //
+        // El usuario contesta EN LA SESION —no en ckan— y esta se pone a trabajar;
+        // desde fuera, la tarjeta seguia en Blocked hasta que el usuario pulsaba
+        // `c` a mano. Eso es media automatizacion: ckan movio la tarjeta al
+        // bloquear pero no al desbloquear. Ahora el mismo polling que ve el estado
+        // de cada pane cierra el circulo.
+        //
+        // VA ANTES de `ask_stalled_sessions`: una story que acaba de retomar no
+        // esta parada, asi que no hay que pedirle nada. Y antes de
+        // `drive_continuous` por lo mismo que el aviso: son decisiones sobre el
+        // mismo refresco y el orden lo fija que la tarjeta se mueva primero.
+        self.unblock_resumed_sessions();
         let asked = self.ask_stalled_sessions();
         // AL DISCO EN CUANTO SE PIDE. La cola de espera decide si la senal que esa
         // sesion escriba se va a leer, y la sesion escribe CUANDO TERMINA, no
@@ -2665,6 +2678,19 @@ impl App {
                 // ocurre SIN que el usuario haya hecho nada, asi que mover su
                 // cursor le quitaria la tarjeta de debajo mientras mira otra.
                 self.land_card(key, out.moved_to.as_deref(), false);
+                // Y SE RELANZA LA SESION para que resuelva los cambios, si su pane
+                // sigue vivo. Antes ckan movia la tarjeta y esperaba a que el
+                // usuario pulsara `s`/`c`; el revisor pidio cambios y nadie se los
+                // pasaba a la sesion. Ahora se reactiva continuous sobre el pane
+                // que ya tiene la story, que CONSERVA su contexto —sabe que estaba
+                // haciendo— en vez de arrancar otro de cero.
+                //
+                // No se teclea nada aqui: activar continuous basta. El pane esta en
+                // `Waiting` (su sesion termino y publico), asi que `drive_continuous`
+                // le manda el nudge en este mismo refresco, mas abajo. Si el pane
+                // murio, no se reactiva nada —no hay a quien— y la story espera al
+                // `s` del usuario, como antes.
+                self.relaunch_for_changes(key);
                 Some(Published {
                     // `Kind::ChangesRequested` y no `Kind::Story`: el agregado
                     // rotula a los `Story` como `blocked`, y estas stories no
@@ -3631,6 +3657,52 @@ impl App {
     /// en continuous. Lo que no se acepta es `None`: sin pane no hay a quien
     /// escribir, y activar el modo sobre nada dejaria una entrada en el store
     /// que ningun refresco recorreria.
+    /// Relanza la sesion de una story a la que el revisor le pidio cambios,
+    /// reactivando continuous sobre su pane si sigue vivo.
+    ///
+    /// # Reactivar, no re-arrancar
+    ///
+    /// Se enciende continuous sobre el pane que YA tiene la story, que conserva su
+    /// contexto —sabe que estaba haciendo y sobre que codigo—. Arrancar otro de
+    /// cero con `s` perderia todo eso y volveria a leer `.ckan/story.md` como si
+    /// fuera la primera vez. La reactivacion es ademas barata: ni worktree ni pane
+    /// nuevos.
+    ///
+    /// No se teclea el nudge aqui: activar continuous basta. El pane esta en
+    /// `Waiting` —su sesion publico y termino—, asi que `drive_continuous` le manda
+    /// "continua" en el mismo refresco. Meter el `send-keys` aqui seria duplicar
+    /// ese canal y saltarse su guarda del servidor (`ask_target`).
+    ///
+    /// # Si el pane murio
+    ///
+    /// No se reactiva nada: no hay sesion a la que hablarle. La story se queda con
+    /// la tarjeta en desarrollo y espera el `s` del usuario, exactamente como antes
+    /// de esta automatizacion. *Media automatizacion se DICE*: no se arranca una
+    /// sesion nueva a escondidas, porque eso abriria un pane que el usuario no pidio.
+    fn relaunch_for_changes(&mut self, key: &str) {
+        let pane_id = match self.pane_for_story(key) {
+            StoryPane::Marked(p) => p.id.clone(),
+            StoryPane::Silent => match &self.source {
+                Source::Jira(j) => match j.assignments.for_story(key) {
+                    Some(a) => a.pane_id.clone(),
+                    None => return,
+                },
+                _ => return,
+            },
+            // El pane murio: no hay a quien relanzar. La tarjeta ya esta en
+            // desarrollo y espera al `s` del usuario.
+            StoryPane::None => return,
+        };
+        // Se descarta cualquier senal vieja, igual que al activar continuous con
+        // `c`: una senal sin consumir apagaria el modo nada mas encenderlo.
+        tmux::clear_signal(&self.state, &pane_id);
+        self.store.set_continuous(&pane_id);
+        // Armado para actuar en el proximo refresco (el pane esta parado, asi que
+        // sera ya). Mismo estado en que `toggle_continuous` deja un pane recien
+        // activado.
+        self.cont_armed.insert(pane_id, true);
+    }
+
     fn continuous_target(&mut self) -> Option<(String, String)> {
         if let Source::Jira(j) = &self.source {
             let Some((lane, i)) = self.selected() else {
@@ -3790,6 +3862,58 @@ impl App {
     /// el aviso no puede seguir siendo cierto por ella— y `false` en los tres
     /// desenlaces donde la story sigue en Blocked: sin transicion, con el
     /// movimiento fallido, y con la story fuera del tablero.
+    /// Desbloquea las stories cuyo pane, marcado como bloqueado, ha vuelto a
+    /// estar en `Working`.
+    ///
+    /// El usuario contesta lo que la sesion pedia DENTRO de la sesion, y esta se
+    /// pone a trabajar. Ese cambio de estado —Blocked del lado de ckan, `Working`
+    /// del lado del pane— es la senal de que el bloqueo termino, y lo que dispara
+    /// mover la tarjeta a desarrollo y comentar en el ticket, sin que el usuario
+    /// pulse nada.
+    ///
+    /// # Por que `Working` y no cualquier estado
+    ///
+    /// `Waiting` no vale: una sesion bloqueada esta esperando —al usuario— asi que
+    /// sigue en `Waiting`, y desbloquear ahi seria hacerlo por el mero paso del
+    /// tiempo. `Working` es lo que dice inequivocamente *"esta sesion tiene trabajo
+    /// entre manos"*, que es lo que un desbloqueo significa.
+    ///
+    /// # Reutiliza `unblock_card`
+    ///
+    /// Es EL MISMO desbloqueo que hace `c`, con sus guardas —solo mueve lo que de
+    /// verdad esta en un estado de bloqueo, y solo limpia el flag si la tarjeta se
+    /// movio de verdad—. La unica diferencia es quien lo dispara: alli la tecla,
+    /// aqui el estado del pane. No se duplica esa logica; se llama.
+    fn unblock_resumed_sessions(&mut self) {
+        if !matches!(self.source, Source::Jira(_)) {
+            return;
+        }
+        // Los candidatos: panes marcados como bloqueados que AHORA estan en
+        // `Working`. Se copian antes del bucle porque `unblock_card` toma `&mut
+        // self`, y `self.panes`/`self.store.blocked` quedarian prestados.
+        let resumed: Vec<(String, String)> = self
+            .panes
+            .iter()
+            .filter(|p| p.state == State::Working && self.store.is_blocked(&p.id))
+            .map(|p| (p.id.clone(), p.loc.clone()))
+            .collect();
+        let mut any = false;
+        for (id, loc) in resumed {
+            // `unblock_card` limpia el flag `blocked` solo si la tarjeta se movio;
+            // si el workflow no ofrece salto o falla, se queda marcada y no se
+            // reintenta en bucle porque el pane sigue en `Working` — el proximo
+            // refresco lo vuelve a intentar, que es lo correcto: la tarjeta sigue
+            // mal en Jira hasta que el salto exista.
+            if self.unblock_card(&id, &loc) {
+                self.store.clear_blocked(&id);
+                any = true;
+            }
+        }
+        if any {
+            self.persist();
+        }
+    }
+
     fn unblock_card(&mut self, pane_id: &str, loc: &str) -> bool {
         let Source::Jira(j) = &self.source else {
             return true;
@@ -9519,6 +9643,105 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn a_blocked_story_whose_session_resumes_moves_to_in_progress_and_comments() {
+        // LO QUE EL USUARIO PIDIO: una story bloqueada cuya sesion VUELVE A
+        // TRABAJAR se desbloquea sola —tarjeta a In Progress y comentario en el
+        // ticket— sin que el usuario pulse nada. El usuario contesta EN LA SESION,
+        // no en ckan, y hasta ahora la tarjeta se quedaba en Blocked hasta pulsar
+        // `c` a mano.
+        //
+        // Se monta contra un Jira REAL (servidor grabador) para medir la
+        // transicion y el comentario POR API: un cliente que no habla no probaria
+        // que la tarjeta se movio ni que se comento.
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board: board_with("Blocked"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: base.clone(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments::default(),
+                    gh: crate::github::Gh::unusable(),
+                }),
+            )
+        });
+        a.store.continuous.clear();
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%40001".into(),
+                worktree_path: "/wt/rm-9".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        a.store.set_blocked("%40001");
+        let comentarios_antes = comments(&seen).len();
+
+        // SONDA DE CONTROL: mientras el pane siga PARADO (`Waiting`), NO se
+        // desbloquea. Una sesion bloqueada espera al usuario, o sea que sigue en
+        // `Waiting`; desbloquear ahi seria hacerlo por el mero paso del tiempo.
+        a.apply_refresh(
+            vec![a_pane("%40001", "0:1.0", State::Waiting)],
+            Some(vec!["%40001".to_string()]),
+        );
+        assert!(
+            a.store.is_blocked("%40001"),
+            "una sesion que sigue esperando NO se desbloquea: {}",
+            a.status
+        );
+        assert_eq!(
+            comments(&seen).len(),
+            comentarios_antes,
+            "y no se comenta nada todavia"
+        );
+
+        // AHORA LA SESION VUELVE A TRABAJAR: el pane pasa a `Working`. Es la senal
+        // de que el usuario contesto dentro y la sesion tiene trabajo entre manos.
+        a.apply_refresh(
+            vec![a_pane("%40001", "0:1.0", State::Working)],
+            Some(vec!["%40001".to_string()]),
+        );
+
+        // 1. YA NO ESTA BLOQUEADA del lado de ckan.
+        assert!(
+            !a.store.is_blocked("%40001"),
+            "la sesion volvio a trabajar: la tarjeta tiene que dejar de estar \
+             bloqueada: {}",
+            a.status
+        );
+        // 2. SE MOVIO EN JIRA a In Progress, medido por el POST de la transicion.
+        let reqs = seen.lock().expect("registro").clone();
+        assert!(
+            reqs.iter().any(|r| r.starts_with("POST") && r.contains("/transitions")),
+            "tiene que haberse POSTeado la transicion a desarrollo: {:?}",
+            reqs
+        );
+        // 3. Y SE COMENTO, con el texto del desbloqueo y firmado por ckan.
+        let cs = comments(&seen);
+        assert_eq!(
+            cs.len(),
+            comentarios_antes + 1,
+            "el desbloqueo tiene que dejar UN comentario: {:?}",
+            cs
+        );
+        let last = cs.last().expect("hay uno");
+        assert!(
+            last.contains("unblocked") && last.contains("resumed"),
+            "el comentario tiene que decir que la sesion retomo el trabajo: {}",
+            last
+        );
+        assert!(last.contains("ckan"), "firmado por ckan: {}", last);
+    }
+
+    #[test]
     fn a_blocked_session_that_finally_says_done_is_heard() {
         // EL DEFECTO QUE APARECIO USANDO CKAN: la sesion de una story bloqueada
         // escribio su `done`, el fichero se quedo en disco horas, y NADIE LO LEYO.
@@ -13404,6 +13627,57 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "{}: {}",
             a.status.chars().count(),
             a.status
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn changes_requested_relaunches_the_existing_session() {
+        // LO QUE EL USUARIO PIDIO: que "changes requested" no solo mueva la tarjeta
+        // sino que RELANCE la sesion para que resuelva los cambios. Antes ckan
+        // movia la tarjeta a desarrollo y esperaba a que el usuario pulsara `s`/`c`;
+        // el revisor pedia cambios y nadie se los pasaba a la sesion.
+        //
+        // Se reactiva CONTINUOUS sobre el pane que ya tiene la story —conserva su
+        // contexto— en vez de arrancar otro de cero. Se mide que el modo queda
+        // ENCENDIDO tras el polling, que es lo que hace que `drive_continuous` le
+        // mande el nudge.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-relaunch") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-changes");
+
+        // El pane de la story existe y NO tiene continuous: lo apagamos para medir
+        // que la reactivacion lo enciende, no que ya estaba. `%88001` es el pane
+        // que monta `publishing_app`.
+        //
+        // Y VIVO: `relaunch_for_changes` solo reactiva si el pane sigue ahi. El
+        // fixture no lo puebla, asi que se declara vivo aqui —es el caso que se
+        // quiere medir, un pane que sobrevive al fin de la sesion—.
+        a.live_panes = vec!["%88001".into()];
+        a.store.clear_continuous("%88001");
+        assert!(
+            !a.store.is_continuous("%88001"),
+            "el montaje empieza SIN continuous, que es lo que la reactivacion cambia"
+        );
+
+        assert!(a.poll_reviews(), "el periodo esta a cero: tiene que pollear");
+
+        // 1. La tarjeta volvio a desarrollo (el efecto de siempre).
+        assert_eq!(
+            a.cards_in(0, Col::InProgress),
+            1,
+            "la tarjeta vuelve a desarrollo: {}",
+            a.status
+        );
+        // 2. Y LA SESION SE RELANZO: continuous ENCENDIDO sobre su pane. Es lo que
+        //    hara que `drive_continuous` le mande "continua" en el proximo refresco.
+        assert!(
+            a.store.is_continuous("%88001"),
+            "changes requested tiene que relanzar la sesion existente reactivando \
+             continuous sobre su pane"
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));

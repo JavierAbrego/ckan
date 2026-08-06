@@ -1047,6 +1047,18 @@ impl Store {
         }
     }
 
+    /// Enciende el modo continuous de un pane, sin alternarlo.
+    ///
+    /// Idempotente a proposito, al reves que `toggle_continuous`: quien relanza
+    /// una story tras "changes requested" quiere el modo ENCENDIDO, no cambiarlo
+    /// —si ya lo estaba, togglear lo apagaria, que es lo contrario—. No duplica la
+    /// entrada.
+    pub fn set_continuous(&mut self, pane_id: &str) {
+        if !self.is_continuous(pane_id) {
+            self.continuous.push(pane_id.to_string());
+        }
+    }
+
     /// Apaga el modo continuous de un pane (Claude marco el fin).
     pub fn clear_continuous(&mut self, pane_id: &str) {
         self.continuous.retain(|p| p != pane_id);

@@ -1672,7 +1672,20 @@ pub fn unblock_story(client: &JiraClient, key: &str, status: &str) -> Unblocked 
         return Unblocked::NotBlocked;
     }
     match move_to_dev(client, key) {
-        Ok(to) => Unblocked::Moved(to),
+        Ok(to) => {
+            // Y SE COMENTA, igual que bloquear comenta. Es la otra mitad de la
+            // simetria que ya movia la tarjeta: el equipo ve en el hilo por que
+            // dejo de estar bloqueada, no solo que cambio de columna. Texto fijo y
+            // corto —el porque del bloqueo ya esta arriba en el ticket— y el
+            // prefijo `ckan · ` lo pone `add_comment`.
+            //
+            // Un comentario que falla NO degrada el desbloqueo: la tarjeta ya se
+            // movio, que es lo que importa. Forzar `Failed` aqui haria creer que
+            // sigue bloqueada. De mejor esfuerzo y se ignora el error, como el
+            // rastro que es.
+            let _ = client.add_comment(key, UNBLOCK_COMMENT);
+            Unblocked::Moved(to)
+        }
         // Mismo reparto que en `block_story` y decidido igual, con el error aun
         // TIPADO: "tu workflow no ofrece ese salto" es una cosa que el usuario
         // arregla en Jira, y "no se pudo hablar" es otra. Mirar la cadena por
@@ -1681,6 +1694,14 @@ pub fn unblock_story(client: &JiraClient, key: &str, status: &str) -> Unblocked 
         Err(e) => Unblocked::Failed(e.to_string()),
     }
 }
+
+/// Lo que ckan comenta en el ticket al desbloquear una story.
+///
+/// Fijo y corto: el motivo del bloqueo ya esta arriba en el hilo, y lo que esta
+/// linea aporta es que la sesion RETOMO el trabajo. El prefijo `ckan · ` no entra
+/// aqui — lo pone `add_comment`, que garantiza que todo lo que ckan escribe lleve
+/// la firma.
+const UNBLOCK_COMMENT: &str = "unblocked: the session resumed work";
 
 /// Lo que hay que saber de una story para publicarla. Se pasa junta por el mismo
 /// motivo que `StoryRef`: una fila de `&str` se puede intercambiar sin que el
