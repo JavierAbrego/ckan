@@ -649,7 +649,6 @@ pub struct App {
     /// pane sigue parado y vuelve a cumplir el minuto, asi que se le pide otra vez
     /// y la respuesta se recoge igual. Guardarlo en el board solo anadiria un
     /// estado que puede quedarse pegado a un pane que ya murio.
-    awaiting_answer: Vec<String>,
     pub col: Col,
     pub row: usize,
     pub mode: Mode,
@@ -1099,7 +1098,6 @@ impl App {
             prev_state: HashMap::new(),
             cont_armed: HashMap::new(),
             ask_armed: HashMap::new(),
-            awaiting_answer: Vec::new(),
             col: Col::Todo,
             row: 0,
             mode: Mode::Board,
@@ -1298,7 +1296,7 @@ impl App {
         // no es saber que no vive ninguno.
         if let Some(live) = &live {
             self.ask_armed.retain(|k, _| live.contains(k));
-            self.awaiting_answer.retain(|p| live.contains(p));
+            self.store.awaiting_answer.retain(|p| live.contains(p));
         }
 
         // El modo continuous escribe en panes vivos, y se conduce en LAS DOS
@@ -1359,6 +1357,15 @@ impl App {
         // "`drive_continuous` no dijo nada, la peticion puede hablar" de
         // "publico un bloqueo y no se le pisa".
         let asked = self.ask_stalled_sessions();
+        // AL DISCO EN CUANTO SE PIDE. La cola de espera decide si la senal que esa
+        // sesion escriba se va a leer, y la sesion escribe CUANDO TERMINA, no
+        // cuando ckan esta mirando: entre la peticion y la respuesta cabe un
+        // reinicio. En memoria, ese reinicio dejaba el `done` sin lector — MEDIDO
+        // con IK-2, que se quedo sin push y sin Pull Request con el trabajo ya
+        // commiteado en su rama.
+        if !asked.is_empty() {
+            self.persist();
+        }
         let was = self.status.clone();
         self.drive_continuous();
         if let Some(msg) = asked_summary(&asked, &was, &self.status) {
@@ -1541,7 +1548,7 @@ impl App {
                     // `drive_continuous`: contestar es lo unico que vuelve a armar
                     // el aviso. Asi se pide UNA VEZ y no se repite hasta que haya
                     // algo nuevo que preguntar.
-                    if !self.awaiting_answer.contains(&id) {
+                    if !self.store.awaiting_answer.contains(&id) {
                         self.ask_armed.insert(id.clone(), true);
                     }
                 }
@@ -1582,8 +1589,8 @@ impl App {
                     // A partir de aqui se le espera respuesta, asi que su senal
                     // entra en la lista que `drive_continuous` lee. Sin esto la
                     // sesion escribe el fichero y nadie lo mira. Ver alli.
-                    if !self.awaiting_answer.contains(&id) {
-                        self.awaiting_answer.push(id);
+                    if !self.store.awaiting_answer.contains(&id) {
+                        self.store.awaiting_answer.push(id);
                     }
                     asked.push(loc);
                 }
@@ -1660,7 +1667,7 @@ impl App {
         // la peticion—, y procesarlo dos veces leeria la senal, la consumiria y
         // volveria a mirar un fichero que ya no esta.
         let mut ids: Vec<String> = self.store.continuous.clone();
-        for id in self.awaiting_answer.iter() {
+        for id in self.store.awaiting_answer.iter() {
             if !ids.contains(id) {
                 ids.push(id.clone());
             }
@@ -1730,7 +1737,7 @@ impl App {
                 // senal se seguiria buscando cada refresco sobre un fichero que
                 // acaba de consumirse — inofensivo, pero la lista crece con cada
                 // sesion que pasa por aqui y nunca la abandona nadie.
-                self.awaiting_answer.retain(|p| *p != id);
+                self.store.awaiting_answer.retain(|p| *p != id);
                 match sig {
                     tmux::Signal::Done => {
                         finished.push(Finished {
@@ -9482,6 +9489,36 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn the_ask_queue_survives_a_restart() {
+        // EL CASO DE IK-2: la sesion recibio la peticion, escribio su `done`, el
+        // fichero se consumio Y NO PASO NADA. La story se quedo sin push, sin Pull
+        // Request y sin mover, con el trabajo commiteado en su rama.
+        //
+        // La causa: la cola de espera vivia SOLO EN MEMORIA. Entre pedir la frase
+        // y recibirla cabe un reinicio de ckan —la sesion escribe cuando TERMINA,
+        // no cuando ckan esta mirando— y al arrancar la lista nacia vacia, asi que
+        // ese pane ya no entraba en la poblacion que lee senales.
+        //
+        // Es la misma clase que `blocked` ya tenia resuelta: *lo que decide si algo
+        // se vuelve a procesar tiene que llegar al disco*.
+        //
+        // Se mide RELEYENDO EL STORE del disco, que es lo que hace un arranque: un
+        // test que mirara el campo en memoria no distinguiria persistido de no
+        // persistido.
+        let mut a = a_stalled_session("%19081", MUCHO_DESPUES);
+        assert_eq!(a.ask_stalled_sessions().len(), 1, "se le pide la frase");
+        a.persist();
+
+        let on_disk = crate::store::Store::load(a.state());
+        assert!(
+            on_disk.awaiting_answer.contains(&"%19081".to_string()),
+            "la cola de espera tiene que llegar al disco, o un reinicio deja la \
+             respuesta sin lector: {:?}",
+            on_disk.awaiting_answer
+        );
+    }
+
+    #[test]
     fn a_blocked_session_that_finally_says_done_is_heard() {
         // EL DEFECTO QUE APARECIO USANDO CKAN: la sesion de una story bloqueada
         // escribio su `done`, el fichero se quedo en disco horas, y NADIE LO LEYO.
@@ -9501,7 +9538,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // `awaiting_answer` vacia como despues de un reinicio.
         let mut a = a_stalled_session("%19041", MUCHO_DESPUES);
         a.store.continuous.clear();
-        a.awaiting_answer.clear();
+        a.store.awaiting_answer.clear();
         a.store.set_blocked("%19041");
 
         crate::tmux::ensure_signal_dir(a.state());

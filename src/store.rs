@@ -179,6 +179,20 @@ pub struct Store {
     /// en memoria, cerrar y abrir volveria a publicar el mismo motivo.
     #[serde(default)]
     pub last_block_reason: HashMap<String, String>,
+    /// Panes a los que se les PIDIO que dijeran que esperan, y aun no han
+    /// contestado.
+    ///
+    /// Se persiste, y esa es la correccion: vivia solo en memoria, asi que
+    /// reiniciar ckan la vaciaba y la senal que esa sesion escribiera despues NO
+    /// LA LEIA NADIE. MEDIDO con IK-2: la sesion escribio `done`, el fichero se
+    /// consumio y la story se quedo sin push, sin Pull Request y sin mover — con
+    /// el trabajo commiteado en su rama.
+    ///
+    /// Es la misma clase de defecto que `blocked` ya tenia resuelto: lo que decide
+    /// si una senal se va a leer TIENE que sobrevivir al reinicio, porque la
+    /// sesion escribe cuando termina, no cuando ckan esta mirando.
+    #[serde(default)]
+    pub awaiting_answer: Vec<String>,
     /// Stories ya PUBLICADAS: hay Pull Request abierto, y por donde preguntar por
     /// sus reviews.
     ///
@@ -760,6 +774,7 @@ impl Default for Store {
             review_cursor: 0,
             approved_cursor: 0,
             last_block_reason: HashMap::new(),
+            awaiting_answer: Vec::new(),
         }
     }
 }
