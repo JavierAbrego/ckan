@@ -179,6 +179,13 @@ pub struct Store {
     /// en memoria, cerrar y abrir volveria a publicar el mismo motivo.
     #[serde(default)]
     pub last_block_reason: HashMap<String, String>,
+    /// El ULTIMO progreso `working` comentado en cada story, para no repetirlo.
+    ///
+    /// Mismo problema y misma solucion que `last_block_reason`: una sesion que
+    /// escribe `working` cada vez que se para publicaria la misma frase una y otra
+    /// vez. Se guarda el texto y se compara; se persiste por lo mismo.
+    #[serde(default)]
+    pub last_working_note: HashMap<String, String>,
     /// Panes a los que se les PIDIO que dijeran que esperan, y aun no han
     /// contestado.
     ///
@@ -774,6 +781,7 @@ impl Default for Store {
             review_cursor: 0,
             approved_cursor: 0,
             last_block_reason: HashMap::new(),
+            last_working_note: HashMap::new(),
             awaiting_answer: Vec::new(),
         }
     }

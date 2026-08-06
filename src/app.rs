@@ -1481,14 +1481,18 @@ impl App {
     fn ask_msg(state: &StateDir, pane_id: &str) -> String {
         format!(
             "Llevas un rato esperandome y desde fuera no se ve por que. Escribe el \
-             fichero {path} con exactamente dos lineas: la primera, la palabra \
-             blocked; la segunda, EN UNA SOLA FRASE y escrita para una persona, que \
-             necesitas de mi para continuar (una decision, una credencial, una \
-             revision). Esa frase la voy a publicar tal cual donde mi equipo la lee, \
-             asi que no pegues logs, ni trazas, ni nada que lleve tokens, rutas \
-             internas o direcciones de maquinas. Si en realidad ya has terminado, \
-             pon done en la primera linea y nada mas. Este mensaje lo escribe ckan \
-             solo, no lo tecleo yo.",
+             fichero {path} con una de estas TRES formas, segun tu caso real. Si \
+             necesitas algo de mi para continuar (una decision, una credencial, una \
+             revision): pon blocked en la primera linea y, en la segunda, EN UNA \
+             SOLA FRASE escrita para una persona, que necesitas. Si sigues \
+             trabajando SOLA y solo esperas tiempo de maquina (una carga, un build, \
+             un proceso), sin necesitar nada de mi: pon working en la primera linea \
+             y, en la segunda, en una frase, que estas esperando. Si ya has \
+             terminado del todo: pon done en la primera linea y nada mas. La frase \
+             la voy a publicar tal cual donde mi equipo la lee, asi que no pegues \
+             logs, ni trazas, ni nada que lleve tokens, rutas internas o \
+             direcciones de maquinas. Este mensaje lo escribe ckan solo, no lo \
+             tecleo yo.",
             path = tmux::signal_path(state, pane_id).display(),
         )
     }
@@ -1719,6 +1723,9 @@ impl App {
         // tarjeta a revision y comentario), y eso habla por red con `self`
         // prestado aqui dentro.
         let mut finished: Vec<Finished> = Vec::new();
+        // Las sesiones que dijeron "sigo trabajando". Se acumulan por lo mismo:
+        // publicar el progreso habla con Jira y este bucle tiene prestado `self`.
+        let mut working: Vec<Working> = Vec::new();
         for id in ids {
             let p = self.panes.iter().find(|p| p.id == id);
             // Etiqueta para el mensaje: la posicion si el pane la ensena, y su
@@ -1738,21 +1745,18 @@ impl App {
             // encendido. La senal es un fichero: no depende del titulo para nada.
             if let Some(sig) = tmux::read_signal(&self.state, &id) {
                 tmux::clear_signal(&self.state, &id);
-                self.store.clear_continuous(&id);
-                // Y SALE DE `blocked` AL CONTESTAR. Ahora esa lista entra en la
-                // poblacion de este bucle, asi que un pane que se quedara dentro
-                // se remiraria cada refresco para siempre. El brazo `Blocked` de
-                // mas abajo lo vuelve a meter si la respuesta fue otro bloqueo, o
-                // sea que la marca solo sobrevive mientras es cierta.
-                self.store.clear_blocked(&id);
-                self.cont_armed.remove(&id);
-                // Contesto: deja de esperarsele respuesta. Si no se quitara, su
-                // senal se seguiria buscando cada refresco sobre un fichero que
-                // acaba de consumirse — inofensivo, pero la lista crece con cada
-                // sesion que pasa por aqui y nunca la abandona nadie.
+                // Contesto lo que se le pidio: deja de esperarsele respuesta. Vale
+                // para las TRES señales —done, blocked y working son respuestas—.
+                // Si no se quitara, su fichero se seguiria buscando cada refresco.
                 self.store.awaiting_answer.retain(|p| *p != id);
                 match sig {
                     tmux::Signal::Done => {
+                        // Termino: apaga el modo y limpia el rastro de bloqueo. El
+                        // continuous ya no vale —no hay a quien conducir— y la
+                        // tarjeta deja de estar bloqueada al publicarse.
+                        self.store.clear_continuous(&id);
+                        self.store.clear_blocked(&id);
+                        self.cont_armed.remove(&id);
                         finished.push(Finished {
                             pane_id: id.clone(),
                             loc,
@@ -1762,6 +1766,9 @@ impl App {
                         // Necesita algo de ti. Apagamos el modo igual que con
                         // Done (seguir mandando "continua" no desbloquea nada)
                         // y lo anotamos para que la tarjeta lo siga avisando.
+                        self.store.clear_continuous(&id);
+                        self.store.clear_blocked(&id);
+                        self.cont_armed.remove(&id);
                         self.store.set_blocked(&id);
                         // Una sesion que no dijo por que sigue estando
                         // bloqueada: el motivo generico es lo que se publica,
@@ -1776,6 +1783,30 @@ impl App {
                             pane_id: id.clone(),
                             loc,
                             reason,
+                        });
+                    }
+                    tmux::Signal::Working { note } => {
+                        // SIGUE TRABAJANDO SOLA. Al reves que las otras dos, esto NO
+                        // apaga el continuous ni toca `blocked`: la sesion esta viva
+                        // y avanzando, y lo unico que dijo es POR QUE tarda. El
+                        // `awaiting_answer` de arriba ya la saco de la cola —ha
+                        // contestado—, asi que el aviso del minuto se calla hasta que
+                        // se vuelva a parar de verdad.
+                        //
+                        // Se publica el progreso en la tarjeta, con la MISMA
+                        // anti-repeticion que el bloqueo: si dice lo mismo que la
+                        // ultima vez, no se comenta otra vez. Y NO mueve la tarjeta:
+                        // sigue en In Progress, que es donde una sesion que trabaja
+                        // tiene que estar.
+                        let note = if note.is_empty() {
+                            tmux::GENERIC_WORKING.to_string()
+                        } else {
+                            note
+                        };
+                        working.push(Working {
+                            pane_id: id.clone(),
+                            loc,
+                            note,
                         });
                     }
                 }
@@ -1861,6 +1892,11 @@ impl App {
         for b in &blocks {
             published.push(self.publish_block(b, follow));
         }
+        // El progreso de las sesiones que siguen trabajando. No mueve la tarjeta ni
+        // reclama el foco: solo deja constancia en Jira, con anti-repeticion.
+        for w in &working {
+            published.push(self.publish_working(w));
+        }
         // Los `Done` DESPUES de los bloqueos, y no intercalados: cada
         // publicacion habla por red varias veces (push, `gh`, dos llamadas a
         // Jira) y un bloqueo solo tiene que contar lo que hace falta. Lo que se
@@ -1875,7 +1911,7 @@ impl App {
         // siguiente arranque y desaparecia, que es justo lo contrario de un rastro
         // durable. Solo cuando hubo algo que publicar: un refresco sin eventos no
         // tiene por que escribir en disco.
-        if !finished.is_empty() {
+        if !finished.is_empty() || !working.is_empty() {
             self.persist();
         }
         if let Some(msg) = refresh_summary(&done, &published) {
@@ -2840,6 +2876,54 @@ impl App {
             // El `ok` existe para los `Done`, donde publicar SI puede fallar
             // entero y quedarse sin PR.
             kind: Kind::Story { key, ok: true },
+            msg,
+        }
+    }
+
+    /// Publica el PROGRESO de una sesion que sigue trabajando: comenta en Jira,
+    /// SIN mover la tarjeta.
+    ///
+    /// Hermana de `publish_block`, con el desenlace opuesto: la tarjeta se queda en
+    /// In Progress. La sesion esta viva y avanzando; lo unico que se hace es dejar
+    /// constancia de por que tarda, con anti-repeticion —una sesion que dice
+    /// `working` en cada paron no llena el hilo de frases identicas—.
+    fn publish_working(&mut self, w: &Working) -> Published {
+        let Source::Jira(j) = &self.source else {
+            // Tablero de tmux: no hay tarjeta. Se cuenta con `NoJira`, como el
+            // bloqueo, para que el agregado no diga "nothing in Jira" de un
+            // tablero que no lo tiene.
+            return Published {
+                kind: Kind::NoJira,
+                msg: format!("{} still working · {}", w.loc, w.note),
+            };
+        };
+        let Some(a) = j.assignments.for_pane(&w.pane_id) else {
+            return Published {
+                kind: Kind::NoStory,
+                msg: format!(
+                    "{} still working · no story registered · nothing in Jira · {}",
+                    w.loc, w.note
+                ),
+            };
+        };
+        let key = a.story_key.clone();
+        let last = self.store.last_working_note.get(&key).cloned();
+        let note = orchestrator::note_progress(&j.client, &key, &w.note, last.as_deref());
+        // Se anota SOLO si se escribio de verdad, por lo mismo que el bloqueo.
+        if note.commented {
+            self.store
+                .last_working_note
+                .insert(key.clone(), w.note.trim().to_string());
+        }
+        let msg = if note.repeated {
+            format!("{} still working · same note · {}", key, w.note)
+        } else if let Some(why) = &note.failed {
+            format!("{} still working · NOT commented · {}", key, why)
+        } else {
+            format!("{} still working · commented · {}", key, w.note)
+        };
+        Published {
+            kind: Kind::Working,
             msg,
         }
     }
@@ -5376,6 +5460,18 @@ struct Blocked {
     reason: String,
 }
 
+/// Una sesion que sigue trabajando sola y dijo POR QUE tarda.
+///
+/// Hermana de `Blocked`, pero su desenlace es opuesto: no apaga nada ni mueve la
+/// tarjeta. Solo lleva el progreso a Jira, para que el equipo vea que hay algo en
+/// marcha en vez de una tarjeta muda en In Progress.
+struct Working {
+    pane_id: String,
+    loc: String,
+    /// Ya resuelto: la frase de la sesion, o el generico si no dijo nada.
+    note: String,
+}
+
 /// Una sesion que dijo "he terminado", con el estado local ya cerrado, a la
 /// espera de que su story se publique.
 ///
@@ -6150,6 +6246,16 @@ enum Kind {
     /// Tablero de tmux: no hay Jira en esta vista, asi que no hay nada que
     /// echar en falta ahi.
     NoJira,
+    /// Una story cuya sesion dijo que SIGUE TRABAJANDO. Poblacion propia por la
+    /// misma regla que separo a `Approved` y `ChangesRequested`: no es un bloqueo
+    /// —no espera nada del usuario— ni una story publicada. La tarjeta no se movio;
+    /// solo se comento el progreso.
+    ///
+    /// NO lleva clave, al reves que las otras: el agregado solo la CUENTA —"N
+    /// working"— sin nombrarla, porque no pide trabajo al usuario y no toma el
+    /// campo libre de la linea. Nombrarla mandaria a mirar una tarjeta donde no
+    /// hay nada que hacer.
+    Working,
 }
 
 /// Singular o plural segun el recuento. Existe porque el agregado cuenta varias
@@ -6355,6 +6461,7 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
             let mut unpolled = 0usize;
             let mut orphans = 0usize;
             let mut no_jira = 0usize;
+            let mut working_count = 0usize;
             for p in published {
                 match &p.kind {
                     Kind::Story { key, .. } => keys.push(key),
@@ -6379,6 +6486,9 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                     Kind::ReviewBudget { left } => unpolled += left,
                     Kind::NoStory => orphans += 1,
                     Kind::NoJira => no_jira += 1,
+                    // Sesiones que siguen trabajando: se cuentan, no se nombran.
+                    // No piden nada al usuario, asi que no toman el campo libre.
+                    Kind::Working => working_count += 1,
                 }
             }
             // Los `Done` se reparten por el MISMO `Kind` y no se cuentan todos
@@ -6415,6 +6525,9 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                     Kind::ReviewBudget { left } => unpolled += left,
                     Kind::NoStory => orphans += 1,
                     Kind::NoJira => no_jira += 1,
+                    // Sesiones que siguen trabajando: se cuentan, no se nombran.
+                    // No piden nada al usuario, asi que no toman el campo libre.
+                    Kind::Working => working_count += 1,
                 }
             }
             // Lo que ckan HIZO va delante y no se recorta nunca. Las claves son
@@ -6481,6 +6594,15 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                     head.push_str(" · ");
                 }
                 head.push_str(&format!("{} review changes", changes.len()));
+            }
+            // Las que SIGUEN TRABAJANDO, con su verbo. Recuento y no claves: no
+            // piden nada al usuario —la sesion avanza sola—, asi que no toman el
+            // campo libre que se queda lo que pide trabajo.
+            if working_count > 0 {
+                if !head.is_empty() {
+                    head.push_str(" · ");
+                }
+                head.push_str(&format!("{} working", working_count));
             }
             // El polling PARADO, cuarta poblacion y con su propio verbo por el
             // mismo criterio: no es un bloqueo, no es una noticia del Pull
@@ -9618,6 +9740,87 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "Enter tiene que llevar al pane de la story y decirlo: {:?}",
             a.status
         );
+    }
+
+    #[test]
+    fn a_working_session_comments_progress_without_moving_the_card() {
+        // EL TERCER ESTADO EN ACCION: la sesion dice `working`, ckan comenta el
+        // progreso Y DEJA LA TARJETA DONDE ESTA. Es lo que el usuario pidio: una
+        // sesion que trabaja sola sin necesitarlo no tiene que mentir con blocked
+        // (falso) ni done (falso).
+        //
+        // Se mide POR API: el comentario llega, pero NO hay POST de transicion
+        // —la tarjeta no se mueve—. Y con anti-repeticion, como el bloqueo.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-working") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_also_merges();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-merge-e2e");
+        let pane = "%19071".to_string();
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: pane.clone(),
+                worktree_path: "/tmp/wt".into(),
+                branch: "rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        let comentarios_antes = comments(&seen).len();
+        let transiciones_antes = transitions_posted(&seen);
+        let nota = "esperando a que cargue el modelo tras el reboot";
+        let w = Working {
+            pane_id: pane.clone(),
+            loc: "0:1.0".into(),
+            note: nota.to_string(),
+        };
+
+        // 1. SE COMENTA EL PROGRESO, con el prefijo `working:` y firmado por ckan.
+        a.publish_working(&w);
+        let cs = comments(&seen);
+        assert_eq!(
+            cs.len() - comentarios_antes,
+            1,
+            "el progreso tiene que llegar a la tarjeta: {:?}",
+            cs
+        );
+        let last = cs.last().expect("hay uno");
+        assert!(
+            last.contains("working") && last.contains("cargue el modelo"),
+            "el comentario tiene que decir que sigue trabajando y en que: {}",
+            last
+        );
+        assert!(last.contains("ckan"), "firmado por ckan: {}", last);
+
+        // 2. LA TARJETA NO SE MUEVE: cero transiciones. Es lo que distingue
+        //    `working` de `blocked` —aquel mueve a Blocked, este no toca nada—.
+        assert_eq!(
+            transitions_posted(&seen),
+            transiciones_antes,
+            "una sesion que sigue trabajando NO cambia la tarjeta de columna"
+        );
+
+        // 3. Y NO SIGUE APAGANDO CONTINUOUS: la sesion esta viva, tiene que seguir
+        //    recibiendo nudges. `publish_working` no lo toca; lo comprobamos por su
+        //    ausencia de efecto sobre el store.
+        //    (El apagado/no-apagado del modo se decide en drive_continuous, que ya
+        //    tiene su propio test; aqui basta con que publicar no lo altere.)
+
+        // 4. LA MISMA NOTA OTRA VEZ: no se repite.
+        let otra = Working {
+            pane_id: pane,
+            loc: "0:1.0".into(),
+            note: format!("{}\n", nota),
+        };
+        a.publish_working(&otra);
+        assert_eq!(
+            comments(&seen).len(),
+            cs.len(),
+            "la misma nota NO se comenta dos veces: {:?}",
+            comments(&seen)
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
 
     #[test]

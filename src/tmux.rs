@@ -65,6 +65,13 @@ const SIGNAL_HEREDOC_TAG: &str = "CKAN_SIGNAL_EOF";
 /// equipo si la sesion se callo o si el motivo se perdio por el camino.
 pub const GENERIC_REASON: &str = "the session signalled it is blocked";
 
+/// Lo que se publica cuando una sesion dice `working` sin decir de que.
+///
+/// Como `GENERIC_REASON` pero para el tercer estado: la sesion sigue trabajando y
+/// no dijo por que tarda, asi que se deja constancia de que sigue viva sin
+/// inventarse un motivo.
+pub const GENERIC_WORKING: &str = "the session is still working";
+
 /// El hueco que el comando de `blocked` le deja a la sesion para que escriba el
 /// motivo.
 ///
@@ -92,6 +99,18 @@ pub enum Signal {
     /// espacios de sobra. Vacio si no escribio nada: quien lo publique decide
     /// con que texto generico rellenarlo (ver `GENERIC_REASON`).
     Blocked { reason: String },
+    /// Sigue trabajando SOLA, sin necesitar nada de ti: espera un proceso, una
+    /// carga, un build. Es el TERCER estado que faltaba —ni terminada ni
+    /// bloqueada— y sin el, una sesion que solo espera tiempo de maquina tenia
+    /// que mentir con `blocked` (falso: no te necesita) o `done` (falso: no ha
+    /// terminado). MEDIDO: una sesion lo articulo sola al no caber en ninguno.
+    ///
+    /// No apaga el continuous ni mueve la tarjeta de In Progress: la sesion sigue
+    /// viva y trabajando. Lo unico que hace es CALLAR el aviso del minuto —ckan ya
+    /// sabe por que espera— y dejar constancia del progreso.
+    ///
+    /// El texto es la frase de que espera, mismo tratamiento que el de `Blocked`.
+    Working { note: String },
 }
 
 /// Directorio donde las sesiones dejan sus senales. Cuelga del MISMO
@@ -167,6 +186,11 @@ fn parse_signal(raw: &str) -> Option<Signal> {
         "blocked" => Some(Signal::Blocked {
             reason: clean_reason(rest),
         }),
+        // El tercer verbo, y su texto se limpia igual que el del bloqueo: es una
+        // frase para una persona que acaba en la barra y en Jira.
+        "working" => Some(Signal::Working {
+            note: clean_reason(rest),
+        }),
         // Contenido que no reconocemos: lo ignoramos en vez de adivinar. Mejor
         // seguir dando nudges que apagar el modo por un fichero corrupto.
         _ => None,
@@ -230,6 +254,13 @@ pub fn signal_cmd(state: &StateDir, pane_id: &str, sig: &Signal) -> String {
         ),
         Signal::Blocked { .. } => format!(
             "mkdir -p {dir} && cat > {path} <<'{tag}'\nblocked\n{hole}\n{tag}",
+            dir = signal_dir(state).display(),
+            path = signal_path(state, pane_id).display(),
+            tag = SIGNAL_HEREDOC_TAG,
+            hole = REASON_PLACEHOLDER,
+        ),
+        Signal::Working { .. } => format!(
+            "mkdir -p {dir} && cat > {path} <<'{tag}'\nworking\n{hole}\n{tag}",
             dir = signal_dir(state).display(),
             path = signal_path(state, pane_id).display(),
             tag = SIGNAL_HEREDOC_TAG,
@@ -646,6 +677,30 @@ mod tests {
         );
         // Y sin salto de linea final, que es como lo deja un `printf`.
         assert_eq!(parse_signal("blocked"), Some(Signal::Blocked { reason: String::new() }));
+    }
+
+    #[test]
+    fn working_is_the_third_signal_with_its_note() {
+        // EL TERCER ESTADO: la sesion sigue trabajando sola y dice de que. Antes
+        // solo cabian `blocked`/`done`, y una sesion que solo esperaba tiempo de
+        // maquina tenia que mentir con uno de los dos. MEDIDO: una sesion lo
+        // articulo sola al no caber en ninguno.
+        assert_eq!(
+            parse_signal("working\nesperando a que cargue el modelo\n"),
+            Some(Signal::Working {
+                note: "esperando a que cargue el modelo".into()
+            })
+        );
+        // Solo el verbo, como los otros dos: nota vacia, que el llamante rellena.
+        assert_eq!(
+            parse_signal("working"),
+            Some(Signal::Working { note: String::new() })
+        );
+        // Sin mayusculas, igual que done/blocked.
+        assert_eq!(
+            parse_signal("Working\nsigo\n"),
+            Some(Signal::Working { note: "sigo".into() })
+        );
     }
 
     #[test]

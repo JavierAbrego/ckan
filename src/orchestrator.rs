@@ -1703,6 +1703,58 @@ pub fn unblock_story(client: &JiraClient, key: &str, status: &str) -> Unblocked 
 /// la firma.
 const UNBLOCK_COMMENT: &str = "unblocked: the session resumed work";
 
+/// Comenta el PROGRESO de una sesion que sigue trabajando, sin mover la tarjeta.
+///
+/// Es la version minima de `block_story`: solo el comentario, porque el tercer
+/// estado —"sigo trabajando"— NO cambia de columna. La tarjeta se queda en In
+/// Progress, que es donde una sesion viva tiene que estar; lo unico que aporta es
+/// que el equipo vea POR QUE tarda en vez de una tarjeta muda.
+///
+/// `last` es lo ultimo que se comento de esta story: si el progreso es el mismo,
+/// no se repite. Misma anti-repeticion que el bloqueo, y por lo mismo —una sesion
+/// que escribe `working` en cada paron publicaria la misma frase en bucle—.
+///
+/// Devuelve si SE COMENTO (para que el llamante anote el texto) y si se repitio.
+pub struct WorkingNote {
+    /// Se escribio el comentario en Jira.
+    pub commented: bool,
+    /// No se escribio porque decia lo mismo que el anterior.
+    pub repeated: bool,
+    /// El comentario fallo. Lleva el error formateado.
+    pub failed: Option<String>,
+}
+
+pub fn note_progress(
+    client: &JiraClient,
+    key: &str,
+    note: &str,
+    last: Option<&str>,
+) -> WorkingNote {
+    let nuevo = note.trim();
+    if last.map(|l| l.trim() == nuevo).unwrap_or(false) {
+        return WorkingNote {
+            commented: false,
+            repeated: true,
+            failed: None,
+        };
+    }
+    // El prefijo `working: ` distingue el progreso del bloqueo en el hilo del
+    // ticket, igual que `blocked: ` marca los bloqueos. El `ckan · ` lo pone
+    // `add_comment`.
+    match client.add_comment(key, &format!("working: {}", note)) {
+        Ok(()) => WorkingNote {
+            commented: true,
+            repeated: false,
+            failed: None,
+        },
+        Err(e) => WorkingNote {
+            commented: false,
+            repeated: false,
+            failed: Some(e.to_string()),
+        },
+    }
+}
+
 /// Lo que hay que saber de una story para publicarla. Se pasa junta por el mismo
 /// motivo que `StoryRef`: una fila de `&str` se puede intercambiar sin que el
 /// compilador diga nada, y aqui uno de ellos es la rama que se empuja.
