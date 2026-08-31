@@ -1689,27 +1689,32 @@ impl App {
                 ids.push(id.clone());
             }
         }
-        // Y LOS BLOQUEADOS, que es donde acaba una sesion a la que se le pidio la
-        // frase. MEDIDO usando ckan: la sesion de IK-3 escribio su `done`, el
-        // fichero se quedo en disco horas y nadie lo leyo nunca.
-        //
-        // Son dos huecos que se suman y por eso ninguno se veia solo:
-        //
-        //   1. `awaiting_answer` VIVE SOLO EN MEMORIA. Al reiniciar ckan, la lista
-        //      de a quien se le pidio algo nace vacia, asi que la sesion avisada
-        //      antes del reinicio deja de estar en la poblacion del bucle.
-        //   2. Contestar apaga continuous (`clear_continuous` mas abajo) y mete el
-        //      pane en `blocked`. O sea que una sesion que ya dijo "blocked" una
-        //      vez sale de `continuous` PARA SIEMPRE — y cuando despues escribe su
-        //      `done`, ya no queda ninguna lista que la contenga.
-        //
-        // `blocked` SI se persiste, asi que anadirla cierra los dos: la senal de
-        // una sesion bloqueada se lee tambien despues de reiniciar. Y es la lista
-        // correcta por lo que significa: un pane bloqueado es exactamente aquel
-        // del que ESTAMOS ESPERANDO NOTICIAS.
         for id in self.store.blocked.clone() {
             if !ids.contains(&id) {
                 ids.push(id);
+            }
+        }
+        // Y —LA POBLACION DE RAIZ— TODA STORY CON PANE VIVO. Las tres listas de
+        // arriba (continuous, awaiting_answer, blocked) son SUBCONJUNTOS de esto:
+        // una sesion con story asignada cuyo pane sigue vivo puede escribir su
+        // senal en cualquier momento, y sin mirarla ahi el `done` se queda en disco
+        // sin lector.
+        //
+        // Es la clase entera del bucle que se repetia: IK-3, IK-2, VT-81. Cada vez
+        // era una sesion que termino FUERA de las tres listas —nunca entro en
+        // continuous, o salio de blocked, o su awaiting_answer se podó— y su
+        // respuesta no la leia nadie mientras el aviso del minuto la seguia
+        // preguntando. Derivar la poblacion de "quien PUEDE haber contestado"
+        // —toda story viva— en vez de "quien esperabamos que lo hiciera" cierra el
+        // hueco de raiz.
+        //
+        // `live_panes` es la existencia REAL (`list_pane_ids`), no la marca del
+        // titulo: una sesion que dejo de pintarla sigue viva y su senal cuenta.
+        if let Source::Jira(j) = &self.source {
+            for a in &j.assignments.items {
+                if self.live_panes.contains(&a.pane_id) && !ids.contains(&a.pane_id) {
+                    ids.push(a.pane_id.clone());
+                }
             }
         }
         let mut dirty = false;
@@ -10035,6 +10040,43 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             last
         );
         assert!(last.contains("ckan"), "firmado por ckan: {}", last);
+    }
+
+    #[test]
+    fn a_done_is_heard_from_any_story_with_a_live_pane() {
+        // EL CASO DE VT-81, y cierra la CLASE ENTERA: una story asignada con pane
+        // vivo escribio `done` SIN estar en continuous, blocked ni awaiting_answer,
+        // y nadie lo leyo. Le paso a IK-3, a IK-2 y a VT-81 —cada vez una sesion
+        // que termino fuera de las tres listas— y el aviso del minuto la seguia
+        // preguntando en bucle.
+        //
+        // La poblacion del lector pasa a ser TODA STORY CON PANE VIVO, de la que
+        // esas tres listas son subconjuntos. Se monta ese estado exacto: asignada,
+        // pane vivo, y las tres listas VACIAS.
+        let mut a = a_stalled_session("%19091", MUCHO_DESPUES);
+        a.store.continuous.clear();
+        a.store.awaiting_answer.clear();
+        a.store.blocked.clear();
+        assert!(
+            !a.store.is_continuous("%19091")
+                && !a.store.is_blocked("%19091")
+                && !a.store.awaiting_answer.contains(&"%19091".to_string()),
+            "el montaje tiene que dejar el pane FUERA de las tres listas, que es el \
+             caso de VT-81"
+        );
+
+        crate::tmux::ensure_signal_dir(a.state());
+        std::fs::write(crate::tmux::signal_path(a.state(), "%19091"), "done\n")
+            .expect("la senal de prueba");
+
+        a.drive_continuous();
+
+        assert!(
+            !crate::tmux::signal_path(a.state(), "%19091").exists(),
+            "una story con pane vivo que dice `done` tiene que ser leida aunque no \
+             este en ninguna de las tres listas: si no, su senal se queda en disco \
+             y el aviso del minuto la sigue preguntando"
+        );
     }
 
     #[test]
