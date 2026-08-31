@@ -1570,6 +1570,20 @@ impl App {
                     }
                 }
                 State::Waiting => {
+                    // UNA SESION YA BLOQUEADA NO SE VUELVE A PREGUNTAR. Ya dijo por
+                    // que espera —esta en `blocked` y su motivo esta comentado en la
+                    // tarjeta—, y lo que espera ahora es una DECISION DEL USUARIO,
+                    // no el paso del tiempo. Preguntarle otra vez es el bucle que el
+                    // usuario vio: escribe `blocked`, ckan lo lee y comenta, la
+                    // sesion sigue en Waiting esperando la respuesta, cruza el
+                    // minuto y se le pregunta de nuevo, indefinidamente.
+                    //
+                    // La sesion sale de `blocked` cuando de verdad cambie: al volver
+                    // a `Working` (la desbloquea `unblock_resumed_sessions`) o al
+                    // reactivar continuous. Hasta entonces, callar es lo correcto.
+                    if self.store.is_blocked(&id) {
+                        continue;
+                    }
                     // Un pane del que aun no sabemos cuando entro en este estado
                     // no ha cumplido el minuto: `None` es "no lo se", y tratarlo
                     // como "lleva mucho" pediria el comentario en el primer
@@ -10320,6 +10334,39 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             vec!["0:1.0".to_string()],
             "a los {} segundos parada hay que pedirle que diga que espera",
             JUSTO_DESPUES
+        );
+    }
+
+    #[test]
+    fn a_session_already_blocked_is_not_asked_again() {
+        // EL BUCLE DE VT-81: la sesion escribio `blocked`, ckan lo leyo y comento
+        // en la tarjeta, la sesion SIGUIO en Waiting esperando la decision del
+        // usuario, cruzo el minuto otra vez y se le pregunto DE NUEVO —y otra vez,
+        // indefinidamente—.
+        //
+        // Una sesion ya bloqueada espera una DECISION, no el paso del tiempo. El
+        // aviso del minuto no tiene nada nuevo que pedirle: su motivo ya esta en la
+        // tarjeta. Callar hasta que de verdad cambie (vuelva a `Working`) es lo
+        // correcto.
+        //
+        // El pane esta parado el DOBLE del umbral —cumpliria de sobra— y armado: lo
+        // unico que lo salva del aviso es estar en `blocked`.
+        let mut a = a_stalled_session("%19101", MUCHO_DESPUES);
+        a.store.set_blocked("%19101");
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "una sesion ya bloqueada NO se vuelve a preguntar: ya dijo por que \
+             espera y lo que aguarda es tu decision, no mas tiempo"
+        );
+
+        // SONDA DE CONTROL: la MISMA sesion, sin la marca de bloqueo, SI se
+        // pregunta. Sin esto, un `ask_stalled_sessions` que no pidiera nunca
+        // pasaria el assert de arriba por el motivo equivocado.
+        a.store.clear_blocked("%19101");
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "sin la marca de bloqueo, la misma sesion parada SI recibe el aviso"
         );
     }
 
