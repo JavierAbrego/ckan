@@ -881,19 +881,18 @@ const REVIEW_POLL: Duration = Duration::from_secs(60);
 /// eso son dos constantes y no una compartida.
 const ASK_AFTER: Duration = Duration::from_secs(60);
 
-/// Cuanto silencio (sin salida nueva) se le concede a un pane antes de mirar la
-/// pantalla para decidir si esta parado.
+/// Gracia MINIMA antes de fiarse de la pantalla para declarar un pane parado.
 ///
-/// Es la GRACIA para el caso "esta pensando": Claude puede tardar en imprimir sin
-/// haber terminado —una respuesta larga, una herramienta lenta—, y declararla
-/// parada por un silencio de dos segundos la pintaria "waiting for you" en mitad
-/// del trabajo, que es justo el fallo que se arregla. Por debajo de este umbral,
-/// el silencio se lee como trabajo. Por encima, se desempata mirando el pane.
+/// La senal buena es la PANTALLA (`esc to interrupt`), no el tiempo: dice si
+/// Claude ejecuta algo AHORA. Pero se le da una gracia CORTA para evitar
+/// parpadeo entre refrescos —justo tras un envio, la barra tarda un instante en
+/// pintar `esc to interrupt`, y sin margen el pane parpadearia a "waiting" ese
+/// frame—. Pasados estos segundos, manda la pantalla, sin esperar mas.
 ///
-/// 45 s: mas que cualquier pausa normal entre lineas de salida, menos que el
-/// minuto del aviso (`ASK_AFTER`), asi que una sesion parada de verdad se ve
-/// como tal antes de que el aviso entre en juego.
-const IDLE_GRACE: Duration = Duration::from_secs(45);
+/// 5 s: cubre ese instante de repintado y nada mas. Antes eran 45 —una espera de
+/// TIEMPO que hacia tardar hasta 45 s en ver "waiting"—; con la pantalla como
+/// juez, el tiempo solo tiene que tapar el parpadeo.
+const IDLE_GRACE: Duration = Duration::from_secs(5);
 
 /// Lo que el ciclo de reviews puede gastar COMO MUCHO, sumando todas las stories.
 ///
@@ -1280,18 +1279,24 @@ impl App {
     /// Va aparte para poder EJERCITARLA con un tmux que no contesta. Con la
     /// llamada dentro, la unica forma de probar la poda seria construir el
     /// estado a mano, que prueba el dibujado y no el camino que lo produce.
-    /// Decide el estado de un pane por su ACTIVIDAD, con la pantalla como
-    /// desempate. Ver la cabecera de `apply_refresh` para el porque.
-    // (marcador: la funcion de desempate pura vive fuera del impl, ver
-    // `tail_says_waiting`.)
+    /// Decide el estado de un pane. LA PANTALLA MANDA (`esc to interrupt` dice si
+    /// hay algo ejecutandose AHORA); la actividad solo cubre el arranque y una
+    /// gracia corta anti-parpadeo. Ver `IDLE_GRACE` y `tail_says_waiting`.
     ///
     /// `activity` es el `window_activity` de este refresco; `now` la hora actual.
     ///
-    /// El desempate por pantalla vive detras de un `#[cfg(not(test))]`: lee un pane
-    /// REAL con `tmux capture-pane`, que en un test hablaria con el tmux del
-    /// usuario. En test, un pane en silencio prolongado se declara `Waiting` sin
-    /// mirar pantalla —el umbral es lo que esos tests miden—, y el desempate se
-    /// prueba aparte sobre `tail_says_waiting`, que es puro.
+    /// El orden importa:
+    ///   1. la actividad AVANZO -> imprimio ahora mismo -> Working, sin leer
+    ///      pantalla (el caso normal, barato);
+    ///   2. callado pero dentro de la gracia CORTA -> Working, para no parpadear
+    ///      el frame justo despues de un envio, antes de que la barra repinte;
+    ///   3. si no, MANDA LA PANTALLA: sin `esc to interrupt` -> Waiting, ya, sin
+    ///      esperar mas tiempo.
+    ///
+    /// El paso 3 vive tras `#[cfg(not(test))]`: lee un pane REAL con `capture-pane`,
+    /// que en un test hablaria con el tmux del usuario. En test se declara
+    /// `Waiting` pasada la gracia sin mirar pantalla —el umbral es lo que esos
+    /// tests miden— y el desempate se prueba aparte sobre `tail_says_waiting`, puro.
     fn recalc_state(&self, id: &str, activity: u64, now: u64) -> State {
         // Imprimio desde la ultima vuelta: trabaja. Es el caso normal y no toca
         // pantalla. Un pane nuevo (sin entrada previa) no cuenta como "avanzo".
@@ -1300,17 +1305,19 @@ impl App {
                 return State::Working;
             }
         }
-        // Silencio corto: puede estar pensando. No se declara parado.
+        // Gracia corta anti-parpadeo: justo tras un envio la barra tarda un
+        // instante en pintar `esc to interrupt`, y sin este margen el pane
+        // parpadearia a Waiting ese frame.
         let quiet_for = now.saturating_sub(activity);
         if quiet_for < IDLE_GRACE.as_secs() {
             return State::Working;
         }
-        // Silencio largo: se desempata mirando la pantalla.
+        // Y AQUI MANDA LA PANTALLA, sin mas espera de tiempo.
         #[cfg(not(test))]
         {
             match crate::tmux::pane_tail(id) {
                 Some(tail) if tail_says_waiting(&tail) => State::Waiting,
-                // Sin poder leer, o sin el prompt de espera: lado seguro. No se
+                // Sin poder leer, o con proceso en curso: lado seguro. No se
                 // esconde trabajo por un desempate que no pudo confirmarse.
                 _ => State::Working,
             }
@@ -9787,6 +9794,44 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             State::Working,
             "una sesion que imprime esta trabajando aunque lleve rato callada antes \
              y diga lo que diga su titulo"
+        );
+    }
+
+    #[test]
+    fn a_session_idle_a_few_seconds_is_already_waiting() {
+        // EL CASO DE AB-2: la sesion TERMINO y espera respuesta, pero salia
+        // "working" porque llevaba callada menos de la gracia vieja (45 s). La
+        // pantalla ya decia que no habia nada en curso; el tiempo la retenia.
+        //
+        // Con la gracia corta la pantalla manda enseguida: una sesion callada solo
+        // un poco mas que la gracia ya se declara parada, sin esperar decenas de
+        // segundos. Este test ATA que la gracia es CORTA —si alguien la vuelve a
+        // subir a 45, aqui AB-2 seguiria saliendo working y el test lo caza—.
+        //
+        // 10 s: mas que la gracia (5) y muchisimo menos que la espera vieja. En
+        // test el desempate no lee pantalla, asi que pasada la gracia da Waiting.
+        assert!(
+            IDLE_GRACE.as_secs() <= 15,
+            "la gracia tiene que ser CORTA: la pantalla es el juez, no el reloj. \
+             Con {}s una sesion recien parada tardaria demasiado en verse waiting",
+            IDLE_GRACE.as_secs()
+        );
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        let hace_diez = crate::store::now().saturating_sub(10);
+        let pane = crate::tmux::Pane {
+            id: "%702".into(),
+            loc: "0:1.0".into(),
+            window: "AB-2".into(),
+            title: "✳ Claude Code".into(),
+            state: State::Working,
+            activity: hace_diez,
+        };
+        a.apply_refresh(vec![pane.clone()], Some(vec!["%702".into()]));
+        a.apply_refresh(vec![pane], Some(vec!["%702".into()]));
+        assert_eq!(
+            a.panes[0].state,
+            State::Waiting,
+            "a los 10s callada, con la barra en reposo, ya esta esperando"
         );
     }
 
