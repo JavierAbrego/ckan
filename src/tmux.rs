@@ -322,6 +322,16 @@ pub struct Pane {
     pub window: String,
     pub title: String,
     pub state: State,
+    /// Timestamp de la ULTIMA SALIDA del pane, tal cual lo da tmux
+    /// (`window_activity`, segundos epoch). Es la senal con la que `apply_refresh`
+    /// decide el estado: una sesion que trabaja imprime y este numero avanza; una
+    /// parada esperandote lo deja quieto.
+    ///
+    /// El estado NO se decide aqui —`list_claude_panes` no tiene memoria entre
+    /// refrescos— sino en `apply_refresh`, que compara este valor con el de la
+    /// vuelta anterior. Ver alli. El campo `state` de arriba nace como
+    /// `Working` provisional y se recalcula.
+    pub activity: u64,
 }
 
 fn tmux(args: &[&str]) -> Option<String> {
@@ -342,7 +352,10 @@ fn tmux(args: &[&str]) -> Option<String> {
 /// registro, que es permanente, y por eso tiene que distinguir "no hay" de "no
 /// lo se".
 pub fn list_claude_panes() -> Vec<Pane> {
-    let fmt = "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{window_name}\t#{pane_current_command}\t#{pane_title}";
+    // Se pide TAMBIEN `window_activity`: el timestamp de la ultima salida, que es
+    // la senal con la que `apply_refresh` decide el estado. Ver el campo `activity`
+    // de `Pane` y `state` de este mismo fichero.
+    let fmt = "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{window_name}\t#{pane_current_command}\t#{window_activity}\t#{pane_title}";
     let raw = match tmux(&["list-panes", "-a", "-F", fmt]) {
         Some(r) => r,
         None => return Vec::new(),
@@ -350,27 +363,28 @@ pub fn list_claude_panes() -> Vec<Pane> {
 
     let mut panes = Vec::new();
     for line in raw.lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 5 {
+        // `splitn(6)` y no `split`: el TITULO es el ultimo campo y puede llevar
+        // tabuladores dentro. Partir sin limite trocearia un titulo con un `\t`
+        // y descuadraria todo lo demas.
+        let f: Vec<&str> = line.splitn(6, '\t').collect();
+        if f.len() < 6 {
             continue;
         }
-        let (id, loc, window, _cmd, title) = (f[0], f[1], f[2], f[3], f[4]);
+        let (id, loc, window, _cmd, activity, title) = (f[0], f[1], f[2], f[3], f[4], f[5]);
         // Detectamos por la marca del titulo, no por el comando: asi funciona
         // tanto con `claude` directo como bajo un wrapper (claude-guard.sh, cg).
         if !looks_like_claude(title) {
             continue;
         }
 
-        let first = title.chars().next().unwrap_or(' ');
-        let state = if is_busy_mark(first) {
-            State::Working
-        } else if first == IDLE_MARK {
-            State::Waiting
-        } else {
-            // Titulo sin marca reconocible. Lo tratamos como que te espera:
-            // preferimos un falso "revisa esto" a esconder trabajo parado.
-            State::Waiting
-        };
+        // EL ESTADO NO SALE DEL TITULO. Claude Code paso a usar `✳` SIEMPRE —tanto
+        // trabajando como esperando— con una frase detras que no distingue el
+        // estado (MEDIDO: `✳ Claude Code` aparece mientras la sesion trabaja). La
+        // marca solo sirve ya para RECONOCER que es Claude (`looks_like_claude`),
+        // no para saber que hace. Nace `Working` y lo recalcula `apply_refresh`
+        // con `activity`; ver alli.
+        let state = State::Working;
+        let activity: u64 = activity.trim().parse().unwrap_or(0);
 
         // Quitamos la marca y el espacio para quedarnos con el nombre limpio.
         let clean = title
@@ -390,9 +404,25 @@ pub fn list_claude_panes() -> Vec<Pane> {
                 clean
             },
             state,
+            activity,
         });
     }
     panes
+}
+
+/// Lee las ultimas lineas visibles de un pane, para DESEMPATAR el estado cuando
+/// la actividad no basta.
+///
+/// La actividad decide el caso normal —si el pane imprime, trabaja—; el dudoso es
+/// una sesion que lleva un rato callada: puede estar PENSANDO (sigue trabajando,
+/// no imprime) o ESPERANDOTE. Ahi se mira la pantalla: la caja de entrada de
+/// Claude Code, cuando espera, dibuja su prompt. Es un desempate de mejor
+/// esfuerzo —si Claude Code cambia ese dibujo, se degrada a "trabajando", que es
+/// el lado seguro (no esconde trabajo)— y por eso NO es la senal principal.
+pub fn pane_tail(pane_id: &str) -> Option<String> {
+    // `-p` a stdout, `-t` el pane. Sin `-e` para no traer secuencias de color que
+    // ensuciarian la busqueda.
+    tmux(&["capture-pane", "-p", "-t", pane_id])
 }
 
 /// Salta el foco de tmux al pane indicado.

@@ -615,6 +615,11 @@ pub struct App {
     pub since: HashMap<String, u64>,
     /// pane_id -> estado en el ultimo refresco, para detectar transiciones.
     prev_state: HashMap<String, State>,
+    /// pane_id -> `window_activity` del ultimo refresco. Es la memoria que hace
+    /// util la senal de actividad: `apply_refresh` compara este valor con el nuevo
+    /// para saber si el pane imprimio algo desde la vuelta anterior —o sea, si
+    /// esta trabajando—. Ver `recalc_state`.
+    prev_activity: HashMap<String, u64>,
     /// Modo continuous: pane_id -> "armado" para reenviar. Se arma al activar
     /// el modo y cada vez que la sesion vuelve a trabajar; se desarma al enviar
     /// "continua". Asi no repetimos el envio mientras sigue parada por lo mismo:
@@ -876,6 +881,20 @@ const REVIEW_POLL: Duration = Duration::from_secs(60);
 /// eso son dos constantes y no una compartida.
 const ASK_AFTER: Duration = Duration::from_secs(60);
 
+/// Cuanto silencio (sin salida nueva) se le concede a un pane antes de mirar la
+/// pantalla para decidir si esta parado.
+///
+/// Es la GRACIA para el caso "esta pensando": Claude puede tardar en imprimir sin
+/// haber terminado —una respuesta larga, una herramienta lenta—, y declararla
+/// parada por un silencio de dos segundos la pintaria "waiting for you" en mitad
+/// del trabajo, que es justo el fallo que se arregla. Por debajo de este umbral,
+/// el silencio se lee como trabajo. Por encima, se desempata mirando el pane.
+///
+/// 45 s: mas que cualquier pausa normal entre lineas de salida, menos que el
+/// minuto del aviso (`ASK_AFTER`), asi que una sesion parada de verdad se ve
+/// como tal antes de que el aviso entre en juego.
+const IDLE_GRACE: Duration = Duration::from_secs(45);
+
 /// Lo que el ciclo de reviews puede gastar COMO MUCHO, sumando todas las stories.
 ///
 /// # Por que hace falta un tope del CICLO y no bastan los de cada paso
@@ -1096,6 +1115,7 @@ impl App {
             tmux_answered: false,
             since: HashMap::new(),
             prev_state: HashMap::new(),
+            prev_activity: HashMap::new(),
             cont_armed: HashMap::new(),
             ask_armed: HashMap::new(),
             col: Col::Todo,
@@ -1260,9 +1280,68 @@ impl App {
     /// Va aparte para poder EJERCITARLA con un tmux que no contesta. Con la
     /// llamada dentro, la unica forma de probar la poda seria construir el
     /// estado a mano, que prueba el dibujado y no el camino que lo produce.
-    fn apply_refresh(&mut self, panes: Vec<Pane>, live: Option<Vec<String>>) {
-        self.panes = panes;
+    /// Decide el estado de un pane por su ACTIVIDAD, con la pantalla como
+    /// desempate. Ver la cabecera de `apply_refresh` para el porque.
+    // (marcador: la funcion de desempate pura vive fuera del impl, ver
+    // `tail_says_waiting`.)
+    ///
+    /// `activity` es el `window_activity` de este refresco; `now` la hora actual.
+    ///
+    /// El desempate por pantalla vive detras de un `#[cfg(not(test))]`: lee un pane
+    /// REAL con `tmux capture-pane`, que en un test hablaria con el tmux del
+    /// usuario. En test, un pane en silencio prolongado se declara `Waiting` sin
+    /// mirar pantalla —el umbral es lo que esos tests miden—, y el desempate se
+    /// prueba aparte sobre `tail_says_waiting`, que es puro.
+    fn recalc_state(&self, id: &str, activity: u64, now: u64) -> State {
+        // Imprimio desde la ultima vuelta: trabaja. Es el caso normal y no toca
+        // pantalla. Un pane nuevo (sin entrada previa) no cuenta como "avanzo".
+        if let Some(&prev) = self.prev_activity.get(id) {
+            if activity > prev {
+                return State::Working;
+            }
+        }
+        // Silencio corto: puede estar pensando. No se declara parado.
+        let quiet_for = now.saturating_sub(activity);
+        if quiet_for < IDLE_GRACE.as_secs() {
+            return State::Working;
+        }
+        // Silencio largo: se desempata mirando la pantalla.
+        #[cfg(not(test))]
+        {
+            match crate::tmux::pane_tail(id) {
+                Some(tail) if tail_says_waiting(&tail) => State::Waiting,
+                // Sin poder leer, o sin el prompt de espera: lado seguro. No se
+                // esconde trabajo por un desempate que no pudo confirmarse.
+                _ => State::Working,
+            }
+        }
+        #[cfg(test)]
+        {
+            let _ = id;
+            State::Waiting
+        }
+    }
+
+    fn apply_refresh(&mut self, mut panes: Vec<Pane>, live: Option<Vec<String>>) {
+        // EL ESTADO SE DECIDE AQUI, por ACTIVIDAD, no por el titulo. Claude Code
+        // paso a usar `✳` para todo, asi que el titulo ya no dice si una sesion
+        // trabaja o espera (MEDIDO: `✳ Claude Code` sale mientras trabaja). Se mira
+        // en su lugar `window_activity` —el timestamp de la ultima salida—:
+        //
+        //   - avanzo desde el ultimo refresco  -> imprimio -> WORKING.
+        //   - quieto pero hace menos de `IDLE_GRACE` -> puede estar PENSANDO sin
+        //     imprimir -> WORKING (no se declara parada por un silencio corto).
+        //   - quieto >= `IDLE_GRACE` -> DESEMPATE por pantalla: si la caja de
+        //     entrada de Claude Code muestra su prompt de espera, WAITING; si no,
+        //     WORKING, que es el lado seguro —nunca esconde trabajo—.
+        //
+        // El desempate lee el pane (`pane_tail`) SOLO en el caso dudoso, no en cada
+        // refresco de cada pane: el caso normal lo zanja la actividad.
         let t = now();
+        for p in &mut panes {
+            p.state = self.recalc_state(&p.id, p.activity, t);
+        }
+        self.panes = panes;
         let mut seen = Vec::new();
 
         for p in &self.panes {
@@ -1274,10 +1353,14 @@ impl App {
                 }
             }
             self.prev_state.insert(p.id.clone(), p.state);
+            // La actividad de esta vuelta pasa a ser la "anterior" de la proxima.
+            // Se guarda DESPUES de `recalc_state`, que ya la leyo.
+            self.prev_activity.insert(p.id.clone(), p.activity);
         }
 
         self.since.retain(|k, _| seen.contains(k));
         self.prev_state.retain(|k, _| seen.contains(k));
+        self.prev_activity.retain(|k, _| seen.contains(k));
         self.cont_armed.retain(|k, _| seen.contains(k));
         // `ask_armed` SE PODA CONTRA LOS VIVOS, igual que la espera de respuesta y
         // AL REVES que `cont_armed`. La diferencia esta en lo que significa perder
@@ -6908,6 +6991,44 @@ fn mentions_key(text: &str, key: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(key))
 }
 
+/// Si la cola de pantalla de un pane muestra que Claude Code ESTA ESPERANDO tu
+/// input. Es el desempate del estado cuando la actividad no basta.
+///
+/// # Que se busca, y por que estas pistas
+///
+/// La barra inferior de Claude Code, EN REPOSO, ofrece atajos que solo tienen
+/// sentido cuando espera: `shift+tab to cycle` (el ciclo de modos de permiso) y
+/// `? for shortcuts`. MEDIDO en un pane parado de verdad: `⏵⏵ bypass permissions
+/// on (shift+tab to cycle)`. Trabajando, esa misma zona muestra el spinner y
+/// `esc to interrupt`, sin esos atajos.
+///
+/// Se buscan VARIAS pistas y no una: la barra cambia con el modo (plan, normal,
+/// bypass) y la version. Con dos anclas independientes, que Claude Code retoque
+/// una no rompe la deteccion entera.
+///
+/// # El sesgo, dicho
+///
+/// Devuelve `true` SOLO si reconoce el reposo. Ante la duda dice `false` —"no se
+/// que espere"— y el llamante lo trata como que trabaja: *nunca esconde trabajo
+/// por un desempate inseguro*. Es el mismo lado seguro que toda la deteccion.
+///
+/// Es acoplamiento a como Claude Code dibuja su pantalla, y eso es fragil a
+/// proposito acotado aqui: si el dibujo cambia, se degrada a "trabajando", no a un
+/// falso "waiting". Por eso la senal PRINCIPAL es la actividad, no esto.
+fn tail_says_waiting(tail: &str) -> bool {
+    const IDLE_HINTS: &[&str] = &["shift+tab to cycle", "? for shortcuts"];
+    // Solo el tramo final: la barra de estado vive abajo, y un texto de la
+    // conversacion que citara "shift+tab" no debe contar. 6 lineas cubren la caja
+    // de entrada y su barra con holgura.
+    let bottom: String = tail
+        .lines()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n");
+    IDLE_HINTS.iter().any(|h| bottom.contains(h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9309,6 +9430,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             window: "0".into(),
             title: "claude".into(),
             state: crate::tmux::State::Waiting,
+            activity: 0,
         }];
         a.store.set_blocked("%77001");
         // La seleccion se planta EN RM-9 con la misma funcion que usa
@@ -9424,6 +9546,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             window: "0".into(),
             title: "claude".into(),
             state: crate::tmux::State::Waiting,
+            activity: 0,
         }];
         a.col = Col::Waiting;
         a.store.set_blocked("%77001");
@@ -9529,6 +9652,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             window: "0".into(),
             title: "claude".into(),
             state: crate::tmux::State::Waiting,
+            activity: 0,
         }];
         a.live_panes = vec!["%335".into()];
         a.store.continuous.clear();
@@ -9574,6 +9698,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             window: "0".into(),
             title: "claude".into(),
             state: crate::tmux::State::Waiting,
+            activity: 0,
         }];
         a.live_panes = vec!["%336".into()];
         a.store.continuous.clear();
@@ -9622,14 +9747,141 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     // poblacion entra en un test*: un presupuesto de milisegundos haria que votara
     // la maquina, y bajo carga el rojo seria del entorno.
 
-    /// Un pane de Claude parado, con el estado que se le diga.
+    #[test]
+    fn a_session_that_prints_is_working_whatever_its_title_says() {
+        // EL DEFECTO DE VT-84: la sesion estaba IMPLEMENTANDO y ckan la pintaba
+        // "waiting for you", porque el titulo era `✳ Claude Code` —que Claude Code
+        // ahora usa tanto trabajando como esperando— y la deteccion vieja leia esa
+        // marca como reposo. Ahora el estado sale de la ACTIVIDAD, no del titulo.
+        //
+        // Se monta por el camino real (`apply_refresh`), con el titulo `✳` que
+        // enganaba, y una actividad que AVANZA entre dos refrescos: eso es imprimir,
+        // o sea trabajar.
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        // VIEJA a proposito: si la actividad estuviera dentro de la gracia, la
+        // rama del silencio corto la salvaria y el test no mediria el AVANCE. Con
+        // los dos timestamps mas alla de la gracia, lo unico que puede dar Working
+        // es que la actividad AVANZO entre refrescos —o sea, que imprimio—.
+        let old = crate::store::now().saturating_sub(IDLE_GRACE.as_secs() + 120);
+        let pane = |act: u64| crate::tmux::Pane {
+            id: "%700".into(),
+            loc: "0:1.0".into(),
+            window: "VT-84".into(),
+            title: "✳ Claude Code".into(), // el titulo que enganaba
+            state: State::Waiting,          // provisional, no decide
+            activity: act,
+        };
+        // Primer refresco: fija la actividad de partida (vieja).
+        a.apply_refresh(vec![pane(old)], Some(vec!["%700".into()]));
+        // Segundo: la actividad AVANZO (aunque siga siendo vieja) -> imprimio.
+        a.apply_refresh(vec![pane(old + 20)], Some(vec!["%700".into()]));
+
+        assert_eq!(
+            a.panes[0].state,
+            State::Working,
+            "una sesion que imprime esta trabajando aunque lleve rato callada antes \
+             y diga lo que diga su titulo"
+        );
+    }
+
+    #[test]
+    fn a_silent_session_past_the_grace_is_waiting() {
+        // LA OTRA MITAD: una sesion que lleva MAS de la gracia sin imprimir se
+        // declara parada. Sin esto, la deteccion nueva no distinguiria "trabaja" de
+        // "espera" —diria Working siempre— y el aviso del minuto no saltaria nunca.
+        //
+        // En test el desempate por pantalla no habla con tmux (`#[cfg(test)]`
+        // devuelve Waiting pasado el umbral), asi que aqui se mide el UMBRAL: una
+        // actividad vieja, sin avance, da Waiting.
+        let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
+        let vieja = crate::store::now().saturating_sub(IDLE_GRACE.as_secs() + 30);
+        let pane = crate::tmux::Pane {
+            id: "%701".into(),
+            loc: "0:1.0".into(),
+            window: "IK-9".into(),
+            title: "✳ Claude Code".into(),
+            state: State::Working, // provisional, no decide
+            activity: vieja,
+        };
+        a.apply_refresh(vec![pane.clone()], Some(vec!["%701".into()]));
+        // Segundo refresco con la MISMA actividad vieja: no avanzo, y pasa la
+        // gracia -> Waiting.
+        a.apply_refresh(vec![pane], Some(vec!["%701".into()]));
+        assert_eq!(
+            a.panes[0].state,
+            State::Waiting,
+            "una sesion callada mas alla de la gracia esta esperando"
+        );
+    }
+
+    #[test]
+    fn the_tail_desempata_by_the_idle_prompt() {
+        // EL DESEMPATE: la pantalla de un pane PARADO muestra los atajos que solo
+        // tienen sentido en reposo. MEDIDO en un pane real esperando:
+        //   `⏵⏵ bypass permissions on (shift+tab to cycle) · PR #5 · ...`
+        let esperando = "\
+❯ mergea la PR
+────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #5 · ← 1 agent
+                                          ? for shortcuts";
+        assert!(
+            tail_says_waiting(esperando),
+            "una pantalla con los atajos de reposo es una sesion esperando"
+        );
+
+        // TRABAJANDO: el spinner y `esc to interrupt`, sin esos atajos.
+        let trabajando = "\
+● Editando src/app.rs...
+  ⠹ Working (esc to interrupt · 12.3k tokens)";
+        assert!(
+            !tail_says_waiting(trabajando),
+            "una pantalla de trabajo NO lleva los atajos de reposo: {:?}",
+            trabajando
+        );
+
+        // ANTE LA DUDA, false: una pantalla que no reconoce se trata como trabajo,
+        // que es el lado seguro —nunca esconde trabajo por un desempate inseguro—.
+        assert!(
+            !tail_says_waiting("cualquier cosa que no sea la barra de Claude Code"),
+            "sin la senal de reposo, no se afirma que espera"
+        );
+
+        // Y SOLO EL TRAMO FINAL cuenta: un `shift+tab to cycle` citado ARRIBA en la
+        // conversacion no es la barra de estado y no debe contar como reposo.
+        let cita_arriba = format!(
+            "un mensaje que menciona shift+tab to cycle en la conversacion\n{}",
+            (0..10).map(|_| "linea de trabajo real\n").collect::<String>()
+        );
+        assert!(
+            !tail_says_waiting(&cita_arriba),
+            "una mencion lejos de la barra no cuenta: {:?}",
+            cita_arriba
+        );
+    }
+
+    /// Un pane de Claude, con el estado que se le diga EXPRESADO POR ACTIVIDAD.
+    ///
+    /// El estado ya no vive en el titulo ni en el campo `state` —lo recalcula
+    /// `recalc_state` por `window_activity`—, asi que el helper traduce la
+    /// intencion del test al canal real: `Working` = actividad RECIENTE (dentro de
+    /// la gracia), `Waiting` = actividad VIEJA (mas alla de la gracia, que en test
+    /// declara parado sin mirar pantalla). El campo `state` se rellena igual por
+    /// compatibilidad, pero no es lo que decide.
     fn a_pane(id: &str, loc: &str, state: State) -> crate::tmux::Pane {
+        let now = crate::store::now();
+        let activity = match state {
+            // Reciente: dentro de la gracia -> Working.
+            State::Working => now,
+            // Vieja: pasado el umbral -> Waiting (en test no se mira pantalla).
+            State::Waiting => now.saturating_sub(IDLE_GRACE.as_secs() + 10),
+        };
         crate::tmux::Pane {
             id: id.into(),
             loc: loc.into(),
             window: "0".into(),
             title: "✳ claude".into(),
             state,
+            activity,
         }
     }
 
@@ -11023,6 +11275,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             window: "0".into(),
             title: "claude".into(),
             state: crate::tmux::State::Waiting,
+            activity: 0,
         }];
         a.live_panes = vec!["%337".into()];
         a.store.prompts.clear();
@@ -11245,6 +11498,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 window: "RM-12".into(),
                 title: "RM-12 otra cosa".into(),
                 state: State::Working,
+                activity: 0,
             },
             Pane {
                 id: "%18".into(),
@@ -11252,6 +11506,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 window: "shell".into(),
                 title: "sin marca".into(),
                 state: State::Waiting,
+                activity: 0,
             },
         ];
         // Sin registro, la heuristica encuentra el pane por el nombre.
@@ -11293,6 +11548,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             window: "RM-9".into(),
             title: "RM-9 el reproductor".into(),
             state: State::Working,
+            activity: 0,
         }];
         // %17 vive; el %99 del registro no. Esto es lo que distingue el caso
         // huerfano de una sesion recien arrancada, y sin la lista poblada el
@@ -11375,6 +11631,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             window: "ckan".into(),
             title: "waiting for you".into(),
             state: State::Waiting,
+            activity: 0,
         }];
         a.live_panes = vec!["%260".into()];
         if let Source::Jira(j) = &mut a.source {
@@ -13130,6 +13387,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
                 window: "RM-9".into(),
                 title: "RM-9 ✳".into(),
                 state: crate::tmux::State::Waiting,
+                activity: 0,
             }];
 
             // 1. Primera senal: falla, y con el veredicto de SU variante.

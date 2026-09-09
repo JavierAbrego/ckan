@@ -5045,6 +5045,7 @@ mod tests {
                 window: "RM-9".into(),
                 title: "RM-9 ✳".into(),
                 state: State::Waiting,
+                activity: 0,
             }]
         } else {
             Vec::new()
