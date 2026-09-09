@@ -6994,39 +6994,45 @@ fn mentions_key(text: &str, key: &str) -> bool {
 /// Si la cola de pantalla de un pane muestra que Claude Code ESTA ESPERANDO tu
 /// input. Es el desempate del estado cuando la actividad no basta.
 ///
-/// # Que se busca, y por que estas pistas
+/// # La senal es `esc to interrupt`, y es INVERSA
 ///
-/// La barra inferior de Claude Code, EN REPOSO, ofrece atajos que solo tienen
-/// sentido cuando espera: `shift+tab to cycle` (el ciclo de modos de permiso) y
-/// `? for shortcuts`. MEDIDO en un pane parado de verdad: `⏵⏵ bypass permissions
-/// on (shift+tab to cycle)`. Trabajando, esa misma zona muestra el spinner y
-/// `esc to interrupt`, sin esos atajos.
+/// Se busca la marca de que TRABAJA y se niega, en vez de buscar la de reposo.
+/// El primer intento buscaba atajos de reposo (`shift+tab to cycle`,
+/// `? for shortcuts`) y fallo dos veces MEDIDO: una sesion PARADA con agentes en
+/// marcha mostraba `⏵⏵ bypass permissions on · ← 1 agent · ↓ to manage` SIN esos
+/// atajos —se veia trabajando cuando esperaba—, y una sesion TRABAJANDO mostraba
+/// `⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt` CON ellos. La pista
+/// de reposo aparecia trabajando y faltaba esperando: justo al reves.
 ///
-/// Se buscan VARIAS pistas y no una: la barra cambia con el modo (plan, normal,
-/// bypass) y la version. Con dos anclas independientes, que Claude Code retoque
-/// una no rompe la deteccion entera.
+/// `esc to interrupt` es fiable porque solo hay algo que interrumpir cuando hay
+/// un proceso EN CURSO. La barra lo pinta trabajando y lo quita al terminar,
+/// independientemente del modo (plan/auto/bypass), de los agentes y de la version
+/// —esos cambian el resto de la barra, no esto—.
 ///
 /// # El sesgo, dicho
 ///
-/// Devuelve `true` SOLO si reconoce el reposo. Ante la duda dice `false` —"no se
-/// que espere"— y el llamante lo trata como que trabaja: *nunca esconde trabajo
-/// por un desempate inseguro*. Es el mismo lado seguro que toda la deteccion.
+/// Espera = la barra NO dice `esc to interrupt`. Si no se puede leer la pantalla,
+/// el llamante NO llama a esto (se queda en "trabajando"), asi que aqui una cadena
+/// vacia da `true` —pantalla sin nada que interrumpir— solo cuando de verdad se
+/// leyo y no habia proceso. El lado seguro lo pone el llamante: sin lectura, no
+/// hay veredicto de reposo.
 ///
-/// Es acoplamiento a como Claude Code dibuja su pantalla, y eso es fragil a
-/// proposito acotado aqui: si el dibujo cambia, se degrada a "trabajando", no a un
-/// falso "waiting". Por eso la senal PRINCIPAL es la actividad, no esto.
+/// Es acoplamiento a como Claude Code dibuja su barra, acotado aqui a proposito:
+/// si cambia el texto `esc to interrupt`, la deteccion se degrada —una sesion
+/// trabajando se veria esperando pasada la gracia—, pero la senal PRINCIPAL sigue
+/// siendo la actividad, que no depende de esto.
 fn tail_says_waiting(tail: &str) -> bool {
-    const IDLE_HINTS: &[&str] = &["shift+tab to cycle", "? for shortcuts"];
-    // Solo el tramo final: la barra de estado vive abajo, y un texto de la
-    // conversacion que citara "shift+tab" no debe contar. 6 lineas cubren la caja
-    // de entrada y su barra con holgura.
+    // Solo el tramo final: la barra de estado vive abajo, y un `esc to interrupt`
+    // citado en la conversacion no es la barra. 6 lineas cubren la caja de entrada
+    // y su barra con holgura.
     let bottom: String = tail
         .lines()
         .rev()
         .take(6)
         .collect::<Vec<_>>()
         .join("\n");
-    IDLE_HINTS.iter().any(|h| bottom.contains(h))
+    // Trabaja si hay algo que interrumpir; si no, espera.
+    !bottom.contains("esc to interrupt")
 }
 
 #[cfg(test)]
@@ -9815,46 +9821,46 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
-    fn the_tail_desempata_by_the_idle_prompt() {
-        // EL DESEMPATE: la pantalla de un pane PARADO muestra los atajos que solo
-        // tienen sentido en reposo. MEDIDO en un pane real esperando:
-        //   `⏵⏵ bypass permissions on (shift+tab to cycle) · PR #5 · ...`
+    fn the_tail_desempata_by_esc_to_interrupt() {
+        // EL DESEMPATE, con los casos REALES que tumbaron el primer intento.
+        //
+        // ESPERANDO CON AGENTES EN MARCHA. MEDIDO en el pane de AB-2 parado: la
+        // barra NO lleva `esc to interrupt` ni los atajos de reposo —los agentes le
+        // cambian el texto—. El primer intento lo veia trabajando; ahora, al no
+        // haber nada que interrumpir, se ve esperando.
         let esperando = "\
-❯ mergea la PR
 ────────────────
-  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #5 · ← 1 agent
-                                          ? for shortcuts";
+❯ mergea la PR #5
+────────────────
+  ⏵⏵ bypass permissions on · PR #5 · 1 shell · ← 1 agent · ↓ to manage";
         assert!(
             tail_says_waiting(esperando),
-            "una pantalla con los atajos de reposo es una sesion esperando"
+            "sin `esc to interrupt` no hay proceso en curso: espera. {:?}",
+            esperando
         );
 
-        // TRABAJANDO: el spinner y `esc to interrupt`, sin esos atajos.
+        // TRABAJANDO. MEDIDO: la barra de una sesion en marcha SI lleva `esc to
+        // interrupt` —y ademas `shift+tab to cycle`, que es justo por lo que la
+        // pista de reposo del primer intento fallaba—.
         let trabajando = "\
-● Editando src/app.rs...
-  ⠹ Working (esc to interrupt · 12.3k tokens)";
+❯
+────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 1 agent";
         assert!(
             !tail_says_waiting(trabajando),
-            "una pantalla de trabajo NO lleva los atajos de reposo: {:?}",
+            "con `esc to interrupt` hay algo en curso: trabaja. {:?}",
             trabajando
         );
 
-        // ANTE LA DUDA, false: una pantalla que no reconoce se trata como trabajo,
-        // que es el lado seguro —nunca esconde trabajo por un desempate inseguro—.
-        assert!(
-            !tail_says_waiting("cualquier cosa que no sea la barra de Claude Code"),
-            "sin la senal de reposo, no se afirma que espera"
-        );
-
-        // Y SOLO EL TRAMO FINAL cuenta: un `shift+tab to cycle` citado ARRIBA en la
-        // conversacion no es la barra de estado y no debe contar como reposo.
+        // SOLO EL TRAMO FINAL: un `esc to interrupt` citado ARRIBA en la
+        // conversacion no es la barra y no debe contar como trabajo.
         let cita_arriba = format!(
-            "un mensaje que menciona shift+tab to cycle en la conversacion\n{}",
-            (0..10).map(|_| "linea de trabajo real\n").collect::<String>()
+            "un mensaje que menciona esc to interrupt en la conversacion\n{}",
+            (0..10).map(|_| "linea\n").collect::<String>()
         );
         assert!(
-            !tail_says_waiting(&cita_arriba),
-            "una mencion lejos de la barra no cuenta: {:?}",
+            tail_says_waiting(&cita_arriba),
+            "una mencion lejos de la barra no cuenta como proceso vivo: {:?}",
             cita_arriba
         );
     }
