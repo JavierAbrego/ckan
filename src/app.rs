@@ -1387,6 +1387,12 @@ impl App {
         if let Some(live) = &live {
             self.ask_armed.retain(|k, _| live.contains(k));
             self.store.awaiting_answer.retain(|p| live.contains(p));
+            // `finished` se poda igual: cuando el pane muere, su marca de
+            // "termino" ya no protege nada. Y si la story se re-arranca, el pane
+            // nuevo tiene otro id —no esta en la lista— y se le vuelve a atender,
+            // que es lo correcto: es trabajo nuevo. Sin podar, la lista creceria
+            // sin fin con cada sesion que pasa.
+            self.store.finished.retain(|p| live.contains(p));
         }
 
         // El modo continuous escribe en panes vivos, y se conduce en LAS DOS
@@ -1632,10 +1638,15 @@ impl App {
         // existe para publicar una frase EN UNA TARJETA, asi que sin tarjeta no
         // hay a quien avisar ni donde publicar. Derivar la poblacion de lo que se
         // quiere proteger es lo que evita que el filtro se mueva con otra cosa.
+        // Y NUNCA UNA QUE YA DIJO `done`. Una sesion terminada no tiene nada nuevo
+        // que documentar; volver a preguntarle es el bucle que el usuario vio —el
+        // mismo aviso una y otra vez sobre una story cerrada, publicara o no—. Es
+        // el equivalente para `done` de la guarda que `blocked` ya tiene abajo.
         let parados: Vec<(String, String, State)> = self
             .panes
             .iter()
             .filter(|p| self.story_of_pane(&p.id).is_some())
+            .filter(|p| !self.store.is_finished(&p.id))
             .map(|p| (p.id.clone(), p.loc.clone(), p.state))
             .collect();
         for (id, loc, state) in parados {
@@ -1866,6 +1877,14 @@ impl App {
                         self.store.clear_continuous(&id);
                         self.store.clear_blocked(&id);
                         self.cont_armed.remove(&id);
+                        // Y SE MARCA COMO TERMINADA, para no volver a preguntarle. La
+                        // sesion dijo `done`; no tiene nada nuevo que decir. Sin esto,
+                        // volvia a `Working` un instante, el aviso la rearmaba y al
+                        // cruzar el minuto le pedia lo mismo otra vez —el bucle que el
+                        // usuario vio—. Se marca AUNQUE la publicacion falle despues:
+                        // que no salga el PR es otra cosa, y no es motivo para seguir
+                        // azuzando a una sesion cerrada.
+                        self.store.set_finished(&id);
                         finished.push(Finished {
                             pane_id: id.clone(),
                             loc,
@@ -10481,14 +10500,24 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             );
         }
 
-        // SONDA DE CONTROL: cuando CONTESTA, el aviso vuelve a armarse. Sin esta
-        // mitad, un `ask_stalled_sessions` que no pidiera nunca mas pasaria el
-        // bucle de arriba — y una sesion que se bloquea DE VERDAD por segunda vez
-        // se quedaria muda, que es peor que repetirse.
+        // SONDA DE CONTROL: cuando la sesion CONTESTA CON UN BLOQUEO y luego se
+        // desbloquea (vuelve a trabajar), el aviso vuelve a armarse para el
+        // siguiente paron. Sin esta mitad, un `ask_stalled_sessions` que no pidiera
+        // nunca mas pasaria el bucle de arriba.
+        //
+        // La sonda es `blocked` y NO `done`: un `done` cierra la sesion —no se le
+        // vuelve a preguntar, es lo que el usuario pidio—, asi que no sirve para
+        // probar el REARME. Un bloqueo si: se atiende, la sesion vuelve a trabajar,
+        // y un paron nuevo merece pregunta nueva.
         crate::tmux::ensure_signal_dir(a.state());
-        std::fs::write(crate::tmux::signal_path(a.state(), "%19071"), "done\n")
-            .expect("la senal de prueba");
+        std::fs::write(
+            crate::tmux::signal_path(a.state(), "%19071"),
+            "blocked\nnecesito una decision\n",
+        )
+        .expect("la senal de prueba");
         a.drive_continuous();
+        // Vuelve a trabajar: `unblock_resumed_sessions` la saca de `blocked` y el
+        // aviso se rearma.
         a.apply_refresh(
             vec![a_pane("%19071", "0:1.0", State::Working)],
             Some(vec!["%19071".to_string()]),
@@ -10502,7 +10531,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         assert_eq!(
             a.ask_stalled_sessions().len(),
             1,
-            "quien contesta vuelve a la cola: un paron NUEVO si merece pregunta"
+            "quien se bloqueo y volvio a trabajar merece pregunta en un paron NUEVO"
         );
     }
 
@@ -10674,6 +10703,65 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     }
 
     #[test]
+    fn reading_a_done_marks_the_session_finished() {
+        // EL ENGANCHE, no solo la guarda: al LEER un `done`, la sesion queda
+        // marcada `finished`, que es lo que despues impide repreguntarle. Sin este
+        // test, el marcado podria borrarse y la guarda seguiria verde con su
+        // `set_finished` a mano — pero en produccion nadie marcaria nada.
+        //
+        // Se recorre el camino real: se escribe la senal y se conduce el bucle que
+        // la lee (`drive_continuous`).
+        let mut a = a_stalled_session("%19121", MUCHO_DESPUES);
+        assert!(
+            !a.store.is_finished("%19121"),
+            "sonda: no esta marcada antes de decir done"
+        );
+        crate::tmux::ensure_signal_dir(a.state());
+        std::fs::write(crate::tmux::signal_path(a.state(), "%19121"), "done\n")
+            .expect("la senal de prueba");
+        a.drive_continuous();
+        assert!(
+            a.store.is_finished("%19121"),
+            "leer un `done` tiene que marcar la sesion como terminada, para no \
+             volver a preguntarle"
+        );
+    }
+
+    #[test]
+    fn a_session_that_already_said_done_is_not_asked_again() {
+        // EL BUCLE DE IK-19: la sesion escribio `done`, ckan lo leyo, pero volvia a
+        // `Working` un instante y el aviso la rearmaba; al cruzar el minuto le pedia
+        // otra vez que documentara — el MISMO mensaje sobre una sesion cerrada,
+        // indefinidamente. Y no estaba en continuous, asi que no habia por que
+        // azuzarla en absoluto.
+        //
+        // Una sesion que dijo `done` no tiene nada nuevo que decir. Se calla, igual
+        // que una bloqueada. Que su publicacion fallara (arbol sucio, sin PR) es
+        // otra cosa: el usuario entra, ve que falta el PR y actua — pero ckan no
+        // sigue preguntando.
+        //
+        // El pane esta parado el DOBLE del umbral y armado: lo unico que lo salva
+        // del aviso es la marca de terminado.
+        let mut a = a_stalled_session("%19111", MUCHO_DESPUES);
+        a.store.set_finished("%19111");
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "una sesion que ya dijo `done` NO se vuelve a preguntar: termino, \
+             publicara o no"
+        );
+
+        // SONDA DE CONTROL: sin la marca de terminado, la MISMA sesion parada SI se
+        // pregunta. Sin esto, un `ask_stalled_sessions` que no pidiera nunca pasaria
+        // el assert de arriba por el motivo equivocado.
+        a.store.finished.retain(|p| p != "%19111");
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "sin la marca de terminado, la misma sesion parada SI recibe el aviso"
+        );
+    }
+
+    #[test]
     fn a_session_that_has_just_stopped_is_left_alone() {
         // LA MITAD DEL «NO», Y ES LA QUE HACE QUE LA OTRA SIGNIFIQUE ALGO: a 59
         // segundos NO se le pide nada. Sin esto, un test que solo mira el caso de
@@ -10753,11 +10841,18 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "sin respuesta no hay nada nuevo que preguntar: repetirlo es el bucle"
         );
 
-        // AHORA CONTESTA. `drive_continuous` lee la senal y la saca de la cola de
-        // espera, que es lo unico que vuelve a armar el aviso.
+        // AHORA CONTESTA CON UN BLOQUEO. `drive_continuous` lee la senal y la saca
+        // de la cola de espera; al volver a trabajar, el aviso se rearma.
+        //
+        // Se usa `blocked` y NO `done` a proposito: un `done` CIERRA la sesion —no
+        // se le vuelve a preguntar—, asi que no sirve para probar el rearme. Un
+        // bloqueo si vuelve a la cola cuando la sesion retoma.
         crate::tmux::ensure_signal_dir(a.state());
-        std::fs::write(crate::tmux::signal_path(a.state(), "%19003"), "done\n")
-            .expect("la senal de prueba");
+        std::fs::write(
+            crate::tmux::signal_path(a.state(), "%19003"),
+            "blocked\nnecesito una decision\n",
+        )
+        .expect("la senal de prueba");
         a.drive_continuous();
         a.apply_refresh(
             vec![a_pane("%19003", "0:1.0", State::Working)],

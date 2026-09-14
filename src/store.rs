@@ -200,6 +200,26 @@ pub struct Store {
     /// sesion escribe cuando termina, no cuando ckan esta mirando.
     #[serde(default)]
     pub awaiting_answer: Vec<String>,
+    /// Panes cuya sesion YA DIJO `done`. Se guardan para NO volver a preguntarles.
+    ///
+    /// Una sesion que termino no tiene nada nuevo que decir: pedirle otra vez que
+    /// documente que espera es el bucle que el usuario vio —el mismo aviso una y
+    /// otra vez sobre una sesion cerrada—. Es el equivalente para `done` de lo que
+    /// `blocked` ya hacia: una vez contestada, calla.
+    ///
+    /// Va por PANE_ID y no por story: es lo que el aviso maneja, y lo que
+    /// identifica a ESTA sesion. Si el pane muere y se abre otro para la misma
+    /// story (un re-arranque), el id nuevo no esta en la lista y se le vuelve a
+    /// atender —que es lo correcto: es trabajo nuevo—.
+    ///
+    /// Se persiste por lo mismo que las otras marcas: un reinicio no puede hacer
+    /// que ckan olvide que una sesion ya termino y se ponga a azuzarla.
+    ///
+    /// Que la publicacion de ese `done` saliera bien o mal es OTRA cosa: aunque
+    /// falle el push o el PR, la sesion dijo que termino y no hay que seguir
+    /// preguntandole. El usuario entra, ve que falta el PR y actua.
+    #[serde(default)]
+    pub finished: Vec<String>,
     /// Stories ya PUBLICADAS: hay Pull Request abierto, y por donde preguntar por
     /// sus reviews.
     ///
@@ -783,6 +803,7 @@ impl Default for Store {
             last_block_reason: HashMap::new(),
             last_working_note: HashMap::new(),
             awaiting_answer: Vec::new(),
+            finished: Vec::new(),
         }
     }
 }
@@ -1087,6 +1108,18 @@ impl Store {
     /// Retira el aviso de bloqueo (ya lo atendiste).
     pub fn clear_blocked(&mut self, pane_id: &str) {
         self.blocked.retain(|p| p != pane_id);
+    }
+
+    /// Si la sesion de este pane YA DIJO `done`.
+    pub fn is_finished(&self, pane_id: &str) -> bool {
+        self.finished.iter().any(|p| p == pane_id)
+    }
+
+    /// Marca que la sesion de este pane termino, para no volver a preguntarle.
+    pub fn set_finished(&mut self, pane_id: &str) {
+        if !self.is_finished(pane_id) {
+            self.finished.push(pane_id.to_string());
+        }
     }
 
     /// Si la story ya tiene Pull Request abierto.
