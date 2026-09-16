@@ -388,6 +388,14 @@ fn run<B: Backend>(
             last = Instant::now();
         }
 
+        // Mismo patron que el merge: se pinta el `publishing …` ya puesto y se
+        // ejecuta el push + PR, que bloquea por red.
+        if let Some(p) = app.publish_pending.take() {
+            term.draw(|f| ui::draw(f, &app))?;
+            app.run_publish(p);
+            last = Instant::now();
+        }
+
         if last.elapsed() >= REFRESH {
             app.refresh();
             last = Instant::now();
@@ -612,6 +620,14 @@ pub(crate) fn on_key(app: &mut App, k: KeyEvent) {
             }
         },
 
+        Mode::PublishConfirm(p) => match k.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.confirm_publish(p),
+            _ => {
+                app.mode = Mode::Board;
+                app.status = "publish cancelled — nothing was pushed".into();
+            }
+        },
+
         // La ayuda HACE SCROLL, y sus teclas son `j`/`k`: las MISMAS que mueven
         // el cursor en el tablero, asi que no hay nada nuevo que aprender. No se
         // añaden mas de las necesarias — ni `g`/`G`, ni PageUp/PageDown— porque el
@@ -755,18 +771,24 @@ fn on_jira_board_key(app: &mut App, k: KeyEvent) {
         // CON CONFIRMACION, y ademas con una NEGATIVA que la confirmacion no puede
         // levantar: si hay trabajo sin commitear dentro, no se borra aunque el
         // usuario diga que si. Aqui solo se PREPARA; nada se borra hasta confirmar.
-        // `p` de PREPARE, y ESTABA LIBRE: las ocupadas son
-        // `? J K R Y c d e h j k l m n q r s w y`. NO es `d` de *deploy*: `d` esta
-        // ocupada (borrar prompt en el tablero de tmux) y ademas *deploy* seria un
-        // nombre que MIENTE — esta tecla no despliega nada, prepara y se aparta.
-        // `p` esta lejos de `w`, la unica destructiva, y es minuscula como el resto
-        // de acciones sobre la story seleccionada.
+        // `d` de DEPLOY (preparar el despliegue). Antes era `p`, que se libero para
+        // `publish`: publicar una story lista es la accion frecuente del ciclo y se
+        // gano la inicial. `d` es libre en el tablero de Jira —solo borra prompt en
+        // el de tmux, otro despachador— y ahora dice lo que la tecla prepara: el
+        // deploy. Sigue lejos de `w`, la unica destructiva.
         //
         // CON CONFIRMACION, como `s`, `m` y `w`: no porque sea irreversible —no lo
         // es— sino porque lo que deja abierto es un despliegue listo para lanzar
         // sobre un Jenkins compartido. Aqui solo se PREPARA; nada se escribe ni se
         // abre hasta confirmar, y NADA se despliega ni siquiera despues.
-        KeyCode::Char('p') => app.prepare_selected(),
+        KeyCode::Char('d') => app.prepare_selected(),
+        // `p` de PUBLISH: empuja la rama y abre el Pull Request de una story que
+        // termino. Se libero de `prepare` (ahora `d`) porque publicar es la accion
+        // frecuente del ciclo y se gano la inicial. Existe para no depender de que
+        // la sesion escriba el `done`: a veces termina y no lo hace, y la story se
+        // quedaba sin PR. Comprueba el estado al pulsar y CON CONFIRMACION, como el
+        // merge: abre un PR hacia fuera.
+        KeyCode::Char('p') => app.publish_selected(),
         // `v` de VERIFY, y ESTABA LIBRE: las ocupadas son
         // `? J K R Y c d e h j k l m n p q r s w y`. NO es `t` de *test*: lo que
         // esta tecla hace no es testear, y *un nombre que miente es el defecto que

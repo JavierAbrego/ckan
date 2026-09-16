@@ -1,6 +1,8 @@
 //! Dibujado del tablero.
 
-use crate::app::{App, Cleanup, Col, Merge, Mode, Prepare, ProdCheck, Source, Start, StoryPane};
+use crate::app::{
+    App, Cleanup, Col, Merge, Mode, Prepare, ProdCheck, Publish, Source, Start, StoryPane,
+};
 use crate::store::{fmt_dur, now, N_LANES};
 use crate::tmux::State;
 use ratatui::prelude::*;
@@ -434,6 +436,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::SendConfirm { targets, sel, .. } => draw_send(f, area, targets, *sel),
         Mode::StartConfirm(s) => draw_start_confirm(f, area, s),
         Mode::MergeConfirm(m) => draw_merge_confirm(f, area, m),
+        Mode::PublishConfirm(p) => draw_publish_confirm(f, area, p),
         Mode::CleanupConfirm(c) => draw_cleanup_confirm(f, area, c),
         Mode::PrepareConfirm(p) => draw_prepare_confirm(f, area, p),
         Mode::ProdCheckConfirm(c) => draw_prod_check_confirm(f, area, c),
@@ -1602,7 +1605,7 @@ const TMUX_BOARD_KEYS: &str = concat!(
 /// orden en que el usuario los necesita.
 const JIRA_BOARD_KEYS: &str = concat!(
     "[?] help  [q]uit  ",
-    "[←→↑↓] nav  [s]tart  [m]erge  [c]ont  [r]eload  [p]repare  [v]erify  [w]orktree"
+    "[←→↑↓] nav  [s]tart  [p]ublish  [m]erge  [c]ont  [r]eload  [d]eploy  [v]erify  [w]orktree"
 );
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
@@ -1629,6 +1632,9 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         // y no un literal igual escrito aparte: con dos literales, cambiar la tecla
         // en un sitio dejaba al otro anunciando la vieja.
         (Mode::MergeConfirm(_), _) => MERGE_CONFIRM_KEYS,
+        // La confirmacion de PUBLICAR, con su propia constante por lo mismo que las
+        // demas: la que pinta el cuadro y la que anuncia la barra son UNA.
+        (Mode::PublishConfirm(_), _) => PUBLISH_CONFIRM_KEYS,
         // LA CONFIRMACION DE LA LIMPIEZA TIENE SU PROPIA LINEA, por lo mismo que
         // la del merge: con el `[esc] cancel` generico, la barra escondia la unica
         // tecla que importa aqui. Y es LA MISMA CONSTANTE que pinta el cuadro.
@@ -1678,8 +1684,9 @@ const JIRA_HELP: &str = "\
    ↑  ↓        move up/down within the card column
    Enter       jump to the session working on it
    s           start the selected story
+   p           publish it: push branch, open PR (asks first)
    m           merge its pull request (asks first)
-   p           prepare its deployment once merged (asks first)
+   d           prepare its deployment once merged (asks first)
    v           check it in production, read only (asks first)
    w           remove its worktree once merged (asks first)
    c           keep its session going (continuous mode)
@@ -2897,6 +2904,68 @@ const MERGE_UNREVIEWED: &str = "NOT APPROVED — nobody has reviewed this pull r
 /// cuadro: ver el brazo `MergeConfirm` de `on_key`. La tecla que se nombra tiene
 /// que existir, y ademas tiene que ser LA QUE CONFIRMA.
 pub(crate) const MERGE_CONFIRM_KEYS: &str = "[y] merge · any other key cancels";
+
+/// Alto del cuadro de publicar. Poblacion FIJA (story, rama, worktree, cierre),
+/// asi que constante; sobra a 80x24.
+const PUBLISH_CONFIRM_HEIGHT: u16 = 45;
+
+/// Teclas del cuadro de publicar. La que confirma es `y`, NO la `p` que abrio el
+/// cuadro —una confirmacion que se acepta con su propia tecla no confirma nada—.
+pub(crate) const PUBLISH_CONFIRM_KEYS: &str = "[y] publish · any other key cancels";
+
+/// La frase de cierre del cuadro de publicar.
+const PUBLISH_CLOSING: &str = "This pushes the branch and opens a pull request.";
+
+/// Confirmacion de PUBLICAR una story (push + Pull Request).
+///
+/// AMARILLO y no rojo: publicar no destruye nada —empuja una rama y abre un PR, y
+/// las dos cosas se rehacen—. Misma familia que `prepare`. Lo que se confirma es
+/// que va HACIA FUERA (a GitHub), no que sea irreversible.
+fn draw_publish_confirm(f: &mut Frame, area: Rect, p: &Publish) {
+    let a = centered(area, 78, PUBLISH_CONFIRM_HEIGHT);
+    f.render_widget(Clear, a);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(Span::styled(
+            format!(" Publish {}? ", p.story_key),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            format!(" {} ", PUBLISH_CONFIRM_KEYS),
+            Style::default().fg(DIM),
+        ));
+    let inner = block.inner(a);
+    f.render_widget(block, a);
+
+    let label =
+        |t: &str| Span::styled(format!("{:<w$}", t, w = CONFIRM_LABEL), Style::default().fg(FAINT));
+    let budget = confirm_value_for(inner.width);
+    let value = |t: String| Span::styled(clip_value(&t, budget), Style::default().fg(TEXT));
+    let full = inner.width as usize;
+
+    let lines = vec![
+        Line::from(vec![
+            label("story"),
+            value(format!("{}  {}", p.story_key, p.summary)),
+        ]),
+        Line::from(vec![label("branch"), value(p.branch.clone())]),
+        Line::from(vec![
+            label("worktree"),
+            value(p.worktree_path.display().to_string()),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            clip_value(PUBLISH_CLOSING, full),
+            Style::default().fg(Color::Yellow),
+        )),
+    ];
+
+    f.render_widget(Paragraph::new(lines), inner);
+}
 
 /// Confirmacion del MERGE de un Pull Request.
 ///
@@ -7070,7 +7139,7 @@ mod tests {
         // relaciona barra y codigo, pero pasaria con una barra VACIA: esto ata que
         // el repertorio no se ha encogido al reordenarlo.
         for (name, constant, must) in [
-            ("jira", JIRA_BOARD_KEYS, &['?', 'q', 's', 'm', 'c', 'r', 'w'][..]),
+            ("jira", JIRA_BOARD_KEYS, &['?', 'q', 's', 'p', 'm', 'c', 'r', 'd', 'w'][..]),
             ("tmux", TMUX_BOARD_KEYS, &['?', 'q', 's', 'c', 'n', 'e', 'd', 'y', 'R', 'r'][..]),
         ] {
             let named = announced_keys(constant);
@@ -7813,7 +7882,11 @@ mod tests {
     /// pero NO los cierra todos: la misma mutacion de `[s] send` dejaba tambien
     /// `[c]ont` como ultima. Quien cubre el resto es `KEY_COLUMNS` — **estas tres
     /// medidas se necesitan las tres**, y ninguna sobra.
-    const LAST_KEY_DRAWN: [(&str, &str); 2] = [("jira", "[r]eload"), ("tmux", "[c]ont")];
+    // `[c]ont` en jira: al entrar `[p]ublish` delante, la barra empuja y `[r]eload`
+    // ya no cabe entero a 80 columnas —se descarta por el final, con la ayuda como
+    // red, que es la politica de T14b—. `[d]eploy`, `[v]erify` y `[w]orktree` viven
+    // en la ayuda por lo mismo.
+    const LAST_KEY_DRAWN: [(&str, &str); 2] = [("jira", "[c]ont"), ("tmux", "[c]ont")];
 
     /// LAS COLUMNAS QUE MIDE CADA CONSTANTE DE TECLAS, fijadas al valor medido.
     ///
@@ -7826,7 +7899,7 @@ mod tests {
     ///
     /// El numero de Jira (97 contra las 69 que deja `ready`) es el defecto abierto
     /// escrito con todas las letras: **28 columnas que no se dibujan**.
-    const KEY_COLUMNS: [(&str, usize); 2] = [("jira", 97), ("tmux", 141)];
+    const KEY_COLUMNS: [(&str, usize); 2] = [("jira", 107), ("tmux", 141)];
 
     /// Las teclas de la barra que la PANTALLA dibuja ENTERAS, con su etiqueta. Se
     /// cuenta sobre el texto dibujado y no sobre la constante: *un texto que no se

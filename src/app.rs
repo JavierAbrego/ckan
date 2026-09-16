@@ -225,6 +225,18 @@ pub enum Mode {
     /// primera escritura irreversible del proyecto: si la seleccion cambiara entre
     /// la pregunta y la `m` de confirmar, el merge caeria sobre OTRA story.
     MergeConfirm(Merge),
+    /// Confirmacion antes de PUBLICAR una story (push de la rama + abrir el Pull
+    /// Request). Lleva los datos ya resueltos por el mismo motivo que los demas: un
+    /// refresco entre la pregunta y la respuesta puede mover la seleccion.
+    ///
+    /// Existe porque publicar dependia de que la sesion escribiera el fichero
+    /// `done`, y a veces NO lo hace —dice "listo para que ckan empuje" en su chat y
+    /// se queda ahi—. MEDIDO: IK-20 termino, arbol limpio, 4 commits, y sin `done`
+    /// ckan la veia "waiting for you" para siempre. Esta tecla deja publicar
+    /// mirando el estado real (arbol limpio + commits sin pushear) en vez de
+    /// esperar una senal que quiza no llega. Publicar abre un PR hacia fuera, asi
+    /// que se confirma, como el merge.
+    PublishConfirm(Publish),
     /// Confirmacion antes de BORRAR el worktree y su rama local. Lleva los datos
     /// ya resueltos por el mismo motivo que los otros dos: un borrado es
     /// irreversible, y si la seleccion cambiara entre la pregunta y la respuesta
@@ -304,6 +316,18 @@ impl Cleanup {
 /// `pr_url` es `Option` porque *no consta* NO es *vacia*: sobre los boards escritos
 /// antes de que `PublishedPr` ganara el campo no hay url en ningun sitio, y el
 /// prompt lo DICE en vez de omitirlo. Ver `store::PublishedPr::url`.
+pub struct Publish {
+    pub story_key: String,
+    /// El summary, para que la confirmacion diga de QUE story se publica.
+    pub summary: String,
+    /// El worktree desde el que se empuja y se abre el PR. Resuelto ya —de la
+    /// asignacion o derivado de la clave— para que lo que se acepta sea lo que se
+    /// ejecuta.
+    pub worktree_path: PathBuf,
+    /// La rama que se publica.
+    pub branch: String,
+}
+
 pub struct Prepare {
     pub story_key: String,
     /// El summary, para que la confirmacion diga de QUE story se habla.
@@ -695,6 +719,10 @@ pub struct App {
     /// pintar el aviso, para que el usuario vea `merging RM-9…` en vez de una
     /// interfaz congelada justo despues de aceptar.
     pub merge_pending: Option<Merge>,
+    /// Publicacion confirmada, a la espera de ejecutarse. Mismo patron que
+    /// `merge_pending` y por lo mismo: `run_publish` habla por red (push + PR) y
+    /// bloquea segundos, asi que se pinta el aviso ANTES de ejecutar.
+    pub publish_pending: Option<Publish>,
     /// Cuantas lineas lleva desplazada la ayuda.
     ///
     /// # POR QUE ESTO EXISTE
@@ -1127,6 +1155,7 @@ impl App {
             jira_reload_pending: false,
             start_pending: None,
             merge_pending: None,
+            publish_pending: None,
             help_scroll: 0,
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
@@ -5013,6 +5042,132 @@ impl App {
     /// Ninguna se salta en silencio: cada una dice QUE PASA. La url SI puede faltar
     /// y eso NO es una puerta —es el estado real de todos los boards escritos antes
     /// de que se guardara—, asi que el prompt se escribe igual y dice que no consta.
+    /// Publica la story seleccionada: comprueba en el ACTO que esta lista (arbol
+    /// limpio + commits sin pushear) y, si lo esta, abre el cuadro de confirmar.
+    ///
+    /// Existe para no depender de que la sesion escriba el fichero `done`. A veces
+    /// termina y NO lo escribe —lo dice en su chat— y la story se quedaba sin PR,
+    /// vista como "waiting for you" para siempre (MEDIDO: IK-20). Aqui el usuario
+    /// pulsa `p`, ckan mira el disco y publica lo que de verdad hay.
+    ///
+    /// El git corre SOLO al pulsar la tecla, no en cada refresco: comprobar el
+    /// estado de cada story cada 2 s seria varios procesos por story en el bucle.
+    /// Por eso no hay marca continua —se prueba `p` y responde al instante—.
+    pub fn publish_selected(&mut self) {
+        let Source::Jira(j) = &self.source else {
+            self.status = "publishing needs the Jira board — run ckan --jira".into();
+            return;
+        };
+        let Some((lane, i)) = self.selected() else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let Some(story) = j.board.stories(lane, self.col).get(i) else {
+            self.status = "no story selected".into();
+            return;
+        };
+        let key = story.key.clone();
+        let summary = story.summary.clone();
+
+        // Ya publicada: no hay nada que empujar. Se dice, para que no parezca que
+        // la tecla no hizo nada.
+        if self.store.is_published(&key) {
+            self.status = format!("{} · already published · nothing to do", key);
+            return;
+        }
+
+        // El worktree y la rama: de la asignacion, o derivados de la clave si ya
+        // no consta —mismo criterio que `adopt_open_pr`—.
+        let (worktree, branch) = match j.assignments.for_story(&key) {
+            Some(a) => (PathBuf::from(&a.worktree_path), a.branch.clone()),
+            None => {
+                let repo = j
+                    .board
+                    .lanes
+                    .get(lane)
+                    .and_then(|l| j.repos.get(&l.key));
+                let Some(repo) = repo else {
+                    self.status = format!("{} · no repo mapped · cannot publish", key);
+                    return;
+                };
+                let slug = crate::worktree::slug_for_key(&key);
+                let path = crate::worktree::path_for_slug(repo, &slug);
+                if !path.is_dir() {
+                    self.status = format!("{} · no worktree found · nothing to publish", key);
+                    return;
+                }
+                (path, crate::worktree::branch_for_slug(&slug))
+            }
+        };
+
+        // AQUI MIRA EL DISCO, y solo aqui: el arbol tiene que estar LIMPIO (un push
+        // con cambios sin commitear subiria una rama a la que le falta trabajo) y
+        // tiene que haber algo QUE PUBLICAR (commits sin pushear). Cada `else` dice
+        // su causa, que es lo accionable.
+        match crate::worktree::is_clean(&worktree) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.status = format!("{} · uncommitted changes · commit them first", key);
+                return;
+            }
+            Err(_) => {
+                self.status = format!("{} · cannot read the worktree · nothing published", key);
+                return;
+            }
+        }
+        // `has_unpushed` da `None` si no se pudo saber: ahi NO se bloquea —publicar
+        // es idempotente y el peor caso es un push sin nada nuevo—, solo se frena
+        // el caso claro de "no hay nada".
+        if crate::worktree::has_unpushed(&worktree, &branch) == Some(false) {
+            self.status = format!("{} · nothing to publish · branch already pushed", key);
+            return;
+        }
+
+        self.mode = Mode::PublishConfirm(Publish {
+            story_key: key,
+            summary,
+            worktree_path: worktree,
+            branch,
+        });
+    }
+
+    /// Acepta la publicacion, pero NO la ejecuta aqui: la deja pedida y pinta el
+    /// aviso. Mismo motivo que `confirm_merge` — publicar bloquea segundos por red,
+    /// y sin pintar antes la interfaz parece colgada. `run_publish` la ejecuta.
+    pub fn confirm_publish(&mut self, p: Publish) {
+        self.mode = Mode::Board;
+        self.status = format!("publishing {}…", p.story_key);
+        self.publish_pending = Some(p);
+    }
+
+    /// Ejecuta la publicacion ya confirmada: push + Pull Request, y marca la story.
+    pub fn run_publish(&mut self, p: Publish) {
+        self.mode = Mode::Board;
+        let key = p.story_key.clone();
+        let Source::Jira(j) = &self.source else {
+            return;
+        };
+        let summary = self.story_summary(&key);
+        let story = orchestrator::PublishRef {
+            key: &key,
+            summary: &summary,
+            worktree_path: &p.worktree_path,
+            branch: &p.branch,
+        };
+        let out = orchestrator::publish_story(&j.client, &j.gh, &story);
+        self.status = done_summary(&key, &out);
+        if let Ok(pr) = &out {
+            self.land_card(&key, pr.moved_to.as_deref(), true);
+            self.store.set_published(
+                &key,
+                &p.worktree_path.to_string_lossy(),
+                &p.branch,
+                Some(&pr.url),
+            );
+        }
+        self.persist();
+    }
+
     pub fn prepare_selected(&mut self) {
         let Source::Jira(j) = &self.source else {
             // La tecla no esta atada en el tablero de tmux; esto es la segunda
@@ -22559,7 +22714,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// La secuencia COMPLETA que teclea el usuario: `v` abre la confirmacion e `y`
     /// la acepta. LAS DOS por `crate::on_key`, el despachador de verdad.
     ///
-    /// Mismo patron que `press_p`, y por el mismo motivo: un test que llama a
+    /// Mismo patron que `press_d`, y por el mismo motivo: un test que llama a
     /// `confirm_prod_check` a mano deja el MAPEO sin atar, y entonces la tecla
     /// puede no existir con la suite en verde. *Si el usuario pulsa una tecla, el
     /// test pulsa la tecla.*
@@ -22648,13 +22803,67 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// puede no existir con la suite en verde.
     ///
     /// Devuelve si la confirmacion llego a abrirse.
-    fn press_p(a: &mut App) -> bool {
-        send_key(a, 'p');
+    fn press_d(a: &mut App) -> bool {
+        send_key(a, 'd');
         if !matches!(a.mode, Mode::PrepareConfirm(_)) {
             return false;
         }
         send_key(a, 'y');
         true
+    }
+
+    #[test]
+    fn pressing_p_publishes_a_finished_story_without_a_done_signal() {
+        // EL CASO DE IK-20: la sesion termino (arbol limpio, commits sin pushear)
+        // pero NUNCA escribio el `done`, asi que ckan no publicaba. Ahora `p` mira
+        // el disco y ofrece publicar lo que de verdad hay, sin esperar la senal.
+        //
+        // El repo del fixture esta en `feat/rm-9`, arbol limpio, con un commit
+        // propio sin pushear: exactamente "listo para publicar". Se asigna como
+        // worktree de RM-9.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-publish") else {
+            return;
+        };
+        // El cuadro se abre sin tocar la red —`publish_selected` solo mira el
+        // disco—, asi que un `gh` inusable basta: la publicacion real (push + PR)
+        // se dispara al confirmar, y eso lo cubren los tests del camino `done`.
+        let mut a = jira_app("In Progress");
+        if let Source::Jira(j) = &mut a.source {
+            j.repos.insert("RM".to_string(), repo.to_path_buf());
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%700".into(),
+                worktree_path: repo.to_string_lossy().into_owned(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        a.store.published.clear();
+        a.select_story("RM-9");
+
+        // Pulsar `p` abre el cuadro de confirmar publicar: la story esta lista.
+        send_key(&mut a, 'p');
+        match &a.mode {
+            Mode::PublishConfirm(p) => {
+                assert_eq!(p.branch, "feat/rm-9", "la rama sale del registro");
+            }
+            _ => panic!(
+                "una story terminada y limpia tiene que ofrecer publicar: {}",
+                a.status
+            ),
+        }
+
+        // SONDA DE CONTROL: una story YA PUBLICADA no ofrece nada.
+        a.mode = Mode::Board;
+        a.store
+            .set_published("RM-9", &repo.to_string_lossy(), "feat/rm-9", None);
+        send_key(&mut a, 'p');
+        assert!(
+            !matches!(a.mode, Mode::PublishConfirm(_)),
+            "una story ya publicada no se vuelve a ofrecer: {}",
+            a.status
+        );
+        assert!(a.status.contains("already published"), "{}", a.status);
     }
 
     #[test]
@@ -22697,7 +22906,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
         // EL USUARIO PULSA `p`. Y LEE LA RUTA EN LA PANTALLA, a 80x24, ANTES de
         // aceptar: es el dato que la decision 8 pone en el cuadro.
-        send_key(&mut a, 'p');
+        send_key(&mut a, 'd');
         assert!(
             matches!(a.mode, Mode::PrepareConfirm(_)),
             "`p` tiene que abrir la confirmacion: {}",
@@ -22861,7 +23070,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
         a.deploy_skill = Some(bin.clone());
         let before = panes_in(&srv);
-        assert!(press_p(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
+        assert!(press_d(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
 
         let after = std::fs::read_to_string(&log).unwrap_or_default();
         let panes = panes_in(&srv);
@@ -22934,7 +23143,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
 
         // EL USUARIO PULSA `p` Y ACEPTA CON `y`, las dos por el despachador real.
-        assert!(press_p(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
+        assert!(press_d(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
         let bar = crate::ui::drawn_bar(&a, 80, 24);
         let status = a.status.clone();
         drop(srv);
@@ -23039,11 +23248,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let prompt = a.state().deploy_prompt("RM-9");
         let before = panes_in(&srv);
 
-        assert!(press_p(&mut a), "la primera `p`: {}", a.status);
+        assert!(press_d(&mut a), "la primera `p`: {}", a.status);
         let after_one = panes_in(&srv);
         let first = std::fs::read_to_string(&prompt).unwrap_or_default();
 
-        assert!(press_p(&mut a), "la segunda `p`: {}", a.status);
+        assert!(press_d(&mut a), "la segunda `p`: {}", a.status);
         let after_two = panes_in(&srv);
         let second = std::fs::read_to_string(&prompt).unwrap_or_default();
         // Y CUANTOS FICHEROS `deploy-*` hay en el directorio de estado: un segundo
@@ -23098,7 +23307,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
         // Y EL CUADRO TAMBIEN LO DICE, leido de la pantalla a 80x24: el usuario
         // tiene que enterarse ANTES de aceptar.
-        send_key(&mut a, 'p');
+        send_key(&mut a, 'd');
         let box_screen = crate::ui::drawn_screen(&a, 80, 24);
         send_key(&mut a, 'y');
 
@@ -23152,7 +23361,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         a.store.merged.clear();
         let prompt = a.state().deploy_prompt("RM-9");
 
-        send_key(&mut a, 'p');
+        send_key(&mut a, 'd');
         assert!(
             matches!(a.mode, Mode::Board),
             "sobre una story sin merge, `p` no puede abrir la confirmacion: {}",
@@ -23265,7 +23474,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             Some("https://github.com/me/repo/pull/42"),
         );
         a.tmux_server = Some((srv.socket.clone(), srv.session.clone()));
-        assert!(press_p(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
+        assert!(press_d(&mut a), "la confirmacion tiene que abrirse: {}", a.status);
 
         // SONDA DE CONTROL: antes de republicar, el despliegue consta de verdad —el
         // registro tiene el pane y la marca esta puesta—. Sin esto, un `None`
@@ -23468,7 +23677,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         // `ckan` A SECAS SIGUE IDENTICO: en el tablero de tmux `p` no esta atada, y
         // la segunda linea de defensa dice por que en vez de callarse.
         let mut a = scratch_app(|s| App::empty(s, Source::Tmux));
-        send_key(&mut a, 'p');
+        send_key(&mut a, 'd');
         assert!(
             matches!(a.mode, Mode::Board),
             "`p` no puede abrir nada en el tablero de sesiones"
@@ -23492,9 +23701,9 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             Some("https://github.com/me/repo/pull/42"),
         );
         let prompt = a.state().deploy_prompt("RM-9");
-        send_key(&mut a, 'p');
+        send_key(&mut a, 'd');
         assert!(matches!(a.mode, Mode::PrepareConfirm(_)), "{}", a.status);
-        send_key(&mut a, 'p');
+        send_key(&mut a, 'd');
         assert!(
             matches!(a.mode, Mode::Board),
             "la segunda `p` tiene que CANCELAR: {}",
@@ -23785,7 +23994,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let before = panes_in(&srv);
 
         // `p` primero, que es el orden del recorrido.
-        assert!(press_p(&mut a), "la preparacion tiene que abrirse: {}", a.status);
+        assert!(press_d(&mut a), "la preparacion tiene que abrirse: {}", a.status);
         let after_p = panes_in(&srv);
         let deploy_pane = a
             .store
@@ -23807,7 +24016,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
         // CADA TECLA REUTILIZA EL SUYO: ni la segunda `p` ni la segunda `v` abren
         // uno mas.
-        assert!(press_p(&mut a), "la segunda `p`: {}", a.status);
+        assert!(press_d(&mut a), "la segunda `p`: {}", a.status);
         let after_p2 = panes_in(&srv);
         assert!(press_v(&mut a), "la segunda `v`: {}", a.status);
         let after_v2 = panes_in(&srv);
@@ -24735,7 +24944,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         let windows_before = srv.windows();
         assert_eq!(panes_before, 1, "sonda: el tablero empieza con UN pane");
 
-        let opened_p = press_p(&mut a);
+        let opened_p = press_d(&mut a);
         let after_p = srv.window_names();
         let opened_v = press_v(&mut a);
 
@@ -24819,9 +25028,9 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         a.deploy_skill = Some(a_fake_skill("jenkins.sh"));
 
         let windows_before = srv.windows();
-        let first = press_p(&mut a);
+        let first = press_d(&mut a);
         let windows_after_first = srv.windows();
-        let second = press_p(&mut a);
+        let second = press_d(&mut a);
         let windows_after_second = srv.windows();
         let names = srv.window_names();
         let registered = a
