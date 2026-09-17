@@ -25176,11 +25176,21 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         };
 
         // 1. EL MENSAJE EMPIEZA POR `/manager `. Se busca dentro del `argv` tal y
-        // como tmux lo escribe (`claude "<mensaje>"`), asi que lo que se exige es
-        // que el ARGUMENTO empiece por ahi, no la linea entera.
+        // como tmux lo escribe: el ARGUMENTO entrecomillado —el prompt— es lo que
+        // tiene que empezar por ahi, no la linea entera. Entre `claude` y el prompt
+        // va ahora el flag de bypass, asi que se ancla al comienzo de la comilla y
+        // no a `claude "`.
         assert!(
-            got.contains("claude \"/manager "),
-            "el mensaje del pane tiene que EMPEZAR por `/manager `: {}",
+            got.contains("\"/manager "),
+            "el prompt del pane tiene que EMPEZAR por `/manager `: {}",
+            got
+        );
+        // Y ARRANCA EN BYPASS: la sesion de trabajo salta los permisos, o se para
+        // en la primera pregunta sin nadie delante. El flag va ANTES del prompt.
+        assert!(
+            got.contains("claude --dangerously-skip-permissions \"/manager "),
+            "la sesion de story tiene que arrancar con el flag de bypass, antes del \
+             prompt: {}",
             got
         );
         // 2. Y LLEVA LAS TRES RUTAS, cada una con su argumento.

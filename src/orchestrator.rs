@@ -50,6 +50,19 @@ use std::path::Path;
 /// hay que cambiar.
 const CLAUDE_CMD: &str = "claude";
 
+/// El flag con el que la SESION DE TRABAJO arranca en bypass de permisos.
+///
+/// Aislado aqui, junto a `CLAUDE_CMD`, por lo mismo: es un supuesto sobre como se
+/// invoca Claude Code. Si el flag cambia de nombre, esta es la linea a tocar.
+///
+/// `--dangerously-skip-permissions` y no `--allow-dangerously-skip-permissions`:
+/// los dos existen, pero el segundo solo HABILITA que se pueda usar; el primero lo
+/// ACTIVA para la sesion, que es lo que aqui se quiere. MEDIDO con `claude --help`.
+///
+/// Solo lo usa el arranque de story (ver `start`). Las otras dos sesiones que ckan
+/// abre —despliegue y comprobacion— arrancan sin el a proposito.
+const BYPASS_FLAG: &str = "--dangerously-skip-permissions";
+
 /// EL SUFIJO QUE DISTINGUE LA VENTANA DE DESPLIEGUE de las otras dos.
 ///
 /// Las tres ventanas del modo Jira —arranque (`s`), despliegue (`p`) y
@@ -718,7 +731,17 @@ fn open_pane(
 ) -> Option<String> {
     let msg = context_msg(story, cwd, branch, attachments, description, manager);
     let title = window_title(story.key, "");
-    tmux::new_window_on(server, &title, cwd, CLAUDE_CMD, &[&msg])
+    // BYPASS DE PERMISOS, y SOLO EN EL ARRANQUE DE STORY. Esta es la sesion que
+    // hace el trabajo autonomo largo —implementa la story sin nadie delante— y sin
+    // el flag se para en la primera pregunta de permiso y se queda ahi. Las
+    // sesiones de despliegue (`d`) y comprobacion de produccion (`v`) NO lo llevan:
+    // tocan un Jenkins compartido y produccion, y ahi una sesion sin frenos es
+    // justo lo que no se quiere.
+    //
+    // El flag va DELANTE del mensaje: es una opcion de `claude`, y el mensaje es su
+    // argumento posicional (el prompt). Invertirlo haria que `claude` tratara el
+    // flag como parte del prompt.
+    tmux::new_window_on(server, &title, cwd, CLAUDE_CMD, &[BYPASS_FLAG, &msg])
 }
 
 /// El texto que recibe la sesion recien abierta.
@@ -5535,6 +5558,40 @@ pub(crate) mod tests {
         assert_eq!(paths.memory, MEMORY_DIR);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_story_window_gets_the_bypass_flag() {
+        // EL BYPASS VIVE SOLO EN EL ARRANQUE DE STORY. Las otras dos ventanas
+        // —despliegue y comprobacion de produccion— tocan un Jenkins compartido y
+        // produccion, y una sesion sin frenos ahi es justo lo que no se quiere.
+        //
+        // Se comprueba SOBRE EL FUENTE, como `no_module_outside_jira_speaks_http`,
+        // porque el peligro es que alguien COPIE el flag a las llamadas hermanas de
+        // `new_window_on` por simetria. Un test que abriera los tres panes contra
+        // tmux y leyera su argv seria mas caro y no mas seguro: lo que hay que atar
+        // es que en el codigo solo UNA llamada lo lleve.
+        //
+        // Se cuenta hasta `mod tests` (lo que viaja en el binario), no el fichero
+        // entero: este mismo test nombra el flag y no debe contarse.
+        let src = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/orchestrator.rs"),
+        )
+        .expect("leer orchestrator.rs");
+        let prod = src.split("mod tests").next().unwrap_or("");
+
+        // Las llamadas a `new_window_on` que pasan el flag. Debe haber EXACTAMENTE
+        // una: la del arranque. Si aparece en la de deploy o la de prod-check, esta
+        // cuenta sube y el test cae.
+        let with_bypass = prod
+            .lines()
+            .filter(|l| l.contains("new_window_on") && l.contains("BYPASS_FLAG"))
+            .count();
+        assert_eq!(
+            with_bypass, 1,
+            "el flag de bypass tiene que estar en UNA sola apertura de ventana (el \
+             arranque de story), no en las de despliegue o produccion"
+        );
     }
 
     #[test]
