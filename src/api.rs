@@ -29,6 +29,7 @@
 use serde::Serialize;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -78,6 +79,15 @@ pub struct ApiStory {
     pub state: String,
     /// Whether a live tmux pane is attending this story right now.
     pub has_pane: bool,
+    /// The absolute worktree path of this story's development, from the
+    /// assignment registry, or `None` when there is no assignment. NEVER
+    /// serialized (`#[serde(skip)]`): the `/stories` contract stays byte for
+    /// byte what it was, and this field is here only so the API thread can find
+    /// the transcript of a story WITHOUT touching `App` or building the path by
+    /// hand. `GET /transcript/<KEY>` reads it off the snapshot and hands it to
+    /// the domain reader in `transcript.rs`.
+    #[serde(skip)]
+    pub worktree: Option<String>,
 }
 
 /// The HARD CAP of concurrent running developments per project. The goal is
@@ -120,17 +130,28 @@ pub fn serve(
     port: u16,
     snapshot: Arc<Mutex<ApiSnapshot>>,
     commands: CommandQueue,
+    projects_root: PathBuf,
 ) -> Result<(), String> {
     let addr = address(port);
     let listener = TcpListener::bind(addr)
         .map_err(|e| format!("cannot bind the control API on {}: {}. Free the port or remove [api] from your config to disable the API.", addr, e))?;
-    accept_loop(listener, snapshot, commands);
+    accept_loop(listener, snapshot, commands, Arc::new(projects_root));
     Ok(())
 }
 
 /// Spawns the accepting thread. Split from `serve` so a test can drive the loop
 /// over a listener it bound itself.
-fn accept_loop(listener: TcpListener, snapshot: Arc<Mutex<ApiSnapshot>>, commands: CommandQueue) {
+///
+/// `projects_root` is `~/.claude/projects` in production and a temp dir in
+/// tests: the transcript reader takes it as a parameter so the disk read never
+/// depends on the runner's real `$HOME`. It is an `Arc` because every
+/// per-connection thread needs a handle to it.
+fn accept_loop(
+    listener: TcpListener,
+    snapshot: Arc<Mutex<ApiSnapshot>>,
+    commands: CommandQueue,
+    projects_root: Arc<PathBuf>,
+) {
     thread::spawn(move || {
         // One accepting thread in an `accept()` loop; per connection a short
         // thread that handles it and dies. No async, no pool: a low-traffic
@@ -140,7 +161,8 @@ fn accept_loop(listener: TcpListener, snapshot: Arc<Mutex<ApiSnapshot>>, command
                 Ok(stream) => {
                     let snapshot = Arc::clone(&snapshot);
                     let commands = Arc::clone(&commands);
-                    thread::spawn(move || handle(stream, &snapshot, &commands));
+                    let projects_root = Arc::clone(&projects_root);
+                    thread::spawn(move || handle(stream, &snapshot, &commands, &projects_root));
                 }
                 // A single accept failing is not a reason to tear the API down:
                 // log it and keep serving. The listener stays bound.
@@ -166,7 +188,12 @@ fn log_accept_error(_e: &std::io::Error) {}
 /// `405`, a state conflict a `409`, a non-startable story a `422`, and an
 /// unreadable snapshot a `500`, each as JSON. A write that fails (the peer hung
 /// up) is dropped silently; there is no one left to tell.
-fn handle(stream: TcpStream, snapshot: &Mutex<ApiSnapshot>, commands: &Mutex<Vec<ApiCommand>>) {
+fn handle(
+    stream: TcpStream,
+    snapshot: &Mutex<ApiSnapshot>,
+    commands: &Mutex<Vec<ApiCommand>>,
+    projects_root: &std::path::Path,
+) {
     let mut stream = stream;
     let (method, path) = match read_request(&stream) {
         Ok(rl) => rl,
@@ -178,7 +205,7 @@ fn handle(stream: TcpStream, snapshot: &Mutex<ApiSnapshot>, commands: &Mutex<Vec
         }
     };
 
-    let response = route(&method, &path, snapshot, commands);
+    let response = route(&method, &path, snapshot, commands, projects_root);
     let _ = match response {
         Route::Ok(body) => write_json(&mut stream, 200, &body),
         Route::Accepted(body) => write_json(&mut stream, 202, &body),
@@ -188,6 +215,7 @@ fn handle(stream: TcpStream, snapshot: &Mutex<ApiSnapshot>, commands: &Mutex<Vec
         }
         Route::Conflict(msg) => write_json(&mut stream, 409, &error_body(&msg)),
         Route::Unprocessable(msg) => write_json(&mut stream, 422, &error_body(&msg)),
+        Route::ServerError(msg) => write_json(&mut stream, 500, &error_body(&msg)),
         Route::Unreadable => {
             write_json(&mut stream, 500, &error_body("board snapshot unavailable"))
         }
@@ -211,6 +239,10 @@ enum Route {
     /// `422`, the story exists but is not startable by its state (Blocked, In
     /// Review, Done).
     Unprocessable(String),
+    /// `500` with a specific message: a disk read failed (a transcript file that
+    /// is there but could not be read). Distinct from `Unreadable`, which is the
+    /// snapshot mutex being unavailable.
+    ServerError(String),
     /// `500`, the snapshot could not be read.
     Unreadable,
 }
@@ -224,12 +256,27 @@ fn route(
     path: &str,
     snapshot: &Mutex<ApiSnapshot>,
     commands: &Mutex<Vec<ApiCommand>>,
+    projects_root: &std::path::Path,
 ) -> Route {
     if path == "/stories" {
         if method != "GET" {
             return Route::MethodNotAllowed;
         }
         return get_stories(snapshot);
+    }
+    if let Some(key) = path.strip_prefix("/transcript/") {
+        if method != "GET" {
+            return Route::MethodNotAllowed;
+        }
+        return get_transcript(key, snapshot, projects_root);
+    }
+    // `/transcript` with no key: a known route with only `GET` allowed, so a
+    // wrong method is a `405` and a missing key is a `404`, mirroring `/start`.
+    if path == "/transcript" {
+        if method != "GET" {
+            return Route::MethodNotAllowed;
+        }
+        return Route::NotFound("no story key in the path (use GET /transcript/<KEY>)".into());
     }
     if let Some(key) = path.strip_prefix("/start/") {
         if method != "POST" {
@@ -262,6 +309,68 @@ fn get_stories(snapshot: &Mutex<ApiSnapshot>) -> Route {
     match serde_json::to_string(&snap) {
         Ok(body) => Route::Ok(body),
         Err(_) => Route::Unreadable,
+    }
+}
+
+/// Serves `GET /transcript/<KEY>`: finds the story's worktree in the snapshot,
+/// hands it to the domain reader in `transcript.rs`, and serializes the reduced
+/// entries.
+///
+/// This file NEVER reads disk itself (the socket frontier): it resolves the
+/// worktree off the snapshot the TUI publishes, and the reader in `transcript.rs`
+/// does the disk work. It never composes the Claude projects path either; the
+/// domain function maps the worktree to its slug.
+///
+/// `404` for an unknown story, or a story with no worktree (no assignment, so
+/// nothing was started), or a slug dir that is missing or holds no `.jsonl`.
+/// `500` for a disk read error on a file that IS there. `200` otherwise, with
+/// the reduced tail, or an empty list and `truncated:false` when the file exists
+/// but nothing parsed.
+fn get_transcript(
+    key: &str,
+    snapshot: &Mutex<ApiSnapshot>,
+    projects_root: &std::path::Path,
+) -> Route {
+    let key = key.trim_end_matches('/');
+    if key.is_empty() {
+        return Route::NotFound("no story key in the path (use GET /transcript/<KEY>)".into());
+    }
+    let snap = match snapshot.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => return Route::Unreadable,
+    };
+
+    // The story and its worktree, off the snapshot. An unknown key is a 404. A
+    // known story WITHOUT a worktree (no assignment: it was never started, or
+    // its pane is gone) is also a 404: there is no session to show.
+    let Some(story) = snap
+        .projects
+        .iter()
+        .flat_map(|p| p.stories.iter())
+        .find(|s| s.key == key)
+    else {
+        return Route::NotFound(format!("unknown story {}", key));
+    };
+    let Some(worktree) = &story.worktree else {
+        return Route::NotFound(format!("{} has no development to show", key));
+    };
+
+    match crate::transcript::read_transcript(
+        projects_root,
+        std::path::Path::new(worktree),
+        key,
+    ) {
+        Ok(t) => match serde_json::to_string(&t) {
+            Ok(body) => Route::Ok(body),
+            // Serializing the reduced entries failed: a real server error.
+            Err(_) => Route::ServerError("could not serialize the transcript".into()),
+        },
+        Err(crate::transcript::TranscriptError::NotFound) => {
+            Route::NotFound(format!("no transcript for {}", key))
+        }
+        Err(crate::transcript::TranscriptError::ReadError) => {
+            Route::ServerError(format!("could not read the transcript for {}", key))
+        }
     }
 }
 
@@ -465,6 +574,18 @@ mod tests {
             project: project.into(),
             state: state.into(),
             has_pane,
+            worktree: None,
+        }
+    }
+
+    /// Like `story` but with a worktree set, for the transcript route tests.
+    fn story_wt(key: &str, project: &str, state: &str, has_pane: bool, wt: &str) -> ApiStory {
+        ApiStory {
+            key: key.into(),
+            project: project.into(),
+            state: state.into(),
+            has_pane,
+            worktree: Some(wt.into()),
         }
     }
 
@@ -517,6 +638,13 @@ mod tests {
         Mutex::new(Vec::new())
     }
 
+    /// A projects root the transcript route tests that do not exercise the disk
+    /// can pass. The `/stories` and `/start` tests never reach the reader, so a
+    /// bare path they never touch is enough.
+    fn no_root() -> std::path::PathBuf {
+        std::path::PathBuf::from("/nonexistent-projects-root")
+    }
+
     #[test]
     fn the_json_matches_the_fixed_contract() {
         // The exact root shape the coordinator parses. Field names are the
@@ -543,7 +671,7 @@ mod tests {
     fn get_stories_returns_the_snapshot_as_json() {
         let snap = Mutex::new(sample());
         let q = empty_queue();
-        match route("GET", "/stories", &snap, &q) {
+        match route("GET", "/stories", &snap, &q, &no_root()) {
             Route::Ok(body) => {
                 assert!(body.contains("\"TC-1\""));
                 assert!(body.contains("\"state\":\"In Progress\""));
@@ -557,7 +685,7 @@ mod tests {
         let snap = Mutex::new(sample());
         let q = empty_queue();
         assert!(matches!(
-            route("GET", "/nope", &snap, &q),
+            route("GET", "/nope", &snap, &q, &no_root()),
             Route::NotFound(_)
         ));
     }
@@ -567,7 +695,7 @@ mod tests {
         let snap = Mutex::new(sample());
         let q = empty_queue();
         assert!(matches!(
-            route("POST", "/stories", &snap, &q),
+            route("POST", "/stories", &snap, &q, &no_root()),
             Route::MethodNotAllowed
         ));
     }
@@ -578,7 +706,7 @@ mod tests {
         // queued, and the body is the accepted contract.
         let snap = Mutex::new(start_sample());
         let q = empty_queue();
-        match route("POST", "/start/TC-2", &snap, &q) {
+        match route("POST", "/start/TC-2", &snap, &q, &no_root()) {
             Route::Accepted(body) => {
                 assert_eq!(body, r#"{"status":"accepted","key":"TC-2"}"#);
             }
@@ -599,7 +727,7 @@ mod tests {
         // names the project and the cap, and the queue stays empty.
         let snap = Mutex::new(start_sample());
         let q = empty_queue();
-        match route("POST", "/start/ZZ-9", &snap, &q) {
+        match route("POST", "/start/ZZ-9", &snap, &q, &no_root()) {
             Route::Conflict(msg) => {
                 assert!(msg.contains("ZZ"), "message names the project: {}", msg);
                 assert!(msg.contains('3'), "message names the cap: {}", msg);
@@ -614,7 +742,7 @@ mod tests {
         let snap = Mutex::new(start_sample());
         let q = empty_queue();
         assert!(matches!(
-            route("POST", "/start/TC-999", &snap, &q),
+            route("POST", "/start/TC-999", &snap, &q, &no_root()),
             Route::NotFound(_)
         ));
         assert!(q.lock().unwrap().is_empty());
@@ -626,7 +754,7 @@ mod tests {
         let snap = Mutex::new(start_sample());
         let q = empty_queue();
         assert!(matches!(
-            route("GET", "/start/TC-2", &snap, &q),
+            route("GET", "/start/TC-2", &snap, &q, &no_root()),
             Route::MethodNotAllowed
         ));
         assert!(q.lock().unwrap().is_empty());
@@ -637,7 +765,7 @@ mod tests {
         // TC-4 exists but is Blocked (not in `pending`): not startable by state.
         let snap = Mutex::new(start_sample());
         let q = empty_queue();
-        match route("POST", "/start/TC-4", &snap, &q) {
+        match route("POST", "/start/TC-4", &snap, &q, &no_root()) {
             Route::Unprocessable(msg) => {
                 assert!(msg.contains("TC-4"), "message names the story: {}", msg);
             }
@@ -651,7 +779,7 @@ mod tests {
         // TC-1 has a live pane: already running is a conflict, not "at the cap".
         let snap = Mutex::new(start_sample());
         let q = empty_queue();
-        match route("POST", "/start/TC-1", &snap, &q) {
+        match route("POST", "/start/TC-1", &snap, &q, &no_root()) {
             Route::Conflict(msg) => {
                 assert!(
                     msg.contains("running"),
@@ -671,10 +799,10 @@ mod tests {
         let snap = Mutex::new(start_sample());
         let q = empty_queue();
         assert!(matches!(
-            route("POST", "/start/TC-2", &snap, &q),
+            route("POST", "/start/TC-2", &snap, &q, &no_root()),
             Route::Accepted(_)
         ));
-        match route("POST", "/start/TC-2", &snap, &q) {
+        match route("POST", "/start/TC-2", &snap, &q, &no_root()) {
             Route::Conflict(msg) => {
                 assert!(msg.contains("queued"), "says already queued: {}", msg);
             }
@@ -693,6 +821,7 @@ mod tests {
             Route::MethodNotAllowed => "MethodNotAllowed",
             Route::Conflict(_) => "Conflict",
             Route::Unprocessable(_) => "Unprocessable",
+            Route::ServerError(_) => "ServerError",
             Route::Unreadable => "Unreadable",
         }
     }
@@ -716,7 +845,7 @@ mod tests {
         assert!(addr.ip().is_loopback());
         let snap = Arc::new(Mutex::new(sample()));
         let q: CommandQueue = Arc::new(Mutex::new(Vec::new()));
-        accept_loop(listener, Arc::clone(&snap), q);
+        accept_loop(listener, Arc::clone(&snap), q, Arc::new(no_root()));
 
         let mut client = TcpStream::connect(addr).unwrap();
         client
@@ -733,7 +862,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let snap = Arc::new(Mutex::new(sample()));
         let q: CommandQueue = Arc::new(Mutex::new(Vec::new()));
-        accept_loop(listener, snap, q);
+        accept_loop(listener, snap, q, Arc::new(no_root()));
 
         let mut client = TcpStream::connect(addr).unwrap();
         client
@@ -754,7 +883,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let snap = Arc::new(Mutex::new(start_sample()));
         let q: CommandQueue = Arc::new(Mutex::new(Vec::new()));
-        accept_loop(listener, snap, Arc::clone(&q));
+        accept_loop(listener, snap, Arc::clone(&q), Arc::new(no_root()));
 
         let mut client = TcpStream::connect(addr).unwrap();
         client
@@ -781,7 +910,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let snap = Arc::new(Mutex::new(start_sample()));
         let q: CommandQueue = Arc::new(Mutex::new(Vec::new()));
-        accept_loop(listener, snap, Arc::clone(&q));
+        accept_loop(listener, snap, Arc::clone(&q), Arc::new(no_root()));
 
         let mut client = TcpStream::connect(addr).unwrap();
         client
@@ -792,5 +921,162 @@ mod tests {
         assert!(raw.starts_with("HTTP/1.1 409 Conflict"), "status: {}", raw);
         assert!(raw.contains(r#""error""#));
         assert!(q.lock().unwrap().is_empty());
+    }
+
+    // --- GET /transcript/<KEY> -------------------------------------------
+    //
+    // These exercise the route mapping (worktree off the snapshot -> reader ->
+    // 200/404/500). The reader's own disk behavior is covered in
+    // `transcript.rs`; here we check that `api.rs` finds the worktree, calls the
+    // reader, and maps its outcome to the right code, against a TEMP projects
+    // root so the real `~/.claude` is never touched.
+
+    /// A snapshot with one story whose worktree is `wt`, for the transcript
+    /// route tests.
+    fn snapshot_with_worktree(key: &str, wt: &str) -> Mutex<ApiSnapshot> {
+        Mutex::new(ApiSnapshot {
+            projects: vec![ApiProject {
+                key: "TC".into(),
+                running: 1,
+                pending: vec![],
+                stories: vec![story_wt(key, "TC", "In Progress", true, wt)],
+            }],
+        })
+    }
+
+    #[test]
+    fn get_transcript_returns_the_reduced_entries() {
+        use std::io::Write as _;
+        let scratch = crate::testtmp::Scratch::new("api-transcript-ok");
+        let root = scratch.join("projects");
+        let worktree = "/home/ubuntu/me/repo-tc-1";
+        let dir = root.join(worktree.replace('/', "-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = format!(
+            "{}\n",
+            serde_json::json!({
+                "message": { "role": "assistant", "content": [ { "type": "text", "text": "hi" } ] }
+            })
+        );
+        std::fs::File::create(dir.join("s.jsonl"))
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let snap = snapshot_with_worktree("TC-1", worktree);
+        match route("GET", "/transcript/TC-1", &snap, &empty_queue(), &root) {
+            Route::Ok(body) => {
+                assert!(body.contains(r#""key":"TC-1""#), "body: {}", body);
+                assert!(body.contains(r#""role":"assistant""#), "body: {}", body);
+                assert!(body.contains(r#""summary":"hi""#), "body: {}", body);
+            }
+            other => panic!("expected 200, got {:?}", route_kind(&other)),
+        }
+    }
+
+    #[test]
+    fn get_transcript_unknown_story_is_a_404() {
+        let snap = snapshot_with_worktree("TC-1", "/home/ubuntu/me/repo-tc-1");
+        assert!(matches!(
+            route("GET", "/transcript/TC-999", &snap, &empty_queue(), &no_root()),
+            Route::NotFound(_)
+        ));
+    }
+
+    #[test]
+    fn get_transcript_story_without_worktree_is_a_404() {
+        // A known story with no assignment (no worktree) has no session to show.
+        let snap = Mutex::new(ApiSnapshot {
+            projects: vec![ApiProject {
+                key: "TC".into(),
+                running: 0,
+                pending: vec!["TC-2".into()],
+                stories: vec![story("TC-2", "TC", "To Do", false)],
+            }],
+        });
+        assert!(matches!(
+            route("GET", "/transcript/TC-2", &snap, &empty_queue(), &no_root()),
+            Route::NotFound(_)
+        ));
+    }
+
+    #[test]
+    fn get_transcript_no_jsonl_is_a_404() {
+        // The worktree is set but its slug dir does not exist under the root.
+        let scratch = crate::testtmp::Scratch::new("api-transcript-404");
+        let root = scratch.join("projects");
+        std::fs::create_dir_all(&root).unwrap();
+        let snap = snapshot_with_worktree("TC-1", "/home/ubuntu/me/repo-nope");
+        assert!(matches!(
+            route("GET", "/transcript/TC-1", &snap, &empty_queue(), &root),
+            Route::NotFound(_)
+        ));
+    }
+
+    #[test]
+    fn get_transcript_existing_but_empty_is_200_and_not_truncated() {
+        use std::io::Write as _;
+        let scratch = crate::testtmp::Scratch::new("api-transcript-empty");
+        let root = scratch.join("projects");
+        let worktree = "/home/ubuntu/me/repo-tc-1";
+        let dir = root.join(worktree.replace('/', "-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::create(dir.join("s.jsonl"))
+            .unwrap()
+            .write_all(b"not json\nstill not json\n")
+            .unwrap();
+        let snap = snapshot_with_worktree("TC-1", worktree);
+        match route("GET", "/transcript/TC-1", &snap, &empty_queue(), &root) {
+            Route::Ok(body) => {
+                assert!(body.contains(r#""truncated":false"#), "body: {}", body);
+                assert!(body.contains(r#""entries":[]"#), "body: {}", body);
+            }
+            other => panic!("expected 200 empty, got {:?}", route_kind(&other)),
+        }
+    }
+
+    #[test]
+    fn get_transcript_wrong_method_is_a_405() {
+        let snap = snapshot_with_worktree("TC-1", "/home/ubuntu/me/repo-tc-1");
+        assert!(matches!(
+            route("POST", "/transcript/TC-1", &snap, &empty_queue(), &no_root()),
+            Route::MethodNotAllowed
+        ));
+    }
+
+    #[test]
+    fn get_transcript_over_the_socket_returns_200_json() {
+        use std::io::Write as _;
+        let scratch = crate::testtmp::Scratch::new("api-transcript-socket");
+        let root = scratch.join("projects");
+        let worktree = "/home/ubuntu/me/repo-tc-1";
+        let dir = root.join(worktree.replace('/', "-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = format!(
+            "{}\n",
+            serde_json::json!({
+                "message": { "role": "user", "content": "go" }
+            })
+        );
+        std::fs::File::create(dir.join("s.jsonl"))
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let snap = Arc::new(snapshot_with_worktree("TC-1", worktree));
+        let q: CommandQueue = Arc::new(Mutex::new(Vec::new()));
+        accept_loop(listener, snap, q, Arc::new(root));
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"GET /transcript/TC-1 HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "status: {}", raw);
+        assert!(raw.contains("Content-Type: application/json"));
+        assert!(raw.contains(r#""key":"TC-1""#), "body: {}", raw);
+        assert!(raw.contains(r#""summary":"go""#), "body: {}", raw);
     }
 }

@@ -1785,6 +1785,15 @@ impl App {
                         if col == Col::Todo && !has_pane {
                             pending.push(s.key.clone());
                         }
+                        // The worktree from the assignment registry, the same
+                        // lookup `POST /start` and the card use. It is carried
+                        // in the snapshot (never serialized) so the API thread
+                        // can find the transcript of a story without touching
+                        // `App` or composing the Claude projects path by hand.
+                        let worktree = j
+                            .assignments
+                            .for_story(&s.key)
+                            .map(|a| a.worktree_path.clone());
                         stories.push(ApiStory {
                             key: s.key.clone(),
                             project: lane.key.clone(),
@@ -1793,6 +1802,7 @@ impl App {
                             // human sees on the card.
                             state: s.status.clone(),
                             has_pane,
+                            worktree,
                         });
                     }
                 }

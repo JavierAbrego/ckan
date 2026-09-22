@@ -7,6 +7,7 @@ mod jira_board;
 mod jira_check;
 mod orchestrator;
 mod store;
+mod transcript;
 // Solo existe para la suite: es la raiz unica de los temporales de los tests, y
 // en el binario de release no tiene nada que hacer. Sin el `cfg` seria codigo
 // muerto y `cargo build --release` avisaria.
@@ -487,7 +488,11 @@ fn start_api(app: &mut App, port: u16) {
     // the TUI drains it in its loop. Created empty; only attached to `App` if the
     // listener actually starts.
     let commands: api::CommandQueue = Arc::new(Mutex::new(Vec::new()));
-    match api::serve(port, Arc::clone(&snapshot), Arc::clone(&commands)) {
+    // The Claude projects root the transcript reader walks. Resolved once here,
+    // from `$HOME`, and handed to the API thread as a parameter so the reader
+    // never touches the environment itself (a test points it at a temp dir).
+    let projects_root = transcript::claude_projects_root();
+    match api::serve(port, Arc::clone(&snapshot), Arc::clone(&commands), projects_root) {
         Ok(()) => app.attach_api(snapshot, commands),
         // The handles are not attached if the listener did not start: with no
         // thread to read the snapshot or push commands, rewriting them on every
