@@ -735,6 +735,13 @@ pub struct App {
     /// instant it takes to clone what it serves. App NEVER crosses the thread:
     /// what travels is this mailbox, not `&App` (which is not `Send`).
     api_snapshot: Option<std::sync::Arc<std::sync::Mutex<crate::api::ApiSnapshot>>>,
+    /// The REVERSE channel of `api_snapshot`: the queue the API thread pushes
+    /// write commands onto for the TUI to execute. `None` when the API is off,
+    /// for the same reason as `api_snapshot`. When present, the TUI drains it in
+    /// its loop (`drain_api_commands`, next to the refresh) and acts with
+    /// `&mut App`; the API thread only ever pushes. This is how a control-API
+    /// write reaches `App` without the API thread ever holding `&App`.
+    api_commands: Option<crate::api::CommandQueue>,
     /// Cuantas lineas lleva desplazada la ayuda.
     ///
     /// # POR QUE ESTO EXISTE
@@ -1172,6 +1179,7 @@ impl App {
             // `[api].port` is in the config. Plain `ckan` leaves it `None` and
             // nothing changes.
             api_snapshot: None,
+            api_commands: None,
             help_scroll: 0,
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
@@ -1560,15 +1568,163 @@ impl App {
         }
     }
 
-    /// Attaches the shared API mailbox and publishes the first snapshot.
+    /// Attaches the two shared API handles and publishes the first snapshot.
     ///
     /// `main.rs` calls it after starting the API thread, and ONLY when
-    /// `[api].port` is configured. It publishes once right away so the first API
-    /// call (which can arrive before the first 2 s refresh) does not see an empty
+    /// `[api].port` is configured. `snapshot` is the read mailbox the API thread
+    /// serves; `commands` is the reverse queue it pushes write commands onto for
+    /// the TUI to drain. It publishes once right away so the first API call
+    /// (which can arrive before the first 2 s refresh) does not see an empty
     /// board.
-    pub fn attach_api(&mut self, handle: std::sync::Arc<std::sync::Mutex<crate::api::ApiSnapshot>>) {
-        self.api_snapshot = Some(handle);
+    pub fn attach_api(
+        &mut self,
+        snapshot: std::sync::Arc<std::sync::Mutex<crate::api::ApiSnapshot>>,
+        commands: crate::api::CommandQueue,
+    ) {
+        self.api_snapshot = Some(snapshot);
+        self.api_commands = Some(commands);
         self.publish_api_snapshot();
+    }
+
+    /// Whether the API command queue has anything to drain right now. A cheap
+    /// peek under the lock so the loop only draws the "starting…" notice and
+    /// blocks on `drain_api_commands` when there is actually work: an empty queue
+    /// is the normal case every loop and must cost nothing visible.
+    pub fn has_api_commands(&self) -> bool {
+        match &self.api_commands {
+            Some(handle) => handle.lock().map(|g| !g.is_empty()).unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Drains the API command queue and executes each command, returning the
+    /// number started so the caller can refresh the snapshot when something
+    /// changed. The TUI calls it every loop, next to the refresh, the same way
+    /// `main.rs` drains `merge_pending`/`publish_pending`.
+    ///
+    /// This is where the CAP is revalidated against LIVE state, which is the
+    /// authority: the API thread already refused an obvious over-cap against the
+    /// snapshot, but the snapshot is a cache and the state can change between
+    /// enqueue and execute. So each `Start` is checked here again against the
+    /// live pane count, and one that would exceed the cap is dropped (the story
+    /// stays not-running, observable via `/stories`) rather than started. The
+    /// start itself reuses the exact `s` key path (`build_start_for_key` +
+    /// `run_start`); the worktree/pane/session logic is not duplicated.
+    pub fn drain_api_commands(&mut self) -> usize {
+        let Some(handle) = &self.api_commands else {
+            return 0;
+        };
+        // Take the whole queue under the lock, then release it before doing any
+        // work: a start blocks the loop for seconds (worktree + pane + session),
+        // and holding the lock that long would stall every POST behind it.
+        let commands: Vec<crate::api::ApiCommand> = match handle.lock() {
+            Ok(mut g) => std::mem::take(&mut *g),
+            Err(_) => return 0,
+        };
+        let mut started = 0;
+        for command in commands {
+            match command {
+                crate::api::ApiCommand::Start { key } => {
+                    if self.run_api_start(&key) {
+                        started += 1;
+                    }
+                }
+            }
+        }
+        started
+    }
+
+    /// Executes one queued `Start`, revalidating against live state. Returns
+    /// whether the story was actually started.
+    ///
+    /// The cap is the live authority here: `running_for_project` counts the
+    /// stories of this project with a live pane RIGHT NOW, and if that is already
+    /// at the cap the start is dropped, because two Start commands for a project
+    /// at 2 running must not end at 4. It also re-checks that the story is still
+    /// startable (a live pane may have appeared since the POST): a story that is
+    /// now running is not started again.
+    fn run_api_start(&mut self, key: &str) -> bool {
+        // A live pane appeared since the POST: it is already running. Do not
+        // start it a second time. Checked first, and before building the start,
+        // because it is a cheap live-state check that needs no worktree lookup.
+        if matches!(
+            self.pane_for_story(key),
+            StoryPane::Marked(_) | StoryPane::Silent
+        ) {
+            self.status = format!("control API: {} is already running", key);
+            return false;
+        }
+        // The cap, against LIVE state. The snapshot check in the API thread was
+        // a cheap early refusal; this is the authority, because the count can
+        // have grown since the POST (or since the previous Start in this very
+        // drain). Resolve the project from the board so the cap is checked even
+        // if building the start would later fail.
+        if let Some(project_key) = self.project_for_story(key) {
+            if self.running_for_project(&project_key) >= crate::api::RUNNING_CAP {
+                self.status = format!(
+                    "control API: not starting {} - project {} is at its cap of {}",
+                    key,
+                    project_key,
+                    crate::api::RUNNING_CAP
+                );
+                return false;
+            }
+        }
+        let start = match self.build_start_for_key(key) {
+            Ok(s) => s,
+            // The story vanished or lost its repo mapping between enqueue and
+            // execute. Drop it with a notice; there is no one to answer.
+            Err(e) => {
+                self.status = format!("control API: cannot start {}: {}", key, e);
+                return false;
+            }
+        };
+        self.run_start(start);
+        true
+    }
+
+    /// The real project key of a story, resolved off the board by key, or `None`
+    /// if no lane holds it. Used by the drain to check the cap before building
+    /// the (heavier) start.
+    fn project_for_story(&self, story_key: &str) -> Option<String> {
+        let Source::Jira(j) = &self.source else {
+            return None;
+        };
+        j.board
+            .lanes
+            .iter()
+            .find(|l| {
+                [Col::Todo, Col::InProgress, Col::Waiting]
+                    .iter()
+                    .any(|c| l.stories_in(*c).iter().any(|s| s.key == story_key))
+            })
+            .map(|l| l.key.clone())
+    }
+
+    /// How many of a project's stories have a live pane RIGHT NOW. This is the
+    /// live authority for the cap of 3: the same "a running development is one
+    /// with a live pane" rule that `build_api_snapshot` uses for `running`, read
+    /// straight off the board here so the drain does not depend on a snapshot
+    /// that may be stale.
+    fn running_for_project(&self, project_key: &str) -> usize {
+        let Source::Jira(j) = &self.source else {
+            return 0;
+        };
+        let Some(lane) = j.board.lanes.iter().find(|l| l.key == project_key) else {
+            return 0;
+        };
+        let mut running = 0;
+        for col in [Col::Todo, Col::InProgress, Col::Waiting] {
+            for s in lane.stories_in(col) {
+                if matches!(
+                    self.pane_for_story(&s.key),
+                    StoryPane::Marked(_) | StoryPane::Silent
+                ) {
+                    running += 1;
+                }
+            }
+        }
+        running
     }
 
     /// Builds the immutable snapshot of the board the API serves.
@@ -4394,25 +4550,64 @@ impl App {
             self.status = "no story selected".into();
             return;
         };
-        let Some(project_key) = j.board.lanes.get(lane).map(|l| l.key.clone()) else {
-            self.status = "no story selected".into();
-            return;
+        let key = story.key.clone();
+        match self.build_start_for_key(&key) {
+            Ok(start) => self.mode = Mode::StartConfirm(start),
+            Err(e) => self.status = e,
+        }
+    }
+
+    /// Builds the `Start` describing what starting a story by KEY would do,
+    /// finding the story anywhere on the board rather than from the current
+    /// selection. It is the shared body of the `s` key path and the control
+    /// API's `Start` command: both must produce the exact same worktree, branch
+    /// and target so a story started over the API is indistinguishable from one
+    /// started by hand. It never touches the network and never mutates `self`;
+    /// the real start still lives in `run_start`.
+    ///
+    /// Returns the same human-readable messages `start_selected` used to set as
+    /// the status, so the API can turn them into a body and the key path can
+    /// keep showing them. It does NOT check the cap or startability: those are
+    /// the caller's decision (the cap is revalidated against live state in
+    /// `drain_api_commands`).
+    fn build_start_for_key(&self, story_key: &str) -> Result<Start, String> {
+        let Source::Jira(j) = &self.source else {
+            return Err("starting a story needs the Jira board - run ckan --jira".into());
+        };
+        let Some(story) = j
+            .board
+            .lanes
+            .iter()
+            .flat_map(|l| [Col::Todo, Col::InProgress, Col::Waiting].map(|c| l.stories_in(c)))
+            .flatten()
+            .find(|s| s.key == story_key)
+        else {
+            return Err(format!("unknown story {}", story_key));
+        };
+        let Some(project_key) = j
+            .board
+            .lanes
+            .iter()
+            .find(|l| l.stories_in(Col::Todo).iter().any(|s| s.key == story_key)
+                || l.stories_in(Col::InProgress).iter().any(|s| s.key == story_key)
+                || l.stories_in(Col::Waiting).iter().any(|s| s.key == story_key))
+            .map(|l| l.key.clone())
+        else {
+            return Err(format!("unknown story {}", story_key));
         };
         // Sin repo no hay donde crear el worktree. El proyecto viene de un
         // `[[mapping]]`, asi que esto solo pasa si la clave real que resolvio
         // Jira no es la que se mapeo; se dice cual falta para poder arreglarlo.
         let Some(repo) = j.repos.get(&project_key).cloned() else {
-            self.status = format!(
+            return Err(format!(
                 "no repo mapped for {} — add a [[mapping]] block with its repo",
                 project_key
-            );
-            return;
+            ));
         };
 
         let slug = crate::worktree::slug_for_key(&story.key);
         if slug.is_empty() {
-            self.status = format!("cannot build a branch name from {}", story.key);
-            return;
+            return Err(format!("cannot build a branch name from {}", story.key));
         }
         // La ruta se calcula sobre el worktree PRINCIPAL, la misma fuente que usa
         // `ensure_for_key` al crearlo. Partir del repo del `[[mapping]]` tal cual
@@ -4423,10 +4618,7 @@ impl App {
             // Sin ruta no hay confirmacion que ensenar, y seguir con una
             // inventada seria peor: se dice ya, antes de que el usuario acepte
             // nada. El mensaje de `WorktreeError` ya apunta al `[[mapping]]`.
-            Err(e) => {
-                self.status = format!("{}: {}", story.key, e);
-                return;
-            }
+            Err(e) => return Err(format!("{}: {}", story.key, e)),
         };
         let worktree_path = crate::worktree::path_for_slug(&main, &slug);
         let nominal_branch = crate::worktree::branch_for_slug(&slug);
@@ -4434,7 +4626,7 @@ impl App {
         // el usuario lo dejo en otra rama, ahi es donde va a arrancar Claude, y
         // ensenar la nominal seria prometer algo que no ocurre.
         let branch = crate::worktree::branch_preview(&repo, &worktree_path, &nominal_branch);
-        self.mode = Mode::StartConfirm(Start {
+        Ok(Start {
             story_key: story.key.clone(),
             summary: story.summary.clone(),
             status: story.status.clone(),
@@ -4453,7 +4645,7 @@ impl App {
             // no de una regla paralela: la confirmacion tiene que anunciar lo que
             // va a ocurrir, no algo parecido.
             pr_effect: pr_effect(&self.store, &story.key),
-        });
+        })
     }
 
     /// Acepta el arranque, pero NO lo ejecuta: lo deja pedido y pone el aviso.
@@ -7607,6 +7799,170 @@ mod tests {
         // what an API that only makes sense in Jira mode serves.
         let a = App::empty(shared_empty_state(), Source::Tmux);
         assert!(a.build_api_snapshot().projects.is_empty());
+    }
+
+    /// A Jira app whose RM lane holds `running` stories with live panes plus two
+    /// startable To Do stories (`RM-90`, `RM-91`). For the drain/cap tests: it
+    /// lets a project sit at an arbitrary live-pane count without touching tmux.
+    fn jira_app_with_running(running: usize) -> App {
+        use crate::jira::Story;
+        use crate::jira_board::ProjectLane;
+        let mut stories = Vec::new();
+        let mut live = Vec::new();
+        let mut assignments = Assignments::default();
+        for i in 0..running {
+            let key = format!("RM-{}", i + 1);
+            let pane = format!("%{}", i + 1);
+            stories.push(Story {
+                key: key.clone(),
+                summary: "running".into(),
+                status: "In Progress".into(),
+                status_category: "indeterminate".into(),
+                attachments: Vec::new(),
+                description: String::new(),
+                description_truncated: false,
+                comments: Vec::new(),
+            });
+            assignments.set(crate::store::Assignment {
+                story_key: key,
+                pane_id: pane.clone(),
+                worktree_path: "/x".into(),
+                branch: "feat/x".into(),
+                project_key: "RM".into(),
+            });
+            live.push(pane);
+        }
+        for key in ["RM-90", "RM-91"] {
+            stories.push(Story {
+                key: key.into(),
+                summary: "startable".into(),
+                status: "To Do".into(),
+                status_category: "new".into(),
+                attachments: Vec::new(),
+                description: String::new(),
+                description_truncated: false,
+                comments: Vec::new(),
+            });
+        }
+        let mut a = App::empty(
+            shared_empty_state(),
+            Source::Jira(Jira {
+                board: JiraBoard {
+                    lanes: vec![ProjectLane::new("RM".into(), "revolucionmusic".into(), stories)],
+                },
+                client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                    url: "https://example.atlassian.net".into(),
+                    email: "x@example.com".into(),
+                    token: crate::config::Secret::new("t"),
+                }),
+                repos: HashMap::new(),
+                prod_urls: HashMap::new(),
+                mappings: Vec::new(),
+                assignments,
+                gh: crate::github::Gh::unusable(),
+            }),
+        );
+        a.live_panes = live;
+        a
+    }
+
+    #[test]
+    fn running_for_project_counts_live_panes() {
+        // The live authority for the cap: it counts the stories with a live pane,
+        // not the size of any column.
+        let a = jira_app_with_running(2);
+        assert_eq!(a.running_for_project("RM"), 2);
+        assert_eq!(a.running_for_project("NOPE"), 0);
+    }
+
+    #[test]
+    fn draining_at_the_cap_does_not_start_and_leaves_the_story_not_running() {
+        // The TUI revalidates the cap against LIVE state. A project already at 3
+        // running: a queued Start for a startable story is dropped, run_start is
+        // never reached (no repo is mapped, so had it been reached it would have
+        // failed with a different message), and nothing new starts.
+        let mut a = jira_app_with_running(3);
+        let before = a.running_for_project("RM");
+        assert_eq!(before, 3);
+
+        let started = a.run_api_start("RM-90");
+        assert!(!started, "at the cap, the start must be dropped");
+        assert!(
+            a.status.contains("cap"),
+            "the notice names the cap: {}",
+            a.status
+        );
+        // No assignment was created for RM-90: it stays not-running.
+        if let Source::Jira(j) = &a.source {
+            assert!(j.assignments.for_story("RM-90").is_none());
+        }
+        assert_eq!(a.running_for_project("RM"), before);
+    }
+
+    #[test]
+    fn draining_two_starts_for_a_project_at_two_running_stops_at_the_cap() {
+        // Two Start commands queued for a project at 2 running. The cap is 3, so
+        // the count must never reach 4. Because run_start cannot complete without
+        // a real repo, this asserts the GATE: with the project pushed to the cap
+        // between the two, the second is refused rather than run. We simulate the
+        // first having taken effect by adding its live pane, the same signal
+        // run_start would leave, then drain the second.
+        let mut a = jira_app_with_running(2);
+        // The first Start ran and now has a live pane, taking the project to 3.
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-90".into(),
+                pane_id: "%90".into(),
+                worktree_path: "/x".into(),
+                branch: "feat/rm-90".into(),
+                project_key: "RM".into(),
+            });
+        }
+        a.live_panes.push("%90".into());
+        assert_eq!(a.running_for_project("RM"), 3);
+
+        // The second Start, revalidated against the now-at-cap live state, is
+        // dropped: the project stays at 3, never 4.
+        let started = a.run_api_start("RM-91");
+        assert!(!started);
+        assert_eq!(a.running_for_project("RM"), 3);
+        if let Source::Jira(j) = &a.source {
+            assert!(j.assignments.for_story("RM-91").is_none());
+        }
+    }
+
+    #[test]
+    fn draining_an_already_running_story_does_not_start_it_again() {
+        // A live pane appeared for the queued story since the POST. The drain
+        // must not start it a second time.
+        let mut a = jira_app_with_running(1);
+        // RM-1 already has a live pane from jira_app_with_running.
+        let started = a.run_api_start("RM-1");
+        assert!(!started);
+        assert!(
+            a.status.contains("already running"),
+            "notice says already running: {}",
+            a.status
+        );
+    }
+
+    #[test]
+    fn draining_an_unknown_key_is_dropped_with_a_notice() {
+        // The story vanished between enqueue and execute: drop it with a notice,
+        // do not panic.
+        let mut a = jira_app_with_running(1);
+        let started = a.run_api_start("RM-404");
+        assert!(!started);
+        assert!(a.status.contains("RM-404"), "notice: {}", a.status);
+    }
+
+    #[test]
+    fn has_api_commands_is_false_when_the_api_is_off() {
+        // With no API attached, the loop must see nothing to drain: this is what
+        // keeps plain ckan from doing extra work.
+        let mut a = jira_app_with_running(0);
+        assert!(!a.has_api_commands());
+        assert_eq!(a.drain_api_commands(), 0);
     }
 
     #[test]

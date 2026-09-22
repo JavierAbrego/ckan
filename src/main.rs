@@ -421,6 +421,23 @@ fn run<B: Backend>(
             last = Instant::now();
         }
 
+        // Drain the control API's command queue and execute what it holds, next
+        // to the refresh and by the same rule as `start_pending` above: a start
+        // blocks the loop for seconds (worktree + pane + session over the
+        // network and git), so the notice is drawn first and the queue is drained
+        // after. Draining here and not in `refresh` keeps a POST acted on within
+        // one loop instead of waiting up to the 2 s refresh. If it started
+        // anything, refresh right away so the snapshot the API serves reflects
+        // the new pane on the next poll.
+        if app.has_api_commands() {
+            app.status = "control API: starting a story…".into();
+            term.draw(|f| ui::draw(f, &app))?;
+            if app.drain_api_commands() > 0 {
+                app.refresh();
+            }
+            last = Instant::now();
+        }
+
         if last.elapsed() >= REFRESH {
             app.refresh();
             last = Instant::now();
@@ -466,11 +483,15 @@ fn start_api(app: &mut App, port: u16) {
     // First snapshot already built, so an API call before the first refresh does
     // not see an empty board.
     let snapshot = Arc::new(Mutex::new(app.build_api_snapshot()));
-    match api::serve(port, Arc::clone(&snapshot)) {
-        Ok(()) => app.attach_api(snapshot),
-        // The mailbox is not attached if the listener did not start: with no
-        // thread to read it, rewriting it on every refresh would be work for no
-        // one.
+    // The reverse queue: the API thread pushes write commands (`Start`) onto it,
+    // the TUI drains it in its loop. Created empty; only attached to `App` if the
+    // listener actually starts.
+    let commands: api::CommandQueue = Arc::new(Mutex::new(Vec::new()));
+    match api::serve(port, Arc::clone(&snapshot), Arc::clone(&commands)) {
+        Ok(()) => app.attach_api(snapshot, commands),
+        // The handles are not attached if the listener did not start: with no
+        // thread to read the snapshot or push commands, rewriting them on every
+        // refresh would be work for no one.
         Err(e) => app.status = format!("control API off: {}", e),
     }
 }
