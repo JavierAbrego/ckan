@@ -1,3 +1,4 @@
+mod api;
 mod app;
 mod config;
 mod github;
@@ -117,10 +118,14 @@ fn main() -> io::Result<()> {
     // salir por stderr con la pantalla aun normal. Resuelto tras el alternate
     // screen, el usuario veria una pantalla en negro y el mensaje se perderia
     // al salir.
-    let source = if want_jira {
-        Some(load_jira_or_exit(&state))
+    // The API config travels alongside the source: only `--jira` mode reads
+    // `config.toml`, so only there can `[api].port` exist. Plain `ckan` touches
+    // neither the config nor starts any thread.
+    let (source, api) = if want_jira {
+        let (jira, api) = load_jira_or_exit(&state);
+        (Some(jira), api)
     } else {
-        None
+        (None, None)
     };
 
     enable_raw_mode()?;
@@ -128,7 +133,7 @@ fn main() -> io::Result<()> {
     execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
     let mut term = Terminal::new(CrosstermBackend::new(out))?;
 
-    let res = run(&mut term, state, source);
+    let res = run(&mut term, state, source, api);
 
     disable_raw_mode()?;
     execute!(
@@ -146,9 +151,9 @@ fn main() -> io::Result<()> {
 /// Se sale por stderr y no se abre la TUI: sin configuracion o sin credenciales
 /// no hay tablero que pintar, y una pantalla en blanco dentro del alternate
 /// screen esconderia el motivo.
-fn load_jira_or_exit(state: &store::StateDir) -> Jira {
+fn load_jira_or_exit(state: &store::StateDir) -> (Jira, Option<config::ApiConfig>) {
     match load_jira(state) {
-        Ok(j) => j,
+        Ok(pair) => pair,
         Err(e) => {
             eprintln!("ckan: {}", e);
             eprintln!("Run ckan --jira-check for a detailed diagnostic.");
@@ -167,7 +172,7 @@ fn load_jira_or_exit(state: &store::StateDir) -> Jira {
 /// config, las credenciales no valen, no hay ningun mapeo). El fallo de UN
 /// proyecto no llega aqui: se queda dentro de su swimlane, para que un proyecto
 /// roto no borre a los demas.
-fn load_jira(state: &store::StateDir) -> Result<Jira, String> {
+fn load_jira(state: &store::StateDir) -> Result<(Jira, Option<config::ApiConfig>), String> {
     let cfg = config::load().map_err(|e| e.to_string())?;
     if cfg.mappings.is_empty() {
         return Err(format!(
@@ -175,6 +180,10 @@ fn load_jira(state: &store::StateDir) -> Result<Jira, String> {
             cfg.path.display()
         ));
     }
+    // The API is taken out BEFORE moving `cfg.mappings` into the `Jira`. It
+    // travels apart from the board because it is not a board datum: it decides
+    // whether `run` opens the API thread, and that is done once at startup.
+    let api = cfg.api.clone();
 
     let client = jira::JiraClient::new(&cfg.jira);
     // Autenticar primero y abortar si falla. No es ceremonial: una busqueda con
@@ -203,15 +212,18 @@ fn load_jira(state: &store::StateDir) -> Result<Jira, String> {
     // trabajar.
     let gh = github::Gh::new();
     warn_if_gh_unusable(&gh);
-    Ok(Jira {
-        board,
-        client,
-        repos: maps.repos,
-        prod_urls: maps.prod_urls,
-        mappings: cfg.mappings,
-        assignments: store::Assignments::load(state, live.as_deref()),
-        gh,
-    })
+    Ok((
+        Jira {
+            board,
+            client,
+            repos: maps.repos,
+            prod_urls: maps.prod_urls,
+            mappings: cfg.mappings,
+            assignments: store::Assignments::load(state, live.as_deref()),
+            gh,
+        },
+        api,
+    ))
 }
 
 /// Avisa AL ARRANCAR si `gh` no va a poder publicar, y sigue.
@@ -305,11 +317,24 @@ fn run<B: Backend>(
     term: &mut Terminal<B>,
     state: store::StateDir,
     jira: Option<Jira>,
+    api: Option<config::ApiConfig>,
 ) -> io::Result<()> {
     let mut app = match jira {
         Some(j) => App::new_jira(state, j),
         None => App::new(state),
     };
+    // The API is started ONLY if `[api].port` is configured. With no `[api]`,
+    // `api` is `None`, no listener or thread is opened, and the port stays free:
+    // that is what keeps `ckan` and `ckan --jira` without `[api]` identical to
+    // before.
+    //
+    // A failure to bind the port does NOT take the TUI down: it is reported via
+    // the status and the board goes on. It is the rule of the whole Jira view:
+    // degrade with a notice, do not close the board over a step that does not
+    // stop work.
+    if let Some(api) = api {
+        start_api(&mut app, api.port);
+    }
     let mut last = Instant::now();
 
     loop {
@@ -426,6 +451,27 @@ fn run<B: Backend>(
             app.persist();
             return Ok(());
         }
+    }
+}
+
+/// Starts the API thread and attaches the snapshot mailbox to it.
+///
+/// The HTTP stays in `api.rs`, which is where it cannot leave; here we only
+/// create the shared mailbox, bind the port and hand it to `App` so it rewrites
+/// it on every refresh. If binding the port fails (most commonly, the port
+/// already taken) it is reported via the status and the TUI goes on: the API is
+/// an extra control surface, not something the board cannot work without.
+fn start_api(app: &mut App, port: u16) {
+    use std::sync::{Arc, Mutex};
+    // First snapshot already built, so an API call before the first refresh does
+    // not see an empty board.
+    let snapshot = Arc::new(Mutex::new(app.build_api_snapshot()));
+    match api::serve(port, Arc::clone(&snapshot)) {
+        Ok(()) => app.attach_api(snapshot),
+        // The mailbox is not attached if the listener did not start: with no
+        // thread to read it, rewriting it on every refresh would be work for no
+        // one.
+        Err(e) => app.status = format!("control API off: {}", e),
     }
 }
 

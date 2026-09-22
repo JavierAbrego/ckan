@@ -124,10 +124,30 @@ pub struct Mapping {
     pub prod_url: Option<String>,
 }
 
+/// The optional `[api]` section: the port of the HTTP control API.
+///
+/// It is an `Option` in `Config` and not a field with a default value on
+/// purpose: the ABSENCE of the section is what turns the API off. With a default
+/// port, anyone who does not write the section would open a listener without
+/// meaning to, and that would change the behaviour of those who do not use the
+/// API. See the API architecture decision: off unless configured.
+///
+/// It only carries the port. The address is NOT configurable: `api.rs` binds
+/// loopback (`127.0.0.1`) as a literal, and that is the security property of an
+/// API with no auth. Letting the host be chosen here would reopen that hole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiConfig {
+    pub port: u16,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub jira: JiraConfig,
     pub mappings: Vec<Mapping>,
+    /// The HTTP control API, ONLY if the user wrote `[api]` with its port.
+    /// `None` is the state of every `config.toml` that already exists and means
+    /// the API is off: `main.rs` starts no thread.
+    pub api: Option<ApiConfig>,
     /// De donde se leyo, para poder citarla en avisos y errores.
     pub path: PathBuf,
 }
@@ -146,6 +166,14 @@ pub enum ConfigError {
     },
     /// Falta una clave sin la que no se puede operar.
     MissingKey { path: PathBuf, key: String },
+    /// `[api].port` is written but is not a valid port (empty, non-numeric, 0
+    /// or outside 1..=65535). It was written on purpose, so we abort instead of
+    /// starting with the API silently off.
+    InvalidPort {
+        path: PathBuf,
+        line: usize,
+        value: String,
+    },
     /// `[jira].url` no usa https. `origin` dice de donde salio el valor,
     /// porque la variable de entorno no tiene numero de linea que citar.
     InsecureUrl { origin: UrlOrigin, url: String },
@@ -198,6 +226,14 @@ and one [[mapping]] block per project with jira_project and repo.",
                 "{} is missing {}. Add it and run again.",
                 path.display(),
                 key
+            ),
+            ConfigError::InvalidPort { path, line, value } => write!(
+                f,
+                "{}:{}: [api].port must be a number between 1 and 65535; got \"{}\". \
+Write it as port = 1988, or remove the [api] section to turn the API off.",
+                path.display(),
+                line,
+                value
             ),
             ConfigError::InsecureUrl { origin, url } => {
                 match origin {
@@ -307,6 +343,8 @@ struct Entry {
 enum Section {
     /// `[jira]`.
     Jira,
+    /// `[api]`, the optional section of the HTTP control API.
+    Api,
     /// Un `[[mapping]]` en curso.
     Mapping,
     /// Cualquier otra seccion: la ignoramos entera.
@@ -378,6 +416,11 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
     let mut email: Option<Entry> = None;
     let mut token: Option<Entry> = None;
 
+    // The API port, if `[api]` is present. It accumulates just like the `[jira]`
+    // keys: collected here and validated at the end. Its absence is NOT an
+    // error, it is the API off.
+    let mut api_port: Option<Entry> = None;
+
     // Cada `[[mapping]]` acumula en `pending` hasta que llega el siguiente
     // bloque o se acaba el fichero; entonces se valida y se vuelca aqui, con la
     // linea de su cabecera para poder citarla si resulta ser un duplicado.
@@ -402,6 +445,7 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
                     Section::Mapping
                 }
                 "[jira]" => Section::Jira,
+                "[api]" => Section::Api,
                 _ => Section::Other,
             };
             continue;
@@ -423,6 +467,23 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
                 "token" => replace_key(&mut token, entry, "[jira].token", path),
                 _ => {}
             },
+            Section::Api => {
+                if key == "port" {
+                    // The port is a bare INTEGER (`port = 1988`), so
+                    // `split_pair` leaves it as an unreadable value (`None`, its
+                    // "not quoted" signal). The raw token after the `=` is
+                    // collected so it can be parsed as a number below; this also
+                    // accepts it quoted if the user writes it so. The same
+                    // duplicate guard as the other known keys.
+                    let raw = raw_value_after_eq(t).map(|s| s.to_string());
+                    replace_key(
+                        &mut api_port,
+                        Entry { value: raw, line: n },
+                        "[api].port",
+                        path,
+                    );
+                }
+            }
             Section::Mapping => {
                 if let Some(p) = pending.as_mut() {
                     match key {
@@ -465,6 +526,12 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
 
     check_one_to_one(&mappings, path)?;
 
+    // The API is OPTIONAL: with no readable `[api].port`, `api` is `None` and
+    // ckan opens no listener. A port WRITTEN but wrong (empty, non-numeric, 0 or
+    // out of range) IS a fatal error: the user asked for the API on purpose, and
+    // starting silently without it would hide a typo that leaves the API off.
+    let api = build_api(&api_port, path)?;
+
     let mut cfg = Config {
         jira: JiraConfig {
             // Sin barra final: `jira.rs` construye las rutas concatenando y
@@ -474,6 +541,7 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
             token: Secret::new(token),
         },
         mappings: mappings.into_iter().map(|(m, _)| m).collect(),
+        api,
         path: path.to_path_buf(),
     };
     apply_env(&mut cfg)?;
@@ -678,6 +746,57 @@ fn split_pair(t: &str) -> Option<(&str, Option<String>)> {
     Some((key, value))
 }
 
+/// Builds the `[api]` section from the parsed port, or `None` if it was absent.
+///
+/// The ABSENCE of a port is `None`: the API off, the state of every
+/// `config.toml` that already exists. A port PRESENT but unreadable
+/// (non-numeric, 0, out of range) is a fatal error, because it was written on
+/// purpose and starting silently without it would hide the typo.
+fn build_api(api_port: &Option<Entry>, path: &Path) -> Result<Option<ApiConfig>, ConfigError> {
+    let Some(entry) = api_port else {
+        return Ok(None);
+    };
+    // `value` is `None` when the line was `port =` with nothing useful to the
+    // right; it is treated as an invalid port, which is what it is.
+    let raw = entry.value.clone().unwrap_or_default();
+    // Port 0 is rejected on purpose: it means "the system picks one", which for
+    // a control API with an agreed port (1988) makes no sense and would leave
+    // the coordinator not knowing where to connect. `u16` already caps the top
+    // at 65535.
+    match raw.trim().parse::<u16>() {
+        Ok(port) if port != 0 => Ok(Some(ApiConfig { port })),
+        _ => Err(ConfigError::InvalidPort {
+            path: path.to_path_buf(),
+            line: entry.line,
+            value: raw,
+        }),
+    }
+}
+
+/// The raw text after the first `=`, already trimmed and unquoted if quoted.
+///
+/// Used for the API port, which is a bare integer and so does not go through
+/// `unquote`. It accepts both forms (`port = 1988` and `port = "1988"`): if
+/// quoted, `unquote` strips it; if not, it is returned as is for the numeric
+/// parse to validate. `None` if there is no `=` or nothing useful to the right.
+fn raw_value_after_eq(t: &str) -> Option<&str> {
+    let eq = t.find('=')?;
+    let rest = t[eq + 1..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    // `port = "1988"` is as valid as `port = 1988`. If quoted, the quotes are
+    // trimmed, which are ASCII and fall on a char boundary; this returns a
+    // borrowed view (`&str`) instead of the `String` `unquote` gives, so the
+    // signature does not change. If not, it is returned as is and the numeric
+    // parse decides whether it holds.
+    if unquote(rest).is_some() {
+        Some(rest.trim_matches('"'))
+    } else {
+        Some(rest)
+    }
+}
+
 /// Desentrecomilla un valor. Solo comillas dobles en una sola linea.
 fn unquote(s: &str) -> Option<String> {
     let b = s.as_bytes();
@@ -754,6 +873,58 @@ repo = "/home/ubuntu/me/vortextual.com"
                 },
             ]
         );
+    }
+
+    #[test]
+    fn without_an_api_section_the_api_is_off() {
+        // The user's real file has no `[api]`: the API must stay off (`None`),
+        // which is what makes `ckan --jira` open no thread and take no port.
+        let c = parse(REAL, &p()).expect("must parse");
+        assert_eq!(c.api, None);
+    }
+
+    #[test]
+    fn an_api_section_with_a_port_turns_it_on() {
+        let src = format!("{}\n[api]\nport = 1988\n", REAL);
+        let c = parse(&src, &p()).expect("must parse");
+        assert_eq!(c.api, Some(ApiConfig { port: 1988 }));
+    }
+
+    #[test]
+    fn the_api_port_may_be_quoted_or_bare() {
+        let bare = format!("{}\n[api]\nport = 1988\n", REAL);
+        let quoted = format!("{}\n[api]\nport = \"1988\"\n", REAL);
+        assert_eq!(
+            parse(&bare, &p()).unwrap().api,
+            parse(&quoted, &p()).unwrap().api
+        );
+        assert_eq!(parse(&bare, &p()).unwrap().api, Some(ApiConfig { port: 1988 }));
+    }
+
+    #[test]
+    fn a_non_numeric_api_port_is_rejected() {
+        // Written on purpose but wrong: we abort instead of starting with the
+        // API silently off, which would hide the typo.
+        let src = format!("{}\n[api]\nport = nope\n", REAL);
+        let err = parse(&src, &p()).expect_err("a bad port must abort");
+        assert!(matches!(err, ConfigError::InvalidPort { .. }));
+    }
+
+    #[test]
+    fn port_zero_is_rejected() {
+        // 0 means "the system picks one", which leaves the coordinator not
+        // knowing where to connect. It is not a valid port for this API.
+        let src = format!("{}\n[api]\nport = 0\n", REAL);
+        let err = parse(&src, &p()).expect_err("port 0 must abort");
+        assert!(matches!(err, ConfigError::InvalidPort { .. }));
+    }
+
+    #[test]
+    fn a_port_out_of_range_is_rejected() {
+        // 70000 > 65535: outside the range of a TCP port. `u16::parse` rejects it.
+        let src = format!("{}\n[api]\nport = 70000\n", REAL);
+        let err = parse(&src, &p()).expect_err("an out-of-range port must abort");
+        assert!(matches!(err, ConfigError::InvalidPort { .. }));
     }
 
     #[test]

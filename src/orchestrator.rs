@@ -7366,10 +7366,13 @@ pub(crate) mod tests {
                 .and_then(|n| n.to_str())
                 .unwrap_or_default()
                 .to_string();
-            // `jira.rs` es el UNICO al que se le permite, y es donde vive el
-            // comentario del hito. Que sea el unico es justamente lo que hace
-            // comprobable el resto.
-            if name == "jira.rs" || test_only.contains(&name) {
+            // `jira.rs` is the ONLY one allowed to REACH OUT to the network (it
+            // talks to Jira Cloud). `api.rs` is set apart from the generic sweep
+            // but NOT unchecked: it listens on loopback and cannot connect out,
+            // and that is verified by its own probe below
+            // (`api_only_listens_on_loopback`). These two being the only ones
+            // with network capability is what makes the rest checkable.
+            if name == "jira.rs" || name == "api.rs" || test_only.contains(&name) {
                 continue;
             }
             let src = std::fs::read_to_string(&path).expect("el fuente se lee");
@@ -7427,6 +7430,59 @@ pub(crate) mod tests {
             !mutated.contains("mira produccion"),
             "sonda: `strip_comments` tiene que quitar los comentarios: {:?}",
             mutated
+        );
+    }
+
+    #[test]
+    fn api_only_listens_on_loopback_and_never_connects_out() {
+        // THE COUNTERPART OF `no_module_outside_jira_speaks_http` FOR `api.rs`.
+        //
+        // `api.rs` is exempt from the generic sweep because it needs
+        // `TcpListener` and `TcpStream` to serve the API. But exempt is not
+        // unchecked: the API LISTENS on loopback, NEVER reaches out to the
+        // network. This probe measures exactly that over the module's production
+        // code, so the exemption does not become a hole through which `api.rs`
+        // ends up connecting to production.
+        //
+        // What is forbidden is the capability to REACH OUT: the HTTP client, the
+        // UDP socket, arbitrary address resolution, and `connect(`, which is what
+        // opens a connection OUTWARD; `bind`/`accept` only accept inward. And on
+        // top of that the bind must be loopback: no `0.0.0.0`.
+        let api = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("api.rs"),
+        )
+        .expect("api.rs is read");
+        let prod = match api.find("\nmod tests {") {
+            Some(i) => &api[..i],
+            None => match api.find("\n#[cfg(test)]\nmod tests {") {
+                Some(i) => &api[..i],
+                None => &api[..],
+            },
+        };
+        let code = strip_comments(prod);
+        // The OUTBOUND vectors. `TcpListener`/`TcpStream` are NOT here: they are
+        // what a server needs, and accepting is not connecting.
+        let outbound = ["ureq", "UdpSocket", "ToSocketAddrs", "connect(", "0.0.0.0"];
+        for needle in outbound {
+            assert!(
+                !code.contains(needle),
+                "\"{}\" appears in the production code of api.rs: the API must \
+                 LISTEN on loopback, never reach out to the network. An outbound \
+                 capability here breaks \"ckan does not touch production\".",
+                needle
+            );
+        }
+        // CONTROL PROBE: the API must really be binding loopback, or the sweep
+        // above would pass over a module that does nothing.
+        assert!(
+            code.contains("Ipv4Addr::LOCALHOST"),
+            "probe: api.rs must bind loopback explicitly; otherwise this probe \
+             does not measure the bind it claims to measure."
+        );
+        assert!(
+            code.contains("TcpListener::bind"),
+            "probe: api.rs must bind a TcpListener; otherwise there is no server \
+             to check."
         );
     }
 

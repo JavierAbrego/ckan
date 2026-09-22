@@ -723,6 +723,18 @@ pub struct App {
     /// `merge_pending` y por lo mismo: `run_publish` habla por red (push + PR) y
     /// bloquea segundos, asi que se pinta el aviso ANTES de ejecutar.
     pub publish_pending: Option<Publish>,
+    /// THE SHARED MAILBOX OF THE HTTP API, if the API is on.
+    ///
+    /// `None` when there is no `[api].port` in the config: the API is off,
+    /// `main.rs` started no thread and there is no one here to write to. This is
+    /// the usual state and what keeps plain `ckan` byte for byte identical.
+    ///
+    /// When present, it is the `Arc<Mutex<ApiSnapshot>>` the API accept thread
+    /// reads. The TUI REWRITES it on every refresh (end of `apply_refresh`) with
+    /// an immutable snapshot of the board; the API thread locks the mutex for the
+    /// instant it takes to clone what it serves. App NEVER crosses the thread:
+    /// what travels is this mailbox, not `&App` (which is not `Send`).
+    api_snapshot: Option<std::sync::Arc<std::sync::Mutex<crate::api::ApiSnapshot>>>,
     /// Cuantas lineas lleva desplazada la ayuda.
     ///
     /// # POR QUE ESTO EXISTE
@@ -1156,6 +1168,10 @@ impl App {
             start_pending: None,
             merge_pending: None,
             publish_pending: None,
+            // Off until `main.rs` attaches the API mailbox, and only if
+            // `[api].port` is in the config. Plain `ckan` leaves it `None` and
+            // nothing changes.
+            api_snapshot: None,
             help_scroll: 0,
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
@@ -1518,6 +1534,121 @@ impl App {
             self.live_panes = live;
         }
         self.clamp();
+        // At the END of the refresh, with panes and board already up to date,
+        // rewrite the snapshot the API serves. Here and not earlier: each
+        // story's `has_pane` comes from the pane list this refresh just settled,
+        // so doing it earlier would serve last round's snapshot. If the API is
+        // off (`None`) it costs nothing.
+        self.publish_api_snapshot();
+    }
+
+    /// Rewrites the API mailbox with a fresh snapshot of the board, if the API
+    /// is on. Does nothing when `api_snapshot` is `None` (API off).
+    ///
+    /// Locks the mutex for the instant it takes to overwrite the contents. A
+    /// poisoned mutex (another thread panicking while holding the lock) is NOT
+    /// propagated: the TUI refresh must not fall over because of the API. The
+    /// snapshot is left un-updated and the API thread serves the previous one,
+    /// which is a degree better than taking the interface down.
+    fn publish_api_snapshot(&self) {
+        let Some(handle) = &self.api_snapshot else {
+            return;
+        };
+        let snap = self.build_api_snapshot();
+        if let Ok(mut guard) = handle.lock() {
+            *guard = snap;
+        }
+    }
+
+    /// Attaches the shared API mailbox and publishes the first snapshot.
+    ///
+    /// `main.rs` calls it after starting the API thread, and ONLY when
+    /// `[api].port` is configured. It publishes once right away so the first API
+    /// call (which can arrive before the first 2 s refresh) does not see an empty
+    /// board.
+    pub fn attach_api(&mut self, handle: std::sync::Arc<std::sync::Mutex<crate::api::ApiSnapshot>>) {
+        self.api_snapshot = Some(handle);
+        self.publish_api_snapshot();
+    }
+
+    /// Builds the immutable snapshot of the board the API serves.
+    ///
+    /// It is a FLAT copy decoupled from the internal types: the fields are those
+    /// of the coordinator contract (`api.rs`), not those of `Story` or
+    /// `ProjectLane`. Outside Jira mode there are no projects, so the snapshot is
+    /// empty: plain `ckan` has no story board to serve.
+    ///
+    /// `running` = how many stories in this project have a live pane, across all
+    /// columns: the cap of 3 is about live sessions, not the size of the In
+    /// Progress column, so a card moved there by hand with no pane does not
+    /// count. `pending` = only what the coordinator may START, that is stories
+    /// in the startable column (Col::Todo, where To Do / Backlog / Open / New
+    /// land) that do NOT yet have a live pane behind them; In Review, Blocked
+    /// and Done are never pending because they are not startable. `has_pane` =
+    /// whether that story has a live pane, resolved by the same path as the
+    /// card (the assignment registry and, failing that, the title mark), so the
+    /// API and the TUI count the same.
+    pub fn build_api_snapshot(&self) -> crate::api::ApiSnapshot {
+        use crate::api::{ApiProject, ApiSnapshot, ApiStory};
+        let Source::Jira(j) = &self.source else {
+            return ApiSnapshot {
+                projects: Vec::new(),
+            };
+        };
+        let projects = j
+            .board
+            .lanes
+            .iter()
+            .map(|lane| {
+                let mut stories = Vec::new();
+                let mut pending = Vec::new();
+                let mut running = 0usize;
+                for col in [Col::Todo, Col::InProgress, Col::Waiting] {
+                    for s in lane.stories_in(col) {
+                        // The live pane is resolved by the same path the card
+                        // uses: a marked pane (`Marked`) or one alive without a
+                        // mark yet (`Silent`) counts; a dead one (`None`) does
+                        // not.
+                        let has_pane = matches!(
+                            self.pane_for_story(&s.key),
+                            StoryPane::Marked(_) | StoryPane::Silent
+                        );
+                        // A running development is one with a live session, in
+                        // any column: the cap of 3 is about live panes, not the
+                        // size of the In Progress column. A card moved there by
+                        // hand, with no pane, is not a running development.
+                        if has_pane {
+                            running += 1;
+                        }
+                        // `pending` is only what the coordinator may START: a
+                        // story in the startable column (Col::Todo, where To
+                        // Do / Backlog / Open / New land) that has no live pane.
+                        // In Review and Blocked land in Col::Waiting and are not
+                        // startable (they wait for the user), so they never
+                        // become pending.
+                        if col == Col::Todo && !has_pane {
+                            pending.push(s.key.clone());
+                        }
+                        stories.push(ApiStory {
+                            key: s.key.clone(),
+                            project: lane.key.clone(),
+                            // The VISIBLE name as is (`In Progress`), not the
+                            // internal column: the coordinator wants the name the
+                            // human sees on the card.
+                            state: s.status.clone(),
+                            has_pane,
+                        });
+                    }
+                }
+                ApiProject {
+                    key: lane.key.clone(),
+                    running,
+                    pending,
+                    stories,
+                }
+            })
+            .collect();
+        ApiSnapshot { projects }
     }
 
     /// Mensaje que el modo continuous escribe cuando la sesion se para. Ademas
@@ -7356,6 +7487,126 @@ mod tests {
             assignments: Assignments::default(),
             gh: crate::github::Gh::unusable(),
         }))
+    }
+
+    #[test]
+    fn the_api_snapshot_carries_the_visible_state_and_counts_live_panes() {
+        // RM-9 in "In Progress", RM-12 in "To Do", no live panes. The state
+        // that travels is the VISIBLE name as is, not the internal column.
+        let a = jira_app("In Progress");
+        let snap = a.build_api_snapshot();
+        assert_eq!(snap.projects.len(), 1);
+        let p = &snap.projects[0];
+        assert_eq!(p.key, "RM");
+        // `running` counts live panes, not the In Progress column. RM-9 sits in
+        // In Progress but has no pane, so nothing is running.
+        assert_eq!(p.running, 0);
+        // Only the startable column feeds `pending`. RM-12 (To Do) can be
+        // started; RM-9 (In Progress) is not startable, so it is not pending.
+        assert_eq!(p.pending, vec!["RM-12".to_string()]);
+        let rm9 = p.stories.iter().find(|s| s.key == "RM-9").unwrap();
+        assert_eq!(rm9.state, "In Progress");
+        assert_eq!(rm9.project, "RM");
+        assert!(!rm9.has_pane);
+    }
+
+    #[test]
+    fn a_blocked_story_with_no_pane_is_not_pending() {
+        // H1: "Blocked" lands in Col::Waiting, which is not startable. Even with
+        // no live pane, a Blocked story is waiting for the user, so the
+        // coordinator must never see it as something it can start.
+        let a = jira_app("Blocked");
+        let snap = a.build_api_snapshot();
+        let p = &snap.projects[0];
+        // Only RM-12 (To Do) is pending. RM-9 (Blocked) is not.
+        assert_eq!(p.pending, vec!["RM-12".to_string()]);
+        let rm9 = p.stories.iter().find(|s| s.key == "RM-9").unwrap();
+        assert_eq!(rm9.state, "Blocked");
+        assert!(!rm9.has_pane);
+        // Nothing has a pane, so nothing is running.
+        assert_eq!(p.running, 0);
+    }
+
+    #[test]
+    fn an_in_review_story_with_no_pane_is_not_pending() {
+        // H1 again: "In Review" also lands in Col::Waiting. It is not startable
+        // either, so it must not appear in `pending`.
+        let a = jira_app("In Review");
+        let snap = a.build_api_snapshot();
+        let p = &snap.projects[0];
+        assert_eq!(p.pending, vec!["RM-12".to_string()]);
+        assert_eq!(p.running, 0);
+    }
+
+    #[test]
+    fn an_in_progress_story_with_no_pane_does_not_count_as_running() {
+        // H3: a card dragged to In Progress by hand, with no live session, must
+        // not inflate `running`. The cap of 3 is about live panes.
+        let a = jira_app("In Progress");
+        let snap = a.build_api_snapshot();
+        let p = &snap.projects[0];
+        let rm9 = p.stories.iter().find(|s| s.key == "RM-9").unwrap();
+        assert_eq!(rm9.state, "In Progress");
+        assert!(!rm9.has_pane);
+        assert_eq!(p.running, 0);
+    }
+
+    #[test]
+    fn a_story_with_a_live_pane_counts_as_running_in_any_column() {
+        // H3: `running` counts live panes across every column, not the size of
+        // the In Progress column. RM-9 sits in Waiting (Blocked) but has a live
+        // pane, so it is a running development all the same.
+        let mut a = jira_app("Blocked");
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%7".into(),
+                worktree_path: "/x".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        a.live_panes = vec!["%7".into()];
+        let snap = a.build_api_snapshot();
+        let p = &snap.projects[0];
+        let rm9 = p.stories.iter().find(|s| s.key == "RM-9").unwrap();
+        assert!(rm9.has_pane);
+        assert_eq!(p.running, 1);
+        // A Blocked story is never pending, pane or not.
+        assert_eq!(p.pending, vec!["RM-12".to_string()]);
+    }
+
+    #[test]
+    fn a_story_with_a_live_pane_is_not_pending_and_has_a_pane() {
+        // With a live session behind it, RM-9 is already under way: it does not
+        // count as startable and its `has_pane` is true. This is what separates
+        // `pending` from the full list of stories.
+        let mut a = jira_app("In Progress");
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%7".into(),
+                worktree_path: "/x".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        a.live_panes = vec!["%7".into()];
+        let snap = a.build_api_snapshot();
+        let p = &snap.projects[0];
+        assert_eq!(p.pending, vec!["RM-12".to_string()]);
+        let rm9 = p.stories.iter().find(|s| s.key == "RM-9").unwrap();
+        assert!(rm9.has_pane);
+        let rm12 = p.stories.iter().find(|s| s.key == "RM-12").unwrap();
+        assert!(!rm12.has_pane);
+    }
+
+    #[test]
+    fn the_tmux_board_has_no_api_projects() {
+        // Plain `ckan` has no story board: the API snapshot is empty, which is
+        // what an API that only makes sense in Jira mode serves.
+        let a = App::empty(shared_empty_state(), Source::Tmux);
+        assert!(a.build_api_snapshot().projects.is_empty());
     }
 
     #[test]
