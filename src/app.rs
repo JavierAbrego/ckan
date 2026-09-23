@@ -499,6 +499,12 @@ pub struct Start {
     /// Estado actual de la tarjeta. Decide si hay que llamar a Jira o no.
     pub status: String,
     pub project_key: String,
+    /// The production/dev URL from the `[[mapping]]`, when known. Copied here for
+    /// the same reason as the rest: what the user accepts must be what runs. Not
+    /// used as a url at startup; only its PRESENCE tells the goal's preview block
+    /// whether the project has a domain of its own (per-project alias) or not
+    /// (generic alias). See `StoryRef::prod_url`.
+    pub prod_url: Option<String>,
     pub repo: PathBuf,
     pub worktree_path: PathBuf,
     /// La rama en la que se va a trabajar de verdad. En un worktree que ya
@@ -4636,11 +4642,17 @@ impl App {
         // el usuario lo dejo en otra rama, ahi es donde va a arrancar Claude, y
         // ensenar la nominal seria prometer algo que no ocurre.
         let branch = crate::worktree::branch_preview(&repo, &worktree_path, &nominal_branch);
+        // The project's `prod_url`, when the `[[mapping]]` carries it. Resolved
+        // from the SAME map the production check decides on, not a parallel rule.
+        // Its presence, not its value, picks the tunnel alias in the goal's
+        // preview block.
+        let prod_url = j.prod_urls.get(&project_key).cloned();
         Ok(Start {
             story_key: story.key.clone(),
             summary: story.summary.clone(),
             status: story.status.clone(),
             project_key,
+            prod_url,
             worktree_path,
             branch,
             nominal_branch,
@@ -4692,6 +4704,7 @@ impl App {
             summary: &s.summary,
             status: &s.status,
             project_key: &s.project_key,
+            prod_url: s.prod_url.as_deref(),
             attachments: &s.attachments,
             description: &s.description,
             description_truncated: s.description_truncated,
@@ -7633,6 +7646,7 @@ mod tests {
             summary: "Arreglar el reproductor".into(),
             status: "To Do".into(),
             project_key: "RM".into(),
+            prod_url: None,
             repo: PathBuf::from("/nope"),
             worktree_path: PathBuf::from("/nope-rm-9"),
             branch: "feat/rm-9".into(),
@@ -9938,6 +9952,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             summary: "Arreglar el reproductor".into(),
             status: "To Do".into(),
             project_key: "RM".into(),
+            prod_url: None,
             repo,
             worktree_path: "/x".into(),
             branch: "feat/rm-9".into(),
@@ -10050,6 +10065,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             summary: "Arreglar el reproductor".into(),
             status: "To Do".into(),
             project_key: "RM".into(),
+            prod_url: None,
             repo,
             worktree_path: "/x".into(),
             branch: "feat/rm-9".into(),
@@ -15863,6 +15879,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             summary: "Arreglar el reproductor".into(),
             status: "In Review".into(),
             project_key: "RM".into(),
+            prod_url: None,
             repo,
             worktree_path: "/x".into(),
             branch: "feat/rm-9".into(),
@@ -16606,6 +16623,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             summary: s.summary.clone(),
             status: s.status.clone(),
             project_key: s.project_key.clone(),
+            prod_url: s.prod_url.clone(),
             repo: s.repo.clone(),
             worktree_path: s.worktree_path.clone(),
             branch: s.branch.clone(),

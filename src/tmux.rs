@@ -734,6 +734,25 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_line_under_done_does_not_break_the_reader() {
+        // PREVIEW-01: a story session that publishes a preview writes the URL as a
+        // SECOND line `preview: <url>` under the first line `done`. `parse_signal`
+        // takes the first line as the verb and, for `done`, ignores the rest, so
+        // the extra line rides the existing signal without a new IPC and without
+        // changing this reader. If this ever regressed, the coordinator would stop
+        // seeing sessions as finished.
+        assert_eq!(
+            parse_signal("done\npreview: https://tunnel1.javi.one\n"),
+            Some(Signal::Done)
+        );
+        // And with no trailing newline, the shape a `printf` leaves.
+        assert_eq!(
+            parse_signal("done\npreview: https://dev1.revolucionmusic.com"),
+            Some(Signal::Done)
+        );
+    }
+
+    #[test]
     fn the_reason_is_everything_after_the_first_line() {
         assert_eq!(
             parse_signal("blocked\nNecesito la API key de Stripe.\n"),

@@ -4151,6 +4151,7 @@ mod tests {
             summary: "Arreglar el reproductor".into(),
             status: "To Do".into(),
             project_key: "RM".into(),
+            prod_url: None,
             repo: std::path::PathBuf::from("/home/me/revolucionmusic.com"),
             worktree_path: std::path::PathBuf::from("/home/me/revolucionmusic.com-rm-9"),
             branch: "feat/rm-9".into(),
@@ -4185,6 +4186,7 @@ mod tests {
             summary: "Arreglar el reproductor cuando cambia de pista".into(),
             status: "To Do".into(),
             project_key: "RM".into(),
+            prod_url: None,
             repo: std::path::PathBuf::from("/home/me/revolucionmusic.com"),
             worktree_path: std::path::PathBuf::from(
                 "/home/me/work/proyectos/revolucionmusic.com-rm-9",

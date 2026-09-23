@@ -192,6 +192,72 @@ uncommitted changes, because the Pull Request would be opened over work that is
 missing. Uncommitted work does not get published.
 ";
 
+/// The stable marker the preview block starts with. A test greps for it, so it
+/// lives in a constant instead of being buried in the format string: the day the
+/// heading changes, the test changes with it and nothing drifts silently.
+const PREVIEW_MARKER: &str = "## Preview";
+
+/// The PREVIEW block that rides in `.ckan/story.md`, telling the pane to publish
+/// a URL so a human can SEE the work.
+///
+/// WHY IT IS TEXT AND ALWAYS INJECTED. ckan does not bring up tunnels; the pane
+/// does. And ckan does not branch on "is this a web app?" in Rust: a docs or
+/// library story reads the same block and answers honestly that there is nothing
+/// to preview. The one thing ckan knows and the pane cannot guess is the project
+/// key and whether the project has a dev domain, so that CONTEXT is interpolated
+/// and the pane picks the concrete alias.
+///
+/// `has_dev_domain` comes from whether the project's `[[mapping]]` carries a
+/// `prod_url` (see `StoryRef::prod_url`): known means the per-project alias
+/// `httptunnel-<proj>devN` maps to a recognisable domain, unknown means the
+/// generic `httptunnelN` (`https://tunnelN.javi.one`). ckan does NOT encode the
+/// tunnel table nor run ssh: it names the alias family and lets the pane resolve
+/// it with the httptunnel skill.
+///
+/// The URL rides the EXISTING signal as a second line `preview: <url>` under
+/// `done`; `tmux::parse_signal` splits on the first newline and ignores the rest
+/// for `done`, so the extra line does not break the reader.
+fn preview_block(project_key: &str, has_dev_domain: bool) -> String {
+    // The one line that differs by whether a dev domain is known. Both name
+    // `tunnels-in-use.sh --free` so the pane never steals a tunnel another agent
+    // is on; the difference is only WHICH alias family to reach for.
+    let alias_line = if has_dev_domain {
+        format!(
+            "This project ({proj}) has a dev domain, so use its per-project \
+             alias `httptunnel-{proj_lower}devN <port>` (dev1/2/3 on the project \
+             domain).",
+            proj = project_key,
+            proj_lower = project_key.to_lowercase(),
+        )
+    } else {
+        format!(
+            "This project ({proj}) has no dev domain, so use a generic tunnel \
+             alias `httptunnelN <port>` (https://tunnelN.javi.one).",
+            proj = project_key,
+        )
+    };
+    format!(
+        "{marker}\n\
+         \n\
+         When you have finished and your app runs locally, publish a preview so a \
+         human can see it:\n\
+         \n\
+         1. Start the app on a local port.\n\
+         2. Pick a FREE tunnel with the httptunnel skill's `tunnels-in-use.sh --free`.\n\
+         3. {alias_line}\n\
+         4. Put the public URL in your signal as a SECOND line `preview: <url>` \
+         under the first line `done`.\n\
+         \n\
+         Keep the tunnel up while the review lasts; free it when the story closes \
+         so it does not linger for the next one.\n\
+         \n\
+         If this story is not a runnable web app (a library, docs, a backend with \
+         no UI), say so in the signal instead of inventing a URL.\n",
+        marker = PREVIEW_MARKER,
+        alias_line = alias_line,
+    )
+}
+
 /// Cuantas imagenes como maximo se bajan de una story.
 ///
 /// SUPUESTO FRAGIL aislado aqui: es un tope de sentido comun, no un limite de
@@ -521,6 +587,12 @@ pub struct StoryRef<'a> {
     /// autotransicion no cuesta ninguna peticion.
     pub status: &'a str,
     pub project_key: &'a str,
+    /// The project's production/dev URL from the `[[mapping]]`, when known. `None`
+    /// when the project has no domain of its own. Not USED as a url here: only its
+    /// PRESENCE tells the preview block whether the session has a per-project
+    /// tunnel alias (`httptunnel-<proj>devN`) or falls back to the generic one
+    /// (`httptunnelN`). See `preview_block`.
+    pub prod_url: Option<&'a str>,
     /// Los adjuntos tal y como los trajo la carga del tablero. Se pasan enteros
     /// y sin filtrar: quien decide cuales valen es este modulo, y `list_stories`
     /// ya los trajo en la misma peticion, asi que no cuestan una llamada.
@@ -1127,6 +1199,13 @@ fn write_goal(worktree: &Path, story: &StoryRef) -> Goal {
         body.push_str("\n\n");
     }
     body.push_str(COMMIT_INSTRUCTION);
+
+    // The PREVIEW block last: it is the step AFTER the work is committed, so it
+    // reads last too. It is always injected; the pane decides whether it
+    // applies. `prod_url` being set is how ckan knows the project has a dev
+    // domain; ckan passes only that context and the key, never the tunnel table.
+    body.push_str("\n");
+    body.push_str(&preview_block(story.project_key, story.prod_url.is_some()));
 
     // Atomica (`.tmp` + rename) como el resto de escrituras del proyecto: una
     // escritura cortada a mitad dejaria media descripcion en el worktree, y la
@@ -3582,6 +3661,7 @@ pub(crate) mod tests {
             summary: "Arreglar el reproductor de audio",
             status: "To Do",
             project_key: "RM",
+            prod_url: None,
             attachments: &[],
             description: "",
             description_truncated: false,
@@ -3708,6 +3788,7 @@ pub(crate) mod tests {
             summary: "Añadir búsqueda 🔎 al índice",
             status: "To Do",
             project_key: "VT",
+            prod_url: None,
             attachments: &[],
             description: "",
             description_truncated: false,
@@ -3739,6 +3820,7 @@ pub(crate) mod tests {
             summary: r#"Fix "login" $(id) `whoami` ñ 🎸"#,
             status: "To Do",
             project_key: "RM",
+            prod_url: None,
             attachments: &[],
             description: "",
             description_truncated: false,
@@ -4387,6 +4469,7 @@ pub(crate) mod tests {
             summary: "Arreglar el reproductor de audio",
             status: "To Do",
             project_key: "RM",
+            prod_url: None,
             attachments: &list,
             description: "",
             description_truncated: false,
@@ -5164,6 +5247,82 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn the_goal_carries_the_preview_instruction() {
+        // PREVIEW-01, criterion 1: after `write_goal`, the `.ckan/story.md` carries
+        // the preview block. Measured AGAINST THE FILE, which is what the session
+        // opens as the `/manager` goal.
+        let root = scratch("story-preview-generic");
+        // No `prod_url`: the demo project (TC) has no dev domain, so it gets the
+        // generic alias `httptunnelN` (tunnelN.javi.one).
+        let story = StoryRef {
+            project_key: "TC",
+            prod_url: None,
+            ..story()
+        };
+        write_goal(&root, &story);
+        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+
+        // The stable marker that opens the block.
+        assert!(on_disk.contains(PREVIEW_MARKER), "missing marker:\n{}", on_disk);
+        // The interpolated project key, so the session knows which one it is.
+        assert!(on_disk.contains("TC"), "missing project key:\n{}", on_disk);
+        // The tool that picks a FREE tunnel, so it does not clash with another agent.
+        assert!(
+            on_disk.contains("tunnels-in-use.sh --free"),
+            "missing free-tunnel instruction:\n{}",
+            on_disk
+        );
+        // The generic vs dev-domain choice: no domain means the generic one.
+        assert!(
+            on_disk.contains("httptunnelN") && on_disk.contains("tunnelN.javi.one"),
+            "with no dev domain the session goes to the generic alias:\n{}",
+            on_disk
+        );
+        // The signal line the URL rides on: second line `preview: <url>`.
+        assert!(
+            on_disk.contains("preview: <url>"),
+            "missing signal-line instruction:\n{}",
+            on_disk
+        );
+        // And the honest way out when there is nothing to preview.
+        assert!(
+            on_disk.contains("not a runnable web app"),
+            "a story with no UI must be able to say so:\n{}",
+            on_disk
+        );
+    }
+
+    #[test]
+    fn a_project_with_a_dev_domain_gets_the_per_project_alias() {
+        // The other half of the choice: if the `[[mapping]]` carries `prod_url`, the
+        // project has a dev domain, so the session uses the per-project alias
+        // `httptunnel-<proj>devN` instead of the generic one. ckan does not encode
+        // the tunnel table: only the PRESENCE of the url changes the text.
+        let root = scratch("story-preview-dev-domain");
+        let story = StoryRef {
+            project_key: "RM",
+            prod_url: Some("https://revolucionmusic.com"),
+            ..story()
+        };
+        write_goal(&root, &story);
+        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+
+        assert!(on_disk.contains(PREVIEW_MARKER), "missing marker:\n{}", on_disk);
+        // The per-project alias, with the key lowercased where `<proj>` goes.
+        assert!(
+            on_disk.contains("httptunnel-rmdevN"),
+            "with a dev domain the session uses the per-project alias:\n{}",
+            on_disk
+        );
+        // And NOT the generic one, so there are no two contradicting instructions.
+        assert!(
+            !on_disk.contains("tunnelN.javi.one"),
+            "with a dev domain the generic one is not offered:\n{}",
+            on_disk
+        );
+    }
+
     /// Un worktree de mentira para las pruebas que tocan disco.
     ///
     /// Devuelve el GUARDA, no la ruta: es lo que hace que el directorio se recoja
@@ -5402,10 +5561,13 @@ pub(crate) mod tests {
             assert!(out.description.path.is_none(), "{:?} conto descripcion", empty);
             assert_eq!(out.description.lines, 0, "{:?}", empty);
             assert!(preview_description(empty).is_none(), "{:?}", empty);
-            // Y lo que si queda es el goal, con la instruccion y nada mas: ni una
-            // linea en blanco huerfana de la descripcion que no habia.
+            // Y lo que si queda ABRE con la instruccion y nada delante: ni una
+            // linea en blanco huerfana de la descripcion que no habia. El bloque
+            // de preview va SIEMPRE detras (PREVIEW-01), asi que no se compara la
+            // igualdad del fichero entero, sino que empieza por la instruccion.
             let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
-            assert_eq!(on_disk, COMMIT_INSTRUCTION, "{:?}", empty);
+            assert!(on_disk.starts_with(COMMIT_INSTRUCTION), "{:?}: {}", empty, on_disk);
+            assert!(on_disk.contains(PREVIEW_MARKER), "{:?}: {}", empty, on_disk);
         }
         let _ = std::fs::remove_dir_all(&root);
     }
