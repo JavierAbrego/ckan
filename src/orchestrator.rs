@@ -5261,7 +5261,7 @@ pub(crate) mod tests {
             ..story()
         };
         write_goal(&root, &story);
-        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("story.md must exist");
 
         // The stable marker that opens the block.
         assert!(on_disk.contains(PREVIEW_MARKER), "missing marker:\n{}", on_disk);
@@ -5306,7 +5306,7 @@ pub(crate) mod tests {
             ..story()
         };
         write_goal(&root, &story);
-        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("debe existir");
+        let on_disk = std::fs::read_to_string(root.join(STORY_FILE)).expect("story.md must exist");
 
         assert!(on_disk.contains(PREVIEW_MARKER), "missing marker:\n{}", on_disk);
         // The per-project alias, with the key lowercased where `<proj>` goes.
