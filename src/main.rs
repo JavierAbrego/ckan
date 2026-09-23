@@ -8,6 +8,7 @@ mod jira_check;
 mod orchestrator;
 mod store;
 mod transcript;
+mod trust;
 // Solo existe para la suite: es la raiz unica de los temporales de los tests, y
 // en el binario de release no tiene nada que hacer. Sin el `cfg` seria codigo
 // muerto y `cargo build --release` avisaria.

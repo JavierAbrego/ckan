@@ -40,6 +40,7 @@ use crate::github::{Gh, GhError};
 use crate::jira::{self, Attachment, JiraClient, JiraError};
 use crate::store::Assignment;
 use crate::tmux;
+use crate::trust;
 use crate::worktree::{self, WorktreeError};
 use std::path::Path;
 
@@ -741,6 +742,19 @@ fn open_pane(
     // El flag va DELANTE del mensaje: es una opcion de `claude`, y el mensaje es su
     // argumento posicional (el prompt). Invertirlo haria que `claude` tratara el
     // flag como parte del prompt.
+    //
+    // PRE-CONFIANZA, JUSTO ANTES DE ABRIR EL PANE. El flag de bypass se salta los
+    // PERMISOS pero NO el dialogo de confianza que Claude ensena la primera vez que
+    // abre una carpeta, y como cada story estrena worktree ese dialogo saldria
+    // SIEMPRE y colgaria el arranque esperando a un humano. Marcamos el worktree
+    // como de confianza en `~/.claude.json` antes de abrir. `cwd` es la misma ruta
+    // absoluta que recibe el pane, que es por la que Claude indexa la confianza.
+    //
+    // El resultado se IGNORA a proposito para el control de flujo: la pre-confianza
+    // NUNCA aborta la story. Si el fichero falta se crea; si esta corrupto se deja
+    // intacto; ante cualquier fallo el pane se abre igual y el humano acepta el
+    // dialogo a mano, como antes. Por eso el `let _`.
+    let _ = trust::ensure_trusted(&trust::claude_json_path(), Path::new(cwd));
     tmux::new_window_on(server, &title, cwd, CLAUDE_CMD, &[BYPASS_FLAG, &msg])
 }
 
