@@ -1302,6 +1302,12 @@ impl App {
             j.prod_urls = maps.prod_urls;
         }
         self.clamp();
+        // A Jira reload (`r`) lands here, not through refresh(), so re-publish the
+        // API snapshot with the fresh board. Without this the API thread keeps
+        // serving the pre-reload story states while the TUI shows the new ones.
+        // No-op when the API is off (handle None), like the call at the end of
+        // refresh() and in attach_api.
+        self.publish_api_snapshot();
     }
 
     /// Si el tablero no admite las acciones del tablero de tmux (prompts, notas,
@@ -7823,6 +7829,54 @@ mod tests {
         // what an API that only makes sense in Jira mode serves.
         let a = App::empty(shared_empty_state(), Source::Tmux);
         assert!(a.build_api_snapshot().projects.is_empty());
+    }
+
+    #[test]
+    fn a_jira_reload_re_publishes_the_api_snapshot() {
+        // APISYNC-01 regression guard. A reload (`r`) reaches set_jira_board, not
+        // refresh(), so the board changes but the API snapshot must be re-published
+        // there too. Otherwise the API thread keeps serving the pre-reload state.
+        let mut a = jira_app("To Do");
+        let handle = std::sync::Arc::new(std::sync::Mutex::new(a.build_api_snapshot()));
+        a.api_snapshot = Some(handle.clone());
+
+        // Before: RM-9 is To Do in the published snapshot.
+        let before = handle.lock().unwrap().clone();
+        let rm9_before = before.projects[0]
+            .stories
+            .iter()
+            .find(|s| s.key == "RM-9")
+            .unwrap();
+        assert_eq!(rm9_before.state, "To Do");
+
+        // Reload with a board where RM-9 has moved to In Progress.
+        a.set_jira_board(board_with("In Progress"), ProjectMaps::default());
+
+        // After: the PUBLISHED snapshot reflects the NEW state, not the old one.
+        let after = handle.lock().unwrap().clone();
+        let rm9_after = after.projects[0]
+            .stories
+            .iter()
+            .find(|s| s.key == "RM-9")
+            .unwrap();
+        assert_eq!(rm9_after.state, "In Progress");
+    }
+
+    #[test]
+    fn set_jira_board_with_the_api_off_does_not_panic() {
+        // The publish at the end of set_jira_board is a no-op when no snapshot
+        // handle is attached (API off). Reloading must not fall over.
+        let mut a = jira_app("To Do");
+        assert!(a.api_snapshot.is_none());
+        a.set_jira_board(board_with("In Progress"), ProjectMaps::default());
+        // Board still updated in memory even with the API off.
+        let snap = a.build_api_snapshot();
+        let rm9 = snap.projects[0]
+            .stories
+            .iter()
+            .find(|s| s.key == "RM-9")
+            .unwrap();
+        assert_eq!(rm9.state, "In Progress");
     }
 
     /// A Jira app whose RM lane holds `running` stories with live panes plus two
