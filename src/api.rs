@@ -115,28 +115,46 @@ pub enum ApiCommand {
 /// with fewer pieces.
 pub type CommandQueue = Arc<Mutex<Vec<ApiCommand>>>;
 
-/// Starts the API: binds the loopback address and spawns the accept loop.
+/// An already-bound control API socket, owned by this module.
 ///
-/// Returns `Ok(())` once the listener is bound and the accept thread is running;
-/// the accept thread lives for the process. A failed bind is NOT fatal: the
-/// caller logs it and the TUI keeps running, which is why the error is a plain
-/// string and nothing here calls `unwrap`/`expect` outside tests.
+/// This OPAQUE wrapper is what crosses the frontier: `bind` returns it to `main`
+/// and `serve` consumes it, so `main` can hold the bound port across the start of
+/// the TUI without ever naming the raw socket type. The socket stays inside
+/// `api.rs` (the whole point of the frontier): `main` only knows there is a bound
+/// handle, not what kind. The inner listener is private; nothing outside this
+/// module can accept, read or write on it.
+pub struct BoundApi(TcpListener);
+
+/// Binds the loopback control API port and hands the bound handle back to `main`.
+///
+/// This is the ONLY place the socket is bound, and it is called from the MAIN
+/// thread BEFORE the TUI takes the terminal: a busy port must abort ckan with a
+/// visible message, not be swallowed by the alternate screen or lost inside a
+/// spawned thread. The error is returned as a TYPED `io::Error` so `main` can
+/// tell `AddrInUse` (another ckan already holds the port) from any other failure
+/// (a permission error, say) and word the abort accordingly. `main` is the only
+/// caller, and only when `[api] port` is configured.
+pub fn bind(port: u16) -> std::io::Result<BoundApi> {
+    TcpListener::bind(address(port)).map(BoundApi)
+}
+
+/// Starts the accept loop over the handle `main` already bound.
+///
+/// The bind happened on the main thread (see `bind`) before the TUI started, so
+/// by the time we get here the port is ours. This only spawns the accepting
+/// thread, which lives for the process and just accepts connections; nothing
+/// here can fail, so there is no `Result`.
 ///
 /// The snapshot arrives as a shared handle the TUI keeps rewriting; this side
 /// only ever reads it under the lock. The command queue is the reverse channel:
 /// the write endpoints (`POST /start`) push commands here for the TUI to drain.
-/// `main.rs` is the only caller, and only when `[api] port` is configured.
 pub fn serve(
-    port: u16,
+    bound: BoundApi,
     snapshot: Arc<Mutex<ApiSnapshot>>,
     commands: CommandQueue,
     projects_root: PathBuf,
-) -> Result<(), String> {
-    let addr = address(port);
-    let listener = TcpListener::bind(addr)
-        .map_err(|e| format!("cannot bind the control API on {}: {}. Free the port or remove [api] from your config to disable the API.", addr, e))?;
-    accept_loop(listener, snapshot, commands, Arc::new(projects_root));
-    Ok(())
+) {
+    accept_loop(bound.0, snapshot, commands, Arc::new(projects_root));
 }
 
 /// Spawns the accepting thread. Split from `serve` so a test can drive the loop

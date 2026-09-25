@@ -130,12 +130,23 @@ fn main() -> io::Result<()> {
         (None, None)
     };
 
+    // The API port is bound HERE, on the main thread, BEFORE taking the
+    // terminal. A busy port must fail loudly: a zombie ckan left holding the
+    // port would otherwise keep serving stale data while this one starts its TUI
+    // anyway, and a coordinator hitting the port would read garbage without
+    // knowing. So on a bind failure we abort with a message on the still-normal
+    // screen and a non-zero exit, and only a listener that IS ours is handed to
+    // the TUI. Done before enable_raw_mode on purpose: the alternate screen would
+    // swallow the message. `None` when there is no `[api]` section: no bind, no
+    // change from before.
+    let listener = api.map(|api| bind_api_or_exit(api.port));
+
     enable_raw_mode()?;
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
     let mut term = Terminal::new(CrosstermBackend::new(out))?;
 
-    let res = run(&mut term, state, source, api);
+    let res = run(&mut term, state, source, listener);
 
     disable_raw_mode()?;
     execute!(
@@ -161,6 +172,55 @@ fn load_jira_or_exit(state: &store::StateDir) -> (Jira, Option<config::ApiConfig
             eprintln!("Run ckan --jira-check for a detailed diagnostic.");
             std::process::exit(1);
         }
+    }
+}
+
+/// Binds the control API port on the main thread, or aborts ckan with an
+/// actionable message and a non-zero exit.
+///
+/// Called BEFORE the terminal is taken, so the message lands on the normal
+/// screen instead of being swallowed by the alternate screen. Aborting (and not
+/// degrading to API-off or auto-picking another port) is the least-surprise
+/// choice: the coordinator targets a FIXED port, and a second ckan that could
+/// not bind must not start while a zombie keeps serving the port with stale data.
+///
+/// `AddrInUse` gets the "another ckan may be running" wording because that is by
+/// far the likeliest cause and it tells the person what to do; any OTHER error
+/// (a permission problem, say) shows the real error instead, so a person is not
+/// sent chasing a phantom second ckan.
+///
+/// The returned handle is `api::BoundApi`, opaque on purpose: `main` never names
+/// the raw socket type, keeping the socket frontier inside `api.rs` (a probe in
+/// `orchestrator.rs` asserts no module but `api.rs`/`jira.rs` names it).
+fn bind_api_or_exit(port: u16) -> api::BoundApi {
+    match api::bind(port) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("{}", bind_abort_message(port, &e));
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Picks the abort line for a failed API bind, given the port and the error.
+///
+/// Split out from `bind_api_or_exit` so the branch (the AddrInUse wording vs. the
+/// real error) is unit-testable WITHOUT binding a real socket: the committee
+/// dropped the socket-binding discriminant test as flaky, and this covers the
+/// same decision from a plain `io::Error`.
+///
+/// `AddrInUse` is by far the likeliest failure (a zombie ckan still holding the
+/// port), so it gets the actionable "another ckan may be running" wording. Any
+/// OTHER error (a permission problem, say) shows the real error instead, so a
+/// person is not sent chasing a phantom second ckan.
+fn bind_abort_message(port: u16, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::AddrInUse {
+        format!(
+            "ckan: API port {} already in use; another ckan may be running. Close it or change [api].port.",
+            port
+        )
+    } else {
+        format!("ckan: cannot bind the API port {}: {}", port, e)
     }
 }
 
@@ -319,23 +379,20 @@ fn run<B: Backend>(
     term: &mut Terminal<B>,
     state: store::StateDir,
     jira: Option<Jira>,
-    api: Option<config::ApiConfig>,
+    listener: Option<api::BoundApi>,
 ) -> io::Result<()> {
     let mut app = match jira {
         Some(j) => App::new_jira(state, j),
         None => App::new(state),
     };
-    // The API is started ONLY if `[api].port` is configured. With no `[api]`,
-    // `api` is `None`, no listener or thread is opened, and the port stays free:
-    // that is what keeps `ckan` and `ckan --jira` without `[api]` identical to
-    // before.
-    //
-    // A failure to bind the port does NOT take the TUI down: it is reported via
-    // the status and the board goes on. It is the rule of the whole Jira view:
-    // degrade with a notice, do not close the board over a step that does not
-    // stop work.
-    if let Some(api) = api {
-        start_api(&mut app, api.port);
+    // The API runs ONLY if `[api].port` was configured, in which case `main`
+    // already bound the port on the main thread and handed the listener down
+    // here. With no `[api]`, `listener` is `None`, no thread is opened and the
+    // port stays free: that is what keeps `ckan` and `ckan --jira` without
+    // `[api]` identical to before. A busy port never reaches this point: `main`
+    // aborted before the TUI.
+    if let Some(listener) = listener {
+        start_api(&mut app, listener);
     }
     let mut last = Instant::now();
 
@@ -473,33 +530,28 @@ fn run<B: Backend>(
     }
 }
 
-/// Starts the API thread and attaches the snapshot mailbox to it.
+/// Starts the API thread over the already-bound listener and attaches the
+/// snapshot mailbox to it.
 ///
 /// The HTTP stays in `api.rs`, which is where it cannot leave; here we only
-/// create the shared mailbox, bind the port and hand it to `App` so it rewrites
-/// it on every refresh. If binding the port fails (most commonly, the port
-/// already taken) it is reported via the status and the TUI goes on: the API is
-/// an extra control surface, not something the board cannot work without.
-fn start_api(app: &mut App, port: u16) {
+/// create the shared mailbox and hand it to `App` so it rewrites it on every
+/// refresh. The port was already bound by `main` on the main thread before the
+/// TUI, so there is no bind (and no failure) left to handle: a busy port aborted
+/// ckan before we ever got here. This side only spawns the accept loop.
+fn start_api(app: &mut App, listener: api::BoundApi) {
     use std::sync::{Arc, Mutex};
     // First snapshot already built, so an API call before the first refresh does
     // not see an empty board.
     let snapshot = Arc::new(Mutex::new(app.build_api_snapshot()));
     // The reverse queue: the API thread pushes write commands (`Start`) onto it,
-    // the TUI drains it in its loop. Created empty; only attached to `App` if the
-    // listener actually starts.
+    // the TUI drains it in its loop.
     let commands: api::CommandQueue = Arc::new(Mutex::new(Vec::new()));
     // The Claude projects root the transcript reader walks. Resolved once here,
     // from `$HOME`, and handed to the API thread as a parameter so the reader
     // never touches the environment itself (a test points it at a temp dir).
     let projects_root = transcript::claude_projects_root();
-    match api::serve(port, Arc::clone(&snapshot), Arc::clone(&commands), projects_root) {
-        Ok(()) => app.attach_api(snapshot, commands),
-        // The handles are not attached if the listener did not start: with no
-        // thread to read the snapshot or push commands, rewriting them on every
-        // refresh would be work for no one.
-        Err(e) => app.status = format!("control API off: {}", e),
-    }
+    api::serve(listener, Arc::clone(&snapshot), Arc::clone(&commands), projects_root);
+    app.attach_api(snapshot, commands);
 }
 
 /// EL DESPACHADOR DE TECLAS. Todo lo que el usuario pulsa entra por aqui.
@@ -913,5 +965,44 @@ fn on_tmux_board_key(app: &mut App, k: KeyEvent, _ctrl: bool) {
         }
         KeyCode::Enter => app.focus_selected(),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addr_in_use_gets_the_actionable_another_ckan_message() {
+        // The likeliest cause of a bind failure is a second ckan already holding
+        // the port, so this branch names it and says what to do. Built from a
+        // plain io::Error, no socket bound (the socket-binding discriminant test
+        // was dropped as flaky; this covers the same decision).
+        let e = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        let msg = bind_abort_message(1989, &e);
+        assert!(msg.contains("1989"), "names the port: {}", msg);
+        assert!(msg.contains("already in use"), "says busy: {}", msg);
+        assert!(msg.contains("another ckan"), "names the likely cause: {}", msg);
+        assert!(msg.contains("[api].port"), "says how to fix it: {}", msg);
+    }
+
+    #[test]
+    fn other_bind_errors_show_the_real_error_not_the_another_ckan_text() {
+        // A non-AddrInUse failure (a permission problem, say) must show the real
+        // error, so a person is not sent chasing a phantom second ckan.
+        let e = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let msg = bind_abort_message(1989, &e);
+        assert!(msg.contains("1989"), "names the port: {}", msg);
+        assert!(
+            !msg.contains("another ckan"),
+            "must not blame a second ckan: {}",
+            msg
+        );
+        // It carries the actual error's own text, distinct from the AddrInUse line.
+        assert!(
+            msg.contains(&e.to_string()),
+            "shows the real error: {}",
+            msg
+        );
     }
 }
