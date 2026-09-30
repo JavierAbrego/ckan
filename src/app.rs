@@ -1641,6 +1641,13 @@ impl App {
                         started += 1;
                     }
                 }
+                // A `Reload` just requests the same reload the `r` key does. The
+                // actual load_board + set_jira_board (which re-publishes the
+                // snapshot) runs in the main loop's reload block on the next
+                // iteration, so nothing here reads Jira or touches the board:
+                // this only sets the flag the loop already checks. Several
+                // Reloads collapse to one pending flag, which is idempotent.
+                crate::api::ApiCommand::Reload => self.request_jira_reload(),
             }
         }
         started
@@ -8032,6 +8039,46 @@ mod tests {
         let started = a.run_api_start("RM-404");
         assert!(!started);
         assert!(a.status.contains("RM-404"), "notice: {}", a.status);
+    }
+
+    #[test]
+    fn draining_a_reload_sets_the_reload_flag() {
+        // POST /refresh enqueues a Reload; the drain must request the same reload
+        // the `r` key does (set jira_reload_pending), which the main loop then
+        // runs. The drain itself starts nothing, so it returns 0.
+        let mut a = jira_app_with_running(0);
+        let snap = std::sync::Arc::new(std::sync::Mutex::new(crate::api::ApiSnapshot {
+            projects: Vec::new(),
+        }));
+        let q: crate::api::CommandQueue =
+            std::sync::Arc::new(std::sync::Mutex::new(vec![crate::api::ApiCommand::Reload]));
+        a.attach_api(snap, std::sync::Arc::clone(&q));
+        assert!(!a.jira_reload_pending);
+
+        let started = a.drain_api_commands();
+        assert_eq!(started, 0, "a reload starts no story");
+        assert!(a.jira_reload_pending, "the drain must request the reload");
+        assert!(q.lock().unwrap().is_empty(), "the queue is drained");
+    }
+
+    #[test]
+    fn draining_two_reloads_leaves_a_single_pending_reload() {
+        // Several POST /refresh in a row: two Reloads drain cleanly and collapse
+        // to one pending reload flag (idempotent), no crash.
+        let mut a = jira_app_with_running(0);
+        let snap = std::sync::Arc::new(std::sync::Mutex::new(crate::api::ApiSnapshot {
+            projects: Vec::new(),
+        }));
+        let q: crate::api::CommandQueue = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            crate::api::ApiCommand::Reload,
+            crate::api::ApiCommand::Reload,
+        ]));
+        a.attach_api(snap, std::sync::Arc::clone(&q));
+
+        let started = a.drain_api_commands();
+        assert_eq!(started, 0);
+        assert!(a.jira_reload_pending);
+        assert!(q.lock().unwrap().is_empty());
     }
 
     #[test]

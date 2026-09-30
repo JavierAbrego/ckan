@@ -107,6 +107,10 @@ pub const RUNNING_CAP: usize = 3;
 pub enum ApiCommand {
     /// Start a development for this story, the same effect as the `s` key.
     Start { key: String },
+    /// Re-read the board from Jira, the same effect as the `r` key. Carries no
+    /// data: the reload is global, and the TUI runs the one reload path
+    /// (`request_jira_reload`), which re-publishes the API snapshot.
+    Reload,
 }
 
 /// The shared command queue handle. `Arc<Mutex<Vec<ApiCommand>>>`: the API
@@ -312,6 +316,15 @@ fn route(
         }
         return Route::NotFound("no story key in the path (use POST /start/<KEY>)".into());
     }
+    // `POST /refresh`: the `r` key over the API. The simpler sibling of `/start`:
+    // no key, no validation beyond the method, just enqueue a `Reload`. `GET
+    // /refresh` is a `405`, like `GET /start`.
+    if path == "/refresh" {
+        if method != "POST" {
+            return Route::MethodNotAllowed;
+        }
+        return post_refresh(commands);
+    }
     Route::NotFound("not found".into())
 }
 
@@ -467,6 +480,32 @@ fn post_start(
 
     queue.push(ApiCommand::Start { key: key.to_string() });
     Route::Accepted(accepted_body(key))
+}
+
+/// Serves `POST /refresh`: pushes a `Reload` command and answers `202`. The
+/// simpler sibling of `post_start`: there is no key and nothing to validate, so
+/// it just enqueues. The TUI drains the queue and does the real reload by the
+/// same path as the `r` key, which re-publishes the snapshot; the coordinator
+/// then reads `GET /stories` to see the fresh board.
+///
+/// A reload is idempotent, so a `Reload` is enqueued even if one is already
+/// pending: several `POST /refresh` in a row drain to a single reload each loop
+/// and cause no duplicate harm. Not de-duplicated the way `/start` is, because
+/// there is no key to key it on and no cost to a redundant reload.
+fn post_refresh(commands: &Mutex<Vec<ApiCommand>>) -> Route {
+    let mut queue = match commands.lock() {
+        Ok(g) => g,
+        Err(_) => return Route::Unreadable,
+    };
+    queue.push(ApiCommand::Reload);
+    Route::Accepted(refresh_accepted_body())
+}
+
+/// The `202` body for `POST /refresh`, `{"status":"accepted"}`. No key, unlike
+/// `accepted_body`: the reload is global. Built by hand for the same reason,
+/// so it cannot itself fail.
+fn refresh_accepted_body() -> String {
+    "{\"status\":\"accepted\"}".to_string()
 }
 
 /// The `202` body, `{"status":"accepted","key":"..."}`. Built by hand and not
@@ -939,6 +978,76 @@ mod tests {
         assert!(raw.starts_with("HTTP/1.1 409 Conflict"), "status: {}", raw);
         assert!(raw.contains(r#""error""#));
         assert!(q.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn post_refresh_enqueues_a_reload_and_returns_202() {
+        // POST /refresh needs no snapshot state: it just pushes a Reload and
+        // answers the accepted contract (no key, unlike /start).
+        let snap = Mutex::new(sample());
+        let q = empty_queue();
+        match route("POST", "/refresh", &snap, &q, &no_root()) {
+            Route::Accepted(body) => {
+                assert_eq!(body, r#"{"status":"accepted"}"#);
+            }
+            other => panic!("expected 202 Accepted, got {:?}", route_kind(&other)),
+        }
+        assert_eq!(*q.lock().unwrap(), vec![ApiCommand::Reload]);
+    }
+
+    #[test]
+    fn get_refresh_is_a_405() {
+        // The wrong method on /refresh is a 405, like GET /start.
+        let snap = Mutex::new(sample());
+        let q = empty_queue();
+        assert!(matches!(
+            route("GET", "/refresh", &snap, &q, &no_root()),
+            Route::MethodNotAllowed
+        ));
+        assert!(q.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn several_post_refresh_enqueue_several_reloads() {
+        // A reload is idempotent, so /refresh does not de-dup the way /start
+        // does: two POSTs enqueue two Reloads, and the drain collapses them to
+        // one pending reload (covered in app.rs).
+        let snap = Mutex::new(sample());
+        let q = empty_queue();
+        assert!(matches!(
+            route("POST", "/refresh", &snap, &q, &no_root()),
+            Route::Accepted(_)
+        ));
+        assert!(matches!(
+            route("POST", "/refresh", &snap, &q, &no_root()),
+            Route::Accepted(_)
+        ));
+        assert_eq!(
+            *q.lock().unwrap(),
+            vec![ApiCommand::Reload, ApiCommand::Reload]
+        );
+    }
+
+    #[test]
+    fn post_refresh_over_the_socket_returns_202_and_queues() {
+        // A real POST over the socket: 202, the accepted body without a key, and
+        // a Reload on the shared queue.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let snap = Arc::new(Mutex::new(sample()));
+        let q: CommandQueue = Arc::new(Mutex::new(Vec::new()));
+        accept_loop(listener, snap, Arc::clone(&q), Arc::new(no_root()));
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"POST /refresh HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 202 Accepted"), "status: {}", raw);
+        assert!(raw.contains(r#"{"status":"accepted"}"#));
+        assert!(raw.contains("Content-Type: application/json"));
+        assert_eq!(*q.lock().unwrap(), vec![ApiCommand::Reload]);
     }
 
     // --- GET /transcript/<KEY> -------------------------------------------

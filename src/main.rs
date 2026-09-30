@@ -487,9 +487,12 @@ fn run<B: Backend>(
         // after. Draining here and not in `refresh` keeps a POST acted on within
         // one loop instead of waiting up to the 2 s refresh. If it started
         // anything, refresh right away so the snapshot the API serves reflects
-        // the new pane on the next poll.
+        // the new pane on the next poll. The notice is generic because the queue
+        // can hold a `Reload` too (POST /refresh): that one only sets
+        // `jira_reload_pending`, and the reload block above runs the actual
+        // re-read on the next loop iteration, overwriting the status then.
         if app.has_api_commands() {
-            app.status = "control API: starting a story…".into();
+            app.status = "control API: working…".into();
             term.draw(|f| ui::draw(f, &app))?;
             if app.drain_api_commands() > 0 {
                 app.refresh();
