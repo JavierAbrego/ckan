@@ -132,13 +132,30 @@ pub struct Mapping {
 /// meaning to, and that would change the behaviour of those who do not use the
 /// API. See the API architecture decision: off unless configured.
 ///
-/// It only carries the port. The address is NOT configurable: `api.rs` binds
-/// loopback (`127.0.0.1`) as a literal, and that is the security property of an
-/// API with no auth. Letting the host be chosen here would reopen that hole.
+/// It carries the port and the running cap. The address is NOT configurable:
+/// `api.rs` binds loopback (`127.0.0.1`) as a literal, and that is the security
+/// property of an API with no auth. Letting the host be chosen here would reopen
+/// that hole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiConfig {
     pub port: u16,
+    /// The hard cap of developments running at once per project, enforced by
+    /// `POST /start/<KEY>` (see `api.rs`). Written as
+    /// `running_cap = <n>` in `[api]`; `DEFAULT_RUNNING_CAP` when absent, so
+    /// every `[api]` section written before the key existed keeps the cap of 3
+    /// it always had.
+    pub running_cap: usize,
 }
+
+/// The running cap when `[api]` does not write `running_cap`. It is the value
+/// the cap had while it was a constant, so leaving the key out changes nothing.
+pub const DEFAULT_RUNNING_CAP: usize = 3;
+
+/// The accepted range for `[api].running_cap`. 0 would make every start a 409
+/// (an API that can never start anything is a typo, not a setting), and the top
+/// bound keeps a typo like `30` from launching a swarm of agents against one
+/// repo at once.
+pub const RUNNING_CAP_RANGE: std::ops::RangeInclusive<usize> = 1..=10;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -170,6 +187,15 @@ pub enum ConfigError {
     /// or outside 1..=65535). It was written on purpose, so we abort instead of
     /// starting with the API silently off.
     InvalidPort {
+        path: PathBuf,
+        line: usize,
+        value: String,
+    },
+    /// `[api].running_cap` is written but is not an integer in
+    /// `RUNNING_CAP_RANGE` (empty, non-numeric, 0, too big). Same philosophy as
+    /// `InvalidPort`: it was written on purpose, so we abort instead of silently
+    /// falling back to the default cap.
+    InvalidRunningCap {
         path: PathBuf,
         line: usize,
         value: String,
@@ -234,6 +260,18 @@ Write it as port = 1988, or remove the [api] section to turn the API off.",
                 path.display(),
                 line,
                 value
+            ),
+            ConfigError::InvalidRunningCap { path, line, value } => write!(
+                f,
+                "{}:{}: [api].running_cap must be a whole number between {} and {}; got \"{}\". \
+Write it as running_cap = {}, or remove the line to use the default of {}.",
+                path.display(),
+                line,
+                RUNNING_CAP_RANGE.start(),
+                RUNNING_CAP_RANGE.end(),
+                value,
+                DEFAULT_RUNNING_CAP,
+                DEFAULT_RUNNING_CAP
             ),
             ConfigError::InsecureUrl { origin, url } => {
                 match origin {
@@ -420,6 +458,8 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
     // keys: collected here and validated at the end. Its absence is NOT an
     // error, it is the API off.
     let mut api_port: Option<Entry> = None;
+    // The running cap, if `[api]` writes it. Its absence is the default cap.
+    let mut api_running_cap: Option<Entry> = None;
 
     // Cada `[[mapping]]` acumula en `pending` hasta que llega el siguiente
     // bloque o se acaba el fichero; entonces se valida y se vuelca aqui, con la
@@ -468,21 +508,19 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
                 _ => {}
             },
             Section::Api => {
-                if key == "port" {
-                    // The port is a bare INTEGER (`port = 1988`), so
-                    // `split_pair` leaves it as an unreadable value (`None`, its
-                    // "not quoted" signal). The raw token after the `=` is
-                    // collected so it can be parsed as a number below; this also
-                    // accepts it quoted if the user writes it so. The same
-                    // duplicate guard as the other known keys.
-                    let raw = raw_value_after_eq(t).map(|s| s.to_string());
-                    replace_key(
-                        &mut api_port,
-                        Entry { value: raw, line: n },
-                        "[api].port",
-                        path,
-                    );
-                }
+                // Both keys are bare INTEGERS (`port = 1988`,
+                // `running_cap = 3`), so `split_pair` leaves them as an
+                // unreadable value (`None`, its "not quoted" signal). The raw
+                // token after the `=` is collected so it can be parsed as a
+                // number below; this also accepts it quoted if the user writes
+                // it so. The same duplicate guard as the other known keys.
+                let (slot, name) = match key {
+                    "port" => (&mut api_port, "[api].port"),
+                    "running_cap" => (&mut api_running_cap, "[api].running_cap"),
+                    _ => continue,
+                };
+                let raw = raw_value_after_eq(t).map(|s| s.to_string());
+                replace_key(slot, Entry { value: raw, line: n }, name, path);
             }
             Section::Mapping => {
                 if let Some(p) = pending.as_mut() {
@@ -530,7 +568,7 @@ fn parse(raw: &str, path: &Path) -> Result<Config, ConfigError> {
     // ckan opens no listener. A port WRITTEN but wrong (empty, non-numeric, 0 or
     // out of range) IS a fatal error: the user asked for the API on purpose, and
     // starting silently without it would hide a typo that leaves the API off.
-    let api = build_api(&api_port, path)?;
+    let api = build_api(&api_port, &api_running_cap, path)?;
 
     let mut cfg = Config {
         jira: JiraConfig {
@@ -746,13 +784,22 @@ fn split_pair(t: &str) -> Option<(&str, Option<String>)> {
     Some((key, value))
 }
 
-/// Builds the `[api]` section from the parsed port, or `None` if it was absent.
+/// Builds the `[api]` section from the parsed port and running cap, or `None`
+/// if the port was absent.
 ///
 /// The ABSENCE of a port is `None`: the API off, the state of every
 /// `config.toml` that already exists. A port PRESENT but unreadable
 /// (non-numeric, 0, out of range) is a fatal error, because it was written on
-/// purpose and starting silently without it would hide the typo.
-fn build_api(api_port: &Option<Entry>, path: &Path) -> Result<Option<ApiConfig>, ConfigError> {
+/// purpose and starting silently without it would hide the typo. The running
+/// cap follows the same rule: absent is `DEFAULT_RUNNING_CAP`, written but
+/// invalid is fatal. It is validated even without a port, so a typo in it never
+/// hides behind an API that happens to be off today.
+fn build_api(
+    api_port: &Option<Entry>,
+    api_running_cap: &Option<Entry>,
+    path: &Path,
+) -> Result<Option<ApiConfig>, ConfigError> {
+    let running_cap = build_running_cap(api_running_cap, path)?;
     let Some(entry) = api_port else {
         return Ok(None);
     };
@@ -764,8 +811,27 @@ fn build_api(api_port: &Option<Entry>, path: &Path) -> Result<Option<ApiConfig>,
     // the coordinator not knowing where to connect. `u16` already caps the top
     // at 65535.
     match raw.trim().parse::<u16>() {
-        Ok(port) if port != 0 => Ok(Some(ApiConfig { port })),
+        Ok(port) if port != 0 => Ok(Some(ApiConfig { port, running_cap })),
         _ => Err(ConfigError::InvalidPort {
+            path: path.to_path_buf(),
+            line: entry.line,
+            value: raw,
+        }),
+    }
+}
+
+/// Parses `[api].running_cap`: `DEFAULT_RUNNING_CAP` when absent, the number
+/// when it is a whole number in `RUNNING_CAP_RANGE`, a fatal error otherwise.
+fn build_running_cap(entry: &Option<Entry>, path: &Path) -> Result<usize, ConfigError> {
+    let Some(entry) = entry else {
+        return Ok(DEFAULT_RUNNING_CAP);
+    };
+    // `None` is `running_cap =` with nothing to the right: invalid, like an
+    // empty port.
+    let raw = entry.value.clone().unwrap_or_default();
+    match raw.trim().parse::<usize>() {
+        Ok(cap) if RUNNING_CAP_RANGE.contains(&cap) => Ok(cap),
+        _ => Err(ConfigError::InvalidRunningCap {
             path: path.to_path_buf(),
             line: entry.line,
             value: raw,
@@ -887,7 +953,7 @@ repo = "/home/ubuntu/me/vortextual.com"
     fn an_api_section_with_a_port_turns_it_on() {
         let src = format!("{}\n[api]\nport = 1988\n", REAL);
         let c = parse(&src, &p()).expect("must parse");
-        assert_eq!(c.api, Some(ApiConfig { port: 1988 }));
+        assert_eq!(c.api, Some(ApiConfig { port: 1988, running_cap: DEFAULT_RUNNING_CAP }));
     }
 
     #[test]
@@ -898,7 +964,7 @@ repo = "/home/ubuntu/me/vortextual.com"
             parse(&bare, &p()).unwrap().api,
             parse(&quoted, &p()).unwrap().api
         );
-        assert_eq!(parse(&bare, &p()).unwrap().api, Some(ApiConfig { port: 1988 }));
+        assert_eq!(parse(&bare, &p()).unwrap().api, Some(ApiConfig { port: 1988, running_cap: DEFAULT_RUNNING_CAP }));
     }
 
     #[test]
@@ -925,6 +991,84 @@ repo = "/home/ubuntu/me/vortextual.com"
         let src = format!("{}\n[api]\nport = 70000\n", REAL);
         let err = parse(&src, &p()).expect_err("an out-of-range port must abort");
         assert!(matches!(err, ConfigError::InvalidPort { .. }));
+    }
+
+    #[test]
+    fn without_running_cap_the_cap_is_the_default_of_3() {
+        // Every `[api]` written before the key existed must keep the cap it
+        // always had.
+        let src = format!("{}\n[api]\nport = 1988\n", REAL);
+        let api = parse(&src, &p()).unwrap().api.unwrap();
+        assert_eq!(DEFAULT_RUNNING_CAP, 3);
+        assert_eq!(api.running_cap, 3);
+    }
+
+    #[test]
+    fn a_valid_running_cap_is_read() {
+        let src = format!("{}\n[api]\nport = 1988\nrunning_cap = 5\n", REAL);
+        let api = parse(&src, &p()).unwrap().api;
+        assert_eq!(api, Some(ApiConfig { port: 1988, running_cap: 5 }));
+    }
+
+    #[test]
+    fn the_running_cap_may_be_quoted_or_bare() {
+        let bare = format!("{}\n[api]\nport = 1988\nrunning_cap = 7\n", REAL);
+        let quoted = format!("{}\n[api]\nport = 1988\nrunning_cap = \"7\"\n", REAL);
+        assert_eq!(parse(&bare, &p()).unwrap().api.unwrap().running_cap, 7);
+        assert_eq!(parse(&quoted, &p()).unwrap().api.unwrap().running_cap, 7);
+    }
+
+    #[test]
+    fn the_running_cap_bounds_are_accepted() {
+        for cap in [1, 10] {
+            let src = format!("{}\n[api]\nport = 1988\nrunning_cap = {}\n", REAL, cap);
+            assert_eq!(parse(&src, &p()).unwrap().api.unwrap().running_cap, cap);
+        }
+    }
+
+    #[test]
+    fn an_invalid_running_cap_is_rejected() {
+        // Written on purpose but wrong: abort instead of silently using the
+        // default. 0 would block every start, 11 is over the ceiling, and the
+        // rest are not whole numbers.
+        for bad in ["0", "11", "nope", "-1", "2.5", "\"\""] {
+            let src = format!("{}\n[api]\nport = 1988\nrunning_cap = {}\n", REAL, bad);
+            let err = parse(&src, &p()).expect_err("a bad running_cap must abort");
+            assert!(
+                matches!(err, ConfigError::InvalidRunningCap { .. }),
+                "{} must be InvalidRunningCap, got {:?}",
+                bad,
+                err
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("[api].running_cap"), "names the key: {}", msg);
+        }
+    }
+
+    #[test]
+    fn an_empty_running_cap_is_rejected() {
+        let src = format!("{}\n[api]\nport = 1988\nrunning_cap =\n", REAL);
+        let err = parse(&src, &p()).expect_err("an empty running_cap must abort");
+        assert!(matches!(err, ConfigError::InvalidRunningCap { .. }));
+    }
+
+    #[test]
+    fn a_duplicate_running_cap_keeps_the_last_value() {
+        // Same rule as a duplicate port: the last line wins (with a warning on
+        // stderr), it is not a fatal error.
+        let src = format!(
+            "{}\n[api]\nport = 1988\nrunning_cap = 2\nrunning_cap = 4\n",
+            REAL
+        );
+        assert_eq!(parse(&src, &p()).unwrap().api.unwrap().running_cap, 4);
+    }
+
+    #[test]
+    fn an_invalid_running_cap_is_rejected_even_without_a_port() {
+        // A typo in the cap must not hide behind an API that is off today.
+        let src = format!("{}\n[api]\nrunning_cap = 0\n", REAL);
+        let err = parse(&src, &p()).expect_err("a bad running_cap must abort");
+        assert!(matches!(err, ConfigError::InvalidRunningCap { .. }));
     }
 
     #[test]

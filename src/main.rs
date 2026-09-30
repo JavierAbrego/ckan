@@ -138,8 +138,9 @@ fn main() -> io::Result<()> {
     // screen and a non-zero exit, and only a listener that IS ours is handed to
     // the TUI. Done before enable_raw_mode on purpose: the alternate screen would
     // swallow the message. `None` when there is no `[api]` section: no bind, no
-    // change from before.
-    let listener = api.map(|api| bind_api_or_exit(api.port));
+    // change from before. The running cap travels with the bound listener, so
+    // the one place that starts the API also hands `App` the cap it enforces.
+    let listener = api.map(|api| (bind_api_or_exit(api.port), api.running_cap));
 
     enable_raw_mode()?;
     let mut out = io::stdout();
@@ -379,7 +380,7 @@ fn run<B: Backend>(
     term: &mut Terminal<B>,
     state: store::StateDir,
     jira: Option<Jira>,
-    listener: Option<api::BoundApi>,
+    listener: Option<(api::BoundApi, usize)>,
 ) -> io::Result<()> {
     let mut app = match jira {
         Some(j) => App::new_jira(state, j),
@@ -391,8 +392,8 @@ fn run<B: Backend>(
     // port stays free: that is what keeps `ckan` and `ckan --jira` without
     // `[api]` identical to before. A busy port never reaches this point: `main`
     // aborted before the TUI.
-    if let Some(listener) = listener {
-        start_api(&mut app, listener);
+    if let Some((listener, running_cap)) = listener {
+        start_api(&mut app, listener, running_cap);
     }
     let mut last = Instant::now();
 
@@ -541,7 +542,11 @@ fn run<B: Backend>(
 /// refresh. The port was already bound by `main` on the main thread before the
 /// TUI, so there is no bind (and no failure) left to handle: a busy port aborted
 /// ckan before we ever got here. This side only spawns the accept loop.
-fn start_api(app: &mut App, listener: api::BoundApi) {
+///
+/// `running_cap` is `[api] running_cap` (3 by default). It goes to `App`, which
+/// enforces it against live state and publishes it in every snapshot as `cap`,
+/// which is how the API thread gets the same number for its early `409`.
+fn start_api(app: &mut App, listener: api::BoundApi, running_cap: usize) {
     use std::sync::{Arc, Mutex};
     // First snapshot already built, so an API call before the first refresh does
     // not see an empty board.
@@ -554,7 +559,7 @@ fn start_api(app: &mut App, listener: api::BoundApi) {
     // never touches the environment itself (a test points it at a temp dir).
     let projects_root = transcript::claude_projects_root();
     api::serve(listener, Arc::clone(&snapshot), Arc::clone(&commands), projects_root);
-    app.attach_api(snapshot, commands);
+    app.attach_api(snapshot, commands, running_cap);
 }
 
 /// EL DESPACHADOR DE TECLAS. Todo lo que el usuario pulsa entra por aqui.

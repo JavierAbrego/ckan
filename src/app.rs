@@ -748,6 +748,14 @@ pub struct App {
     /// `&mut App`; the API thread only ever pushes. This is how a control-API
     /// write reaches `App` without the API thread ever holding `&App`.
     api_commands: Option<crate::api::CommandQueue>,
+    /// The hard cap of running developments per project, from `[api]
+    /// running_cap` (`config::DEFAULT_RUNNING_CAP`, 3, when absent). Set by
+    /// `attach_api` together with the two handles above; the default stays
+    /// while the API is off, where nothing reads it. It is the ONE value both
+    /// enforcement sites use: `run_api_start` checks it against live state, and
+    /// `build_api_snapshot` publishes it as `cap` so the API thread checks the
+    /// same number against the snapshot.
+    api_running_cap: usize,
     /// Cuantas lineas lleva desplazada la ayuda.
     ///
     /// # POR QUE ESTO EXISTE
@@ -1186,6 +1194,7 @@ impl App {
             // nothing changes.
             api_snapshot: None,
             api_commands: None,
+            api_running_cap: crate::config::DEFAULT_RUNNING_CAP,
             help_scroll: 0,
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
@@ -1580,19 +1589,24 @@ impl App {
         }
     }
 
-    /// Attaches the two shared API handles and publishes the first snapshot.
+    /// Attaches the two shared API handles and the running cap, and publishes
+    /// the first snapshot.
     ///
     /// `main.rs` calls it after starting the API thread, and ONLY when
     /// `[api].port` is configured. `snapshot` is the read mailbox the API thread
     /// serves; `commands` is the reverse queue it pushes write commands onto for
-    /// the TUI to drain. It publishes once right away so the first API call
-    /// (which can arrive before the first 2 s refresh) does not see an empty
-    /// board.
+    /// the TUI to drain; `running_cap` is `[api] running_cap`. The cap is set
+    /// BEFORE publishing, so the very first snapshot already carries the
+    /// configured `cap` the API thread checks. It publishes once right away so
+    /// the first API call (which can arrive before the first 2 s refresh) does
+    /// not see an empty board.
     pub fn attach_api(
         &mut self,
         snapshot: std::sync::Arc<std::sync::Mutex<crate::api::ApiSnapshot>>,
         commands: crate::api::CommandQueue,
+        running_cap: usize,
     ) {
+        self.api_running_cap = running_cap;
         self.api_snapshot = Some(snapshot);
         self.api_commands = Some(commands);
         self.publish_api_snapshot();
@@ -1679,12 +1693,12 @@ impl App {
         // drain). Resolve the project from the board so the cap is checked even
         // if building the start would later fail.
         if let Some(project_key) = self.project_for_story(key) {
-            if self.running_for_project(&project_key) >= crate::api::RUNNING_CAP {
+            if self.running_for_project(&project_key) >= self.api_running_cap {
                 self.status = format!(
                     "control API: not starting {} - project {} is at its cap of {}",
                     key,
                     project_key,
-                    crate::api::RUNNING_CAP
+                    self.api_running_cap
                 );
                 return false;
             }
@@ -1721,7 +1735,8 @@ impl App {
     }
 
     /// How many of a project's stories have a live pane RIGHT NOW. This is the
-    /// live authority for the cap of 3: the same "a running development is one
+    /// live authority for the running cap (`[api] running_cap`, 3 by default):
+    /// the same "a running development is one
     /// with a live pane" rule that `build_api_snapshot` uses for `running`, read
     /// straight off the board here so the drain does not depend on a snapshot
     /// that may be stale.
@@ -1754,7 +1769,7 @@ impl App {
     /// empty: plain `ckan` has no story board to serve.
     ///
     /// `running` = how many stories in this project have a live pane, across all
-    /// columns: the cap of 3 is about live sessions, not the size of the In
+    /// columns: the running cap is about live sessions, not the size of the In
     /// Progress column, so a card moved there by hand with no pane does not
     /// count. `pending` = only what the coordinator may START, that is stories
     /// in the startable column (Col::Todo, where To Do / Backlog / Open / New
@@ -1762,7 +1777,9 @@ impl App {
     /// and Done are never pending because they are not startable. `has_pane` =
     /// whether that story has a live pane, resolved by the same path as the
     /// card (the assignment registry and, failing that, the title mark), so the
-    /// API and the TUI count the same.
+    /// API and the TUI count the same. `cap` = the configured running cap
+    /// (`api_running_cap`), the same for every project, so the coordinator reads
+    /// the cap ckan enforces and the API thread checks the same number.
     pub fn build_api_snapshot(&self) -> crate::api::ApiSnapshot {
         use crate::api::{ApiProject, ApiSnapshot, ApiStory};
         let Source::Jira(j) = &self.source else {
@@ -1789,7 +1806,7 @@ impl App {
                             StoryPane::Marked(_) | StoryPane::Silent
                         );
                         // A running development is one with a live session, in
-                        // any column: the cap of 3 is about live panes, not the
+                        // any column: the running cap is about live panes, not the
                         // size of the In Progress column. A card moved there by
                         // hand, with no pane, is not a running development.
                         if has_pane {
@@ -1828,6 +1845,7 @@ impl App {
                 ApiProject {
                     key: lane.key.clone(),
                     running,
+                    cap: self.api_running_cap,
                     pending,
                     stories,
                 }
@@ -7770,7 +7788,7 @@ mod tests {
     #[test]
     fn an_in_progress_story_with_no_pane_does_not_count_as_running() {
         // H3: a card dragged to In Progress by hand, with no live session, must
-        // not inflate `running`. The cap of 3 is about live panes.
+        // not inflate `running`. The running cap is about live panes.
         let a = jira_app("In Progress");
         let snap = a.build_api_snapshot();
         let p = &snap.projects[0];
@@ -8017,6 +8035,53 @@ mod tests {
     }
 
     #[test]
+    fn draining_honors_a_configured_cap_other_than_3() {
+        // The live re-check uses the configured cap, not a constant. With a cap
+        // of 2, a project at 2 running refuses the start at the gate.
+        let mut a = jira_app_with_running(2);
+        a.api_running_cap = 2;
+        assert!(!a.run_api_start("RM-90"));
+        assert!(
+            a.status.contains("at its cap of 2"),
+            "the notice names the configured cap: {}",
+            a.status
+        );
+
+        // With a cap of 5, a project at 3 running passes the gate. The start
+        // then fails further on only because no repo is mapped in this fixture,
+        // which proves the cap was not what stopped it.
+        let mut a = jira_app_with_running(3);
+        a.api_running_cap = 5;
+        assert!(!a.run_api_start("RM-90"));
+        assert!(
+            !a.status.contains("at its cap"),
+            "a cap of 5 must not refuse a project at 3: {}",
+            a.status
+        );
+        assert!(a.status.contains("cannot start RM-90"), "notice: {}", a.status);
+    }
+
+    #[test]
+    fn the_snapshot_publishes_the_configured_cap() {
+        // `/stories` carries the cap ckan enforces: the default before the API
+        // is attached, the configured one after.
+        let mut a = jira_app_with_running(1);
+        assert!(a
+            .build_api_snapshot()
+            .projects
+            .iter()
+            .all(|p| p.cap == crate::config::DEFAULT_RUNNING_CAP));
+        let snap = std::sync::Arc::new(std::sync::Mutex::new(crate::api::ApiSnapshot {
+            projects: Vec::new(),
+        }));
+        let q: crate::api::CommandQueue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        a.attach_api(std::sync::Arc::clone(&snap), q, 7);
+        let published = snap.lock().unwrap().clone();
+        assert!(!published.projects.is_empty());
+        assert!(published.projects.iter().all(|p| p.cap == 7));
+    }
+
+    #[test]
     fn draining_an_already_running_story_does_not_start_it_again() {
         // A live pane appeared for the queued story since the POST. The drain
         // must not start it a second time.
@@ -8052,7 +8117,7 @@ mod tests {
         }));
         let q: crate::api::CommandQueue =
             std::sync::Arc::new(std::sync::Mutex::new(vec![crate::api::ApiCommand::Reload]));
-        a.attach_api(snap, std::sync::Arc::clone(&q));
+        a.attach_api(snap, std::sync::Arc::clone(&q), crate::config::DEFAULT_RUNNING_CAP);
         assert!(!a.jira_reload_pending);
 
         let started = a.drain_api_commands();
@@ -8073,7 +8138,7 @@ mod tests {
             crate::api::ApiCommand::Reload,
             crate::api::ApiCommand::Reload,
         ]));
-        a.attach_api(snap, std::sync::Arc::clone(&q));
+        a.attach_api(snap, std::sync::Arc::clone(&q), crate::config::DEFAULT_RUNNING_CAP);
 
         let started = a.drain_api_commands();
         assert_eq!(started, 0);

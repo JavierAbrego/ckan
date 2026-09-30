@@ -7,7 +7,8 @@
 //!
 //! It serves `GET /stories`, which returns the whole board as JSON in a single
 //! call, and `POST /start/<KEY>`, which starts a development for a story (the
-//! same effect as the `s` key, with a hard cap of 3 running per project). There
+//! same effect as the `s` key, with a hard cap of running developments per
+//! project: `[api] running_cap`, 3 by default). There
 //! is no auth: it is a control surface for a coordinator running on the same
 //! machine, and that is why it binds the loopback address literally (see
 //! `address`).
@@ -45,7 +46,7 @@ fn address(port: u16) -> SocketAddr {
 /// The board as the coordinator reads it: one entry per project.
 ///
 /// FIXED FIELD NAMES (`projects`, and inside each project `key`, `running`,
-/// `pending`, `stories`): this is the contract with the coordinator skill and a
+/// `cap`, `pending`, `stories`): this is the contract with the coordinator skill and a
 /// rename breaks it. The struct is API-owned and decoupled from the internal
 /// board types on purpose, so a change to how ckan stores a story cannot leak
 /// into the wire format by accident.
@@ -61,6 +62,12 @@ pub struct ApiProject {
     pub key: String,
     /// How many of this project's stories are In Progress.
     pub running: usize,
+    /// The configured hard cap of running developments for this project
+    /// (`[api] running_cap`, 3 by default). Served so the coordinator reads the
+    /// cap ckan enforces instead of assuming one; and it is also the value
+    /// `POST /start` checks against, so the cap reaches the API thread through
+    /// the same snapshot as everything else it validates.
+    pub cap: usize,
     /// Keys of the stories that can be started (no live pane behind them yet).
     pub pending: Vec<String>,
     pub stories: Vec<ApiStory>,
@@ -89,14 +96,6 @@ pub struct ApiStory {
     #[serde(skip)]
     pub worktree: Option<String>,
 }
-
-/// The HARD CAP of concurrent running developments per project. The goal is
-/// "3 developments in parallel per project", so a fourth `POST /start` on a
-/// project already at three is refused. It is enforced TWICE: cheaply here in
-/// the API thread against the snapshot for the immediate `409`, and again as the
-/// authority in the TUI against live state on execute, because the state can
-/// change between enqueue and execute.
-pub const RUNNING_CAP: usize = 3;
 
 /// A command the API thread hands to the TUI to execute. The reverse of the read
 /// snapshot: the API thread PUSHES here, the TUI DRAINS it in its loop and acts
@@ -469,12 +468,18 @@ fn post_start(
         return Route::Conflict(format!("{} is already queued to start", key));
     }
 
-    // The cap, cheaply, against the snapshot: this is the immediate `409`. The
-    // TUI revalidates it against live state on execute, which is the authority.
-    if project.running >= RUNNING_CAP {
+    // THE HARD CAP of concurrent running developments per project: with the
+    // default of 3 ("3 developments in parallel per project"), a fourth
+    // `POST /start` on a project already at three is refused. The cap is
+    // configurable (`[api] running_cap`) and travels in the snapshot as
+    // `project.cap`. It is enforced TWICE: cheaply here against the snapshot for
+    // the immediate `409`, and again as the authority in the TUI against live
+    // state on execute (`App::run_api_start`), because the state can change
+    // between enqueue and execute.
+    if project.running >= project.cap {
         return Route::Conflict(format!(
             "project {} is at its cap of {} running developments",
-            project.key, RUNNING_CAP
+            project.key, project.cap
         ));
     }
 
@@ -651,6 +656,7 @@ mod tests {
             projects: vec![ApiProject {
                 key: "TC".into(),
                 running: 1,
+                cap: 3,
                 pending: vec!["TC-2".into(), "TC-3".into()],
                 stories: vec![story("TC-1", "TC", "In Progress", true)],
             }],
@@ -660,13 +666,14 @@ mod tests {
     /// A richer fixture for the `POST /start` checks: a project below the cap
     /// with a running story (`TC-1`), two startable ones (`TC-2`, `TC-3`), a
     /// blocked one (`TC-4`, present but not in `pending`), and a second project
-    /// (`ZZ`) already at the cap of 3.
+    /// (`ZZ`) already at the default cap of 3.
     fn start_sample() -> ApiSnapshot {
         ApiSnapshot {
             projects: vec![
                 ApiProject {
                     key: "TC".into(),
                     running: 1,
+                    cap: 3,
                     pending: vec!["TC-2".into(), "TC-3".into()],
                     stories: vec![
                         story("TC-1", "TC", "In Progress", true),
@@ -678,6 +685,7 @@ mod tests {
                 ApiProject {
                     key: "ZZ".into(),
                     running: 3,
+                    cap: 3,
                     pending: vec!["ZZ-9".into()],
                     stories: vec![
                         story("ZZ-1", "ZZ", "In Progress", true),
@@ -707,7 +715,7 @@ mod tests {
         // The exact root shape the coordinator parses. Field names are the
         // contract: if this drifts, the coordinator breaks.
         let body = serde_json::to_string(&sample()).unwrap();
-        let expected = r#"{"projects":[{"key":"TC","running":1,"pending":["TC-2","TC-3"],"stories":[{"key":"TC-1","project":"TC","state":"In Progress","has_pane":true}]}]}"#;
+        let expected = r#"{"projects":[{"key":"TC","running":1,"cap":3,"pending":["TC-2","TC-3"],"stories":[{"key":"TC-1","project":"TC","state":"In Progress","has_pane":true}]}]}"#;
         assert_eq!(body, expected);
     }
 
@@ -792,6 +800,35 @@ mod tests {
             other => panic!("expected 409 Conflict, got {:?}", route_kind(&other)),
         }
         assert!(q.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn post_start_honors_a_cap_other_than_3() {
+        // The cap is the configured one carried in the snapshot, not a
+        // constant. With a cap of 1, TC (1 running) is refused; with a cap of 5,
+        // ZZ (3 running) is accepted.
+        let mut snapshot = start_sample();
+        snapshot.projects[0].cap = 1;
+        snapshot.projects[1].cap = 5;
+        let snap = Mutex::new(snapshot);
+        let q = empty_queue();
+        match route("POST", "/start/TC-2", &snap, &q, &no_root()) {
+            Route::Conflict(msg) => {
+                assert!(msg.contains("cap of 1"), "message names the cap: {}", msg);
+            }
+            other => panic!("expected 409 Conflict, got {:?}", route_kind(&other)),
+        }
+        assert!(q.lock().unwrap().is_empty());
+        assert!(matches!(
+            route("POST", "/start/ZZ-9", &snap, &q, &no_root()),
+            Route::Accepted(_)
+        ));
+        assert_eq!(
+            *q.lock().unwrap(),
+            vec![ApiCommand::Start {
+                key: "ZZ-9".into()
+            }]
+        );
     }
 
     #[test]
@@ -1065,6 +1102,7 @@ mod tests {
             projects: vec![ApiProject {
                 key: "TC".into(),
                 running: 1,
+                cap: 3,
                 pending: vec![],
                 stories: vec![story_wt(key, "TC", "In Progress", true, wt)],
             }],
@@ -1116,6 +1154,7 @@ mod tests {
             projects: vec![ApiProject {
                 key: "TC".into(),
                 running: 0,
+                cap: 3,
                 pending: vec!["TC-2".into()],
                 stories: vec![story("TC-2", "TC", "To Do", false)],
             }],
