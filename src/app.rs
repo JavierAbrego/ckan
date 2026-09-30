@@ -750,7 +750,7 @@ pub struct App {
     api_commands: Option<crate::api::CommandQueue>,
     /// The hard cap of running developments per project, from `[api]
     /// running_cap` (`config::DEFAULT_RUNNING_CAP`, 3, when absent). Set by
-    /// `attach_api` together with the two handles above; the default stays
+    /// `set_api_running_cap` before the first snapshot is built; the default stays
     /// while the API is off, where nothing reads it. It is the ONE value both
     /// enforcement sites use: `run_api_start` checks it against live state, and
     /// `build_api_snapshot` publishes it as `cap` so the API thread checks the
@@ -1589,24 +1589,35 @@ impl App {
         }
     }
 
-    /// Attaches the two shared API handles and the running cap, and publishes
-    /// the first snapshot.
+    /// Sets the hard cap of running developments per project (`[api]
+    /// running_cap`).
+    ///
+    /// `main.rs` calls it FIRST, before it builds the initial snapshot and
+    /// spawns the API thread. The order matters: `build_api_snapshot` stamps
+    /// `cap` from this field, and the API thread checks `POST /start` against
+    /// the `cap` of whatever snapshot it serves. Setting the cap later (say in
+    /// `attach_api`) would leave the thread serving a first snapshot with the
+    /// default of 3 until the republish, which with `running_cap = 5` means a
+    /// spurious 409 on a project at 3 and a `/stories` that reports the wrong
+    /// cap.
+    pub fn set_api_running_cap(&mut self, running_cap: usize) {
+        self.api_running_cap = running_cap;
+    }
+
+    /// Attaches the two shared API handles and publishes the first snapshot.
     ///
     /// `main.rs` calls it after starting the API thread, and ONLY when
     /// `[api].port` is configured. `snapshot` is the read mailbox the API thread
     /// serves; `commands` is the reverse queue it pushes write commands onto for
-    /// the TUI to drain; `running_cap` is `[api] running_cap`. The cap is set
-    /// BEFORE publishing, so the very first snapshot already carries the
-    /// configured `cap` the API thread checks. It publishes once right away so
-    /// the first API call (which can arrive before the first 2 s refresh) does
-    /// not see an empty board.
+    /// the TUI to drain. The running cap is NOT set here: it must already be in
+    /// place (`set_api_running_cap`) when the initial snapshot is built. It
+    /// publishes once right away so the first API call (which can arrive before
+    /// the first 2 s refresh) does not see an empty board.
     pub fn attach_api(
         &mut self,
         snapshot: std::sync::Arc<std::sync::Mutex<crate::api::ApiSnapshot>>,
         commands: crate::api::CommandQueue,
-        running_cap: usize,
     ) {
-        self.api_running_cap = running_cap;
         self.api_snapshot = Some(snapshot);
         self.api_commands = Some(commands);
         self.publish_api_snapshot();
@@ -8075,10 +8086,27 @@ mod tests {
             projects: Vec::new(),
         }));
         let q: crate::api::CommandQueue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        a.attach_api(std::sync::Arc::clone(&snap), q, 7);
+        a.set_api_running_cap(7);
+        a.attach_api(std::sync::Arc::clone(&snap), q);
         let published = snap.lock().unwrap().clone();
         assert!(!published.projects.is_empty());
         assert!(published.projects.iter().all(|p| p.cap == 7));
+    }
+
+    #[test]
+    fn the_initial_snapshot_already_carries_the_configured_cap() {
+        // `main::start_api` builds the snapshot the API thread serves FIRST,
+        // before `attach_api` republishes. Once the cap is set, that initial
+        // build must already carry it: otherwise the thread would answer with
+        // the default of 3 in the window before the republish.
+        let mut a = jira_app_with_running(3);
+        a.set_api_running_cap(5);
+        let first = a.build_api_snapshot();
+        assert!(!first.projects.is_empty());
+        assert!(
+            first.projects.iter().all(|p| p.cap == 5),
+            "the first snapshot must carry the configured cap"
+        );
     }
 
     #[test]
@@ -8117,7 +8145,7 @@ mod tests {
         }));
         let q: crate::api::CommandQueue =
             std::sync::Arc::new(std::sync::Mutex::new(vec![crate::api::ApiCommand::Reload]));
-        a.attach_api(snap, std::sync::Arc::clone(&q), crate::config::DEFAULT_RUNNING_CAP);
+        a.attach_api(snap, std::sync::Arc::clone(&q));
         assert!(!a.jira_reload_pending);
 
         let started = a.drain_api_commands();
@@ -8138,7 +8166,7 @@ mod tests {
             crate::api::ApiCommand::Reload,
             crate::api::ApiCommand::Reload,
         ]));
-        a.attach_api(snap, std::sync::Arc::clone(&q), crate::config::DEFAULT_RUNNING_CAP);
+        a.attach_api(snap, std::sync::Arc::clone(&q));
 
         let started = a.drain_api_commands();
         assert_eq!(started, 0);

@@ -1064,6 +1064,31 @@ repo = "/home/ubuntu/me/vortextual.com"
     }
 
     #[test]
+    fn running_cap_may_come_before_port() {
+        // The two keys land in separate slots and are only validated after the
+        // loop, so their order inside `[api]` does not matter.
+        let src = format!("{}\n[api]\nrunning_cap = 6\nport = 1988\n", REAL);
+        assert_eq!(
+            parse(&src, &p()).unwrap().api,
+            Some(ApiConfig { port: 1988, running_cap: 6 })
+        );
+    }
+
+    #[test]
+    fn running_cap_under_a_second_api_header_is_read() {
+        // A second `[api]` header reopens the same section: a `running_cap`
+        // under it counts like one under the first, next to the earlier port.
+        let src = format!(
+            "{}\n[api]\nport = 1988\n\n[api]\nrunning_cap = 4\n",
+            REAL
+        );
+        assert_eq!(
+            parse(&src, &p()).unwrap().api,
+            Some(ApiConfig { port: 1988, running_cap: 4 })
+        );
+    }
+
+    #[test]
     fn an_invalid_running_cap_is_rejected_even_without_a_port() {
         // A typo in the cap must not hide behind an API that is off today.
         let src = format!("{}\n[api]\nrunning_cap = 0\n", REAL);

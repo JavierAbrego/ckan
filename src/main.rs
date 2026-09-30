@@ -548,6 +548,11 @@ fn run<B: Backend>(
 /// which is how the API thread gets the same number for its early `409`.
 fn start_api(app: &mut App, listener: api::BoundApi, running_cap: usize) {
     use std::sync::{Arc, Mutex};
+    // The cap goes in BEFORE the first snapshot is built: that snapshot is what
+    // the API thread serves until `attach_api` republishes, and its `cap` is
+    // what `POST /start` checks. Built with the default it would report 3 and
+    // answer spurious 409s for a configured cap above 3.
+    app.set_api_running_cap(running_cap);
     // First snapshot already built, so an API call before the first refresh does
     // not see an empty board.
     let snapshot = Arc::new(Mutex::new(app.build_api_snapshot()));
@@ -559,7 +564,7 @@ fn start_api(app: &mut App, listener: api::BoundApi, running_cap: usize) {
     // never touches the environment itself (a test points it at a temp dir).
     let projects_root = transcript::claude_projects_root();
     api::serve(listener, Arc::clone(&snapshot), Arc::clone(&commands), projects_root);
-    app.attach_api(snapshot, commands, running_cap);
+    app.attach_api(snapshot, commands);
 }
 
 /// EL DESPACHADOR DE TECLAS. Todo lo que el usuario pulsa entra por aqui.
