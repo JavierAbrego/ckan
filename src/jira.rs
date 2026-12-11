@@ -1222,6 +1222,10 @@ Check the current state of {} in Jira before retrying, or this could move it twi
 ///
 /// Sin `Debug` derivado: la cabecera de autenticacion lleva el token en base64,
 /// que es reversible. Un `{:?}` sobre el cliente lo filtraria en claro.
+///
+/// `Clone` so the background reload and review cycle can take their own copy
+/// to a worker thread; `ureq::Agent` is reference counted, so this is cheap.
+#[derive(Clone)]
 pub struct JiraClient {
     base: String,
     /// Valor completo de la cabecera `Authorization`, ya montado. Se calcula

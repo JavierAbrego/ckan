@@ -19,7 +19,6 @@ mod ui;
 mod worktree;
 
 use app::{App, Jira, Mode};
-use jira_board::{JiraBoard, ProjectLane};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers,
@@ -255,7 +254,7 @@ fn load_jira(state: &store::StateDir) -> Result<(Jira, Option<config::ApiConfig>
     client.verify_credentials().map_err(|e| e.to_string())?;
 
     let mut maps = app::ProjectMaps::default();
-    let board = load_board(&client, &cfg.mappings, &mut maps);
+    let board = app::load_board(&client, &cfg.mappings, &mut maps);
 
     // El registro se limpia contra los panes VIVOS al cargar: una asignacion a
     // un pane que el usuario cerro apuntaria a una sesion que ya no existe.
@@ -310,51 +309,6 @@ fn warn_if_gh_unusable(gh: &github::Gh) {
             "The board opens anyway: this only stops ckan from opening the pull request when a session signals it is done."
         );
     }
-}
-
-/// Trae las stories de cada proyecto mapeado y las agrupa en swimlanes.
-///
-/// Rellena de paso `repos` con la clave REAL del proyecto (`RM`), que es la que
-/// tienen las swimlanes y por la que el arranque busca el repo. La del fichero
-/// puede ser un nombre (`revolucionmusic`), asi que indexar por ella no valdria.
-fn load_board(
-    client: &jira::JiraClient,
-    mappings: &[config::Mapping],
-    maps: &mut app::ProjectMaps,
-) -> JiraBoard {
-    let mut lanes = Vec::with_capacity(mappings.len());
-    for m in mappings {
-        // La clave real puede no ser lo que hay en el fichero: el usuario mapea
-        // nombres (`revolucionmusic`) y Jira los resuelve a su clave (`RM`).
-        let key = match client.resolve_project(&m.jira_project) {
-            Ok(p) => p.key,
-            Err(e) => {
-                lanes.push(ProjectLane::failed(
-                    m.jira_project.clone(),
-                    m.jira_project.clone(),
-                    e.to_string(),
-                ));
-                continue;
-            }
-        };
-        maps.repos
-            .insert(key.clone(), std::path::PathBuf::from(&m.repo));
-        // Y LA URL DE PRODUCCION, SOLO SI CONSTA. Un proyecto sin ella no entra en
-        // el mapa: la ausencia se DICE cuando se redacta el prompt, y meter aqui
-        // una cadena vacia la convertiria en un valor que parece una url.
-        if let Some(u) = &m.prod_url {
-            maps.prod_urls.insert(key.clone(), u.clone());
-        }
-        match client.list_stories(&m.jira_project) {
-            Ok(stories) => lanes.push(ProjectLane::new(key, m.jira_project.clone(), stories)),
-            Err(e) => lanes.push(ProjectLane::failed(
-                key,
-                m.jira_project.clone(),
-                e.to_string(),
-            )),
-        }
-    }
-    JiraBoard { lanes }
 }
 
 /// Uso breve. Va a stdout porque `--help` pedido a proposito es la salida que
@@ -418,39 +372,16 @@ fn run<B: Backend>(
             }
         }
 
-        // La recarga bloquea el bucle mientras Jira responde (hasta decenas de
-        // segundos si no contesta), que es el precio acordado de no meter
-        // concurrencia en un bucle de eventos sincrono. Lo que NO se acepta es
-        // que la interfaz se quede congelada sin explicacion: dibujamos aqui,
-        // despues de que la tecla haya puesto el aviso y ANTES de llamar, para
-        // que el "loading from Jira…" este en pantalla durante toda la espera.
-        // El `draw` de arriba del bucle no sirve: es anterior a leer la tecla.
-        if app.jira_reload_pending {
-            app.jira_reload_pending = false;
-            term.draw(|f| ui::draw(f, &app))?;
-            // El fallo de un proyecto no llega hasta aqui: se queda dentro de su
-            // swimlane, para que uno roto no borre a los demas. Por eso la
-            // recarga ya no puede fallar entera — lo unico que podia, la
-            // configuracion, se leyo y valido al arrancar.
-            let loaded = match &app.source {
-                app::Source::Jira(j) => {
-                    let mut maps = app::ProjectMaps::default();
-                    let b = load_board(&j.client, &j.mappings, &mut maps);
-                    Some((b, maps))
-                }
-                app::Source::Tmux => None,
-            };
-            if let Some((b, maps)) = loaded {
-                let n = b.lanes.len();
-                app.set_jira_board(b, maps);
-                app.status = format!("reloaded · {}", ui::projects(n));
-            }
-            last = Instant::now();
-        }
+        // The reload runs on a worker thread (`App::start_jira_reload`) and its
+        // result is applied by `poll_background` below, so the board keeps
+        // drawing and taking keys while Jira answers. Starting it here, right
+        // after the key that asked for it, is what keeps the `loading from
+        // Jira…` notice from waiting a whole tick.
+        app.start_jira_reload();
 
-        // El arranque bloquea por lo mismo que la recarga: la red. Bajar los
-        // adjuntos y mover la tarjeta son dos idas a Jira, y el worktree ademas
-        // pasa por git. Ya no se espera a que Claude arranque — el contexto va
+        // El arranque bloquea por la red: bajar los adjuntos y mover la tarjeta
+        // son dos idas a Jira, y el worktree ademas pasa por git.
+        // Ya no se espera a que Claude arranque — el contexto va
         // en su `argv` —, pero eso solo quita una parte de la espera, no toda.
         // Se dibuja aqui, con el "starting …" que puso la tecla ya en el estado
         // y ANTES de ejecutar, para que la espera tenga aviso en pantalla en vez
@@ -507,7 +438,7 @@ fn run<B: Backend>(
         }
 
         // El polling de los reviews va APARTE del refresco y con su propio
-        // periodo, que se mira dentro de `poll_reviews`: cada ciclo lanza un
+        // periodo, que se mira dentro de `start_review_poll`: cada ciclo lanza un
         // proceso `gh` por story publicada, y meterlo en los 2 s del tablero
         // serian N procesos cada dos segundos. Ver `app::REVIEW_POLL`.
         //
@@ -515,19 +446,23 @@ fn run<B: Backend>(
         // si toca es el reloj de `App`, que es donde vive el estado que lo
         // implementa. Colgarlo del `if` de arriba ataria los dos periodos.
         //
-        // SE DIBUJA ANTES DE BLOQUEAR, igual que la recarga y el arranque de
-        // arriba, y aqui CON MAS MOTIVO: aquellas las pidio el usuario con una
-        // tecla y esta ocurre sola. Un `gh` lento congela el bucle de eventos —ni
-        // `q` responde— y sin este aviso la interfaz parecia colgada sin decir por
-        // que. El texto lo pone `App::poll_pending`, que es quien sabe si hay algo
-        // que pollear; si no lo hay, no se dibuja de mas.
-        if let Some(msg) = app.poll_pending() {
-            app.status = msg;
-            term.draw(|f| ui::draw(f, &app))?;
-        }
-        app.poll_reviews();
+        // The cycle runs on a worker thread: a slow `gh` or Jira used to freeze
+        // the whole event loop (not even `q` answered) for as long as the cycle
+        // took. Now this only starts it when due, and `poll_background` applies
+        // whatever a worker finished (a review report, a reloaded board) without
+        // ever waiting for one.
+        app.start_review_poll();
+        app.poll_background();
 
         if app.should_quit {
+            // A review cycle still running may already have written to Jira, so
+            // its report is waited for and applied before leaving: see
+            // `App::finish_background`.
+            if app.review_running() {
+                app.status = "quitting · finishing the review check…".into();
+                term.draw(|f| ui::draw(f, &app))?;
+                app.finish_background();
+            }
             app.persist();
             return Ok(());
         }

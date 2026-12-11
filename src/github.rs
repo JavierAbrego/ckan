@@ -603,6 +603,7 @@ impl std::fmt::Display for GhError {
 ///
 /// NO cubre `git` ni `tmux`: aquellos siguen invocando su binario directamente.
 /// Extenderla ahi es trabajo aparte, anotado en T20.
+#[derive(Clone)]
 pub struct Gh {
     /// `OsString` y no `String` porque en los tests es una RUTA a un `gh` de
     /// mentira, y una ruta no tiene por que ser UTF-8 valido. Convertirla con

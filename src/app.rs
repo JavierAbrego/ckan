@@ -1,12 +1,14 @@
 //! Estado en memoria del tablero y la logica de navegacion.
 
 use crate::jira::JiraClient;
-use crate::jira_board::JiraBoard;
+use crate::jira_board::{JiraBoard, ProjectLane};
 use crate::orchestrator::{self, StoryRef};
 use crate::store::{now, Assignments, Dropped, Note, Prompt, StateDir, Store};
 use crate::tmux::{self, Pane, State};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Columnas utiles de la barra de estado. Mismo numero que mide `block_summary`
@@ -587,23 +589,478 @@ pub enum PrEffect {
 /// escribio es el mismo que escribio.
 ///
 /// Las paradas se DEVUELVEN en vez de anunciarse dentro, por el mismo criterio
-/// por el que `review_one` devuelve su evento: resolver no es redactar la barra,
+/// por el que `apply_read` devuelve su evento: resolver no es redactar la barra,
 /// y el agregado de la barra es uno solo para todos los eventos del ciclo.
+#[cfg(test)]
 #[derive(Default)]
 struct AwaitingReview {
     /// Las que ESPERAN VEREDICTO: clave, worktree y rama. Estas son el trabajo
     /// UTIL del ciclo y se llevan el presupuesto entero.
     waiting: Vec<(String, PathBuf, String)>,
-    /// Las que YA ESTAN APROBADAS, en la misma forma. Van aparte porque su
-    /// lectura casi siempre no dice nada nuevo —el veredicto ya llego— y por
-    /// tanto no puede competir DE IGUAL A IGUAL por el presupuesto con las que
-    /// todavia no lo tienen. Se siguen mirando, pero por un cupo aparte: ver
-    /// `APPROVED_QUOTA`.
-    approved: Vec<(String, PathBuf, String)>,
     /// Las que ACABAN de perder el worktree y todavia no se han anunciado.
     stopped: Vec<String>,
     /// Si se toco el store —una marca puesta o retirada— y hay que persistir.
     wrote: bool,
+}
+
+/// A published story as the review cycle sees it, copied out of the store so
+/// the cycle can run on a worker thread without borrowing `App`.
+struct ReviewCandidate {
+    key: String,
+    path: PathBuf,
+    branch: String,
+    /// Whether it already has its approval: see `APPROVED_QUOTA`.
+    approved: bool,
+    /// The watermark: the last review already processed.
+    last_seen: Option<String>,
+}
+
+/// Everything one review cycle needs, owned, so it can be sent to a worker
+/// thread. Built by `App::review_job` on the UI thread, run by
+/// `ReviewJob::run` (on any thread) and applied by `App::apply_review_report`
+/// back on the UI thread. Everything slow (`git`, `gh` and Jira) is in `run`.
+struct ReviewJob {
+    candidates: Vec<ReviewCandidate>,
+    gh: crate::github::Gh,
+    client: JiraClient,
+    /// `App::jira_write_deadline`.
+    write_deadline: Duration,
+    /// `App::review_budget`.
+    budget: Duration,
+    /// `App::review_cut`.
+    #[cfg(test)]
+    cut: Option<usize>,
+    cursor: usize,
+    approved_cursor: usize,
+}
+
+/// The candidates of a cycle split by the worktree check.
+struct ReviewScan {
+    /// Every candidate with whether its worktree is usable, for
+    /// `App::mark_usable`.
+    usable: Vec<(String, bool)>,
+    waiting: Vec<ReviewCandidate>,
+    approved: Vec<ReviewCandidate>,
+}
+
+/// What one review cycle read, for `App::apply_review_report`.
+struct ReviewReport {
+    usable: Vec<(String, bool)>,
+    /// One entry per story asked, in the order they were asked.
+    reads: Vec<(String, ReviewRead)>,
+    cursor: usize,
+    approved_cursor: usize,
+    /// How many of the stories waiting for a verdict the budget left unasked.
+    left: usize,
+}
+
+/// The result of asking about one story, before anything is written locally.
+enum ReviewRead {
+    /// `gh` failed. `permanent` is `GhError::is_permanent`.
+    Failed { permanent: bool },
+    /// The reviews were read. `changes` is what was written in Jira when the
+    /// outcome asks for changes, the only outcome that talks to Jira.
+    Done {
+        outcome: orchestrator::ReviewOutcome,
+        changes: Option<orchestrator::ChangesRequested>,
+    },
+}
+
+/// What the review worker thread sends back to the UI thread.
+enum ReviewMsg {
+    /// The `checking reviews · N stories…` notice, once the worktree check
+    /// knows how many will really be asked.
+    Notice(String),
+    Done(ReviewReport),
+}
+
+/// The limits one queue of the cycle runs against. See `ReviewJob::poll_queue`.
+struct QueueLimits {
+    quota: usize,
+    budget: Duration,
+    #[cfg(test)]
+    cut: Option<usize>,
+}
+
+/// The `checking reviews · N stories…` notice for `n` stories to ask, or
+/// `None` when there is nothing to ask and the bar should not be overwritten.
+fn review_notice(n: usize) -> Option<String> {
+    if n == 0 {
+        return None;
+    }
+    Some(format!(
+        "checking reviews · {} {}…",
+        n,
+        plural(n, "story", "stories")
+    ))
+}
+
+impl ReviewJob {
+    /// Splits the candidates by the worktree check: the ones without a usable
+    /// worktree are not asked (see `App::stories_awaiting_review`), and the
+    /// rest go to the queue of their population.
+    fn scan(candidates: Vec<ReviewCandidate>) -> ReviewScan {
+        let mut scan = ReviewScan {
+            usable: Vec::with_capacity(candidates.len()),
+            waiting: Vec::new(),
+            approved: Vec::new(),
+        };
+        for c in candidates {
+            // SE MIRA EL DISCO, siempre y aunque el flag este puesto. Sin esto no
+            // habia forma de volver: el filtro miraba solo el flag, y el flag solo
+            // lo quitaba republicar.
+            let ok = crate::worktree::is_usable(&c.path);
+            scan.usable.push((c.key.clone(), ok));
+            if !ok {
+                continue;
+            }
+            // LAS DOS POBLACIONES SE SEPARAN AQUI, que es donde se sabe quien es
+            // quien. Una story YA APROBADA no espera veredicto: el suyo llego, y
+            // sigue en `published` porque la aprobacion es el disparador de T14
+            // —no porque quede algo que leer—. Meterla en la misma cola que las
+            // que aun esperan la hace competir de igual a igual por el
+            // presupuesto, y como una aprobada no deja de estarlo, la cola crece
+            // sin parar y el ciclo se va gastando entero en lecturas que no dicen
+            // nada. Ver `APPROVED_QUOTA`.
+            if c.approved {
+                scan.approved.push(c);
+            } else {
+                scan.waiting.push(c);
+            }
+        }
+        scan
+    }
+
+    /// Runs the cycle: the worktree checks and every `gh` and Jira call. Writes
+    /// nothing locally; that is `App::apply_review_report`. `notice` gets the
+    /// `checking reviews` line once it is known how many stories will be asked.
+    fn run(mut self, notice: impl FnOnce(String)) -> ReviewReport {
+        let scan = ReviewJob::scan(std::mem::take(&mut self.candidates));
+        if let Some(msg) =
+            review_notice(scan.waiting.len() + scan.approved.len().min(APPROVED_QUOTA))
+        {
+            notice(msg);
+        }
+        // EL PRESUPUESTO DEL CICLO. Ver `REVIEW_BUDGET`: los dos topes en serie de
+        // cada story (`is_usable` + `gh`) se multiplican por el numero de stories y
+        // pueden pasarse del periodo. El reloj arranca aqui y no antes de
+        // `stories_awaiting_review` a proposito: ese barrido ya gasto su parte —un
+        // `is_usable` por story— y contarlo dentro dejaria el presupuesto de las
+        // lecturas a merced de un disco lento, que es justo lo que el barrido ya
+        // protege con su propio tope.
+        let started = Instant::now();
+        // EL REPARTO. Un presupuesto que corta un bucle tiene que repartirse con
+        // JUSTICIA: si el corte cae siempre en el mismo sitio, lo que esta al final
+        // NO SE POLLEA NUNCA — su review se queda sin leer para siempre, en
+        // silencio, con la tarjeta diciendo `⇧ PR open` mientras el revisor espera.
+        //
+        // El orden del `HashMap` no salva de eso: la semilla es POR PROCESO, asi
+        // que dentro de una misma ejecucion de ckan —la que dura horas— itera
+        // SIEMPRE igual. MEDIDO antes de esto, con presupuesto para dos lecturas y
+        // siete stories: en seis ciclos se pregunto por LAS MISMAS DOS, y las otras
+        // cinco no se poliaron ni una vez.
+        //
+        // Se ordena por clave y se ROTA por un cursor que avanza lo que se hizo. Se
+        // ordena porque un cursor sobre un orden que cambia solo no rota nada; y la
+        // rotacion es lo que convierte la cola de un ciclo en la cabeza del
+        // siguiente.
+        //
+        // Y EL CURSOR VA AL DISCO (`store.review_cursor`). Con el en memoria, el
+        // determinismo que arregla la inanicion DENTRO de un proceso la EMPEORABA
+        // ENTRE procesos: cada arranque empezaba siempre por la misma cabeza, asi
+        // que la cola no se preguntaba nunca. MEDIDO con arranques REALES de `App`
+        // sobre el mismo `StateDir` —seis arranques, un ciclo cada uno, siete
+        // stories— antes de persistirlo:
+        //
+        //   reparto [(0,6),(1,6),(2,0),(3,0),(4,0),(5,0),(6,0)]
+        //
+        // que es EL MISMO reparto que este comentario documentaba como el defecto
+        // de ANTES del arreglo. El `HashMap` de entonces al menos variaba entre
+        // ejecuciones. Un estado que decide el REPARTO tiene que llegar al disco.
+        // MEDIDO en `restarting_ckan_does_not_starve_the_tail_of_the_board`.
+        //
+        // # Y ESTO SE HACE DOS VECES, con DOS COLAS
+        //
+        // Las que esperan veredicto van PRIMERO y con el presupuesto entero; las
+        // ya aprobadas, DESPUES y por un cupo pequeño (`APPROVED_QUOTA`) con su
+        // propio cursor. El trabajo INUTIL no puede competir de igual a igual con
+        // el util: ver `APPROVED_QUOTA` para la medida del defecto.
+        //
+        // El reparto de dentro de cada cola es EL MISMO —ordenar, rotar por el
+        // cursor, avanzarlo lo que se hizo— y por eso es UNA funcion
+        // (`poll_queue`) y no dos bucles copiados: dos copias de un reparto
+        // divergen, y la que se olvidara de rotar reintroduciria la inanicion en
+        // su mitad sin que ningun test de la otra lo notara.
+        //
+        // `spent` cuenta las lecturas DEL CICLO ENTERO y viaja entre las dos
+        // colas: lo que corta es un tope del ciclo, no de cada cola.
+        //
+        // # Y LA PRIMERA COLA LE DEJA SU SITIO A LA SEGUNDA
+        //
+        // PRIORIDAD NO PUEDE SIGNIFICAR EXCLUSION. La cola de las que esperan va
+        // primero, pero si ademas se llevara el presupuesto ENTERO, con mas
+        // stories esperando que lecturas caben en un ciclo el segundo plano no
+        // tendria turno NUNCA —no "mas tarde": nunca— y un `DISMISSED` sobre una
+        // aprobada no llegaria jamas. MEDIDO con 20 esperando y 5 aprobadas, con
+        // el presupuesto real de 5 lecturas: 60 ciclos, 450 lecturas, CERO al
+        // segundo plano, y las cinco aprobadas a cero las sesenta veces. Ver
+        // `the_background_queue_keeps_its_turn_when_the_waiting_queue_is_full`.
+        //
+        // Asi que la primera cola corre contra un presupuesto RECORTADO, que le
+        // deja al segundo plano el sitio de su cupo. Lo que se reserva es TIEMPO y
+        // no un numero de lecturas: el tiempo es la moneda en la que el corte de
+        // verdad esta escrito, y asi la reserva escala sola con `review_budget`
+        // —los tests lo bajan— en vez de depender de una division entre dos
+        // constantes que a escala pequeña da cero.
+        //
+        // Y solo se reserva CUANDO HAY trabajo de segundo plano: sin aprobadas que
+        // mirar, quitarle tiempo a las que esperan seria pagar por un cupo que
+        // nadie va a gastar.
+        // SI hay que reservar se decide UNA vez, y las dos monedas la obedecen: el
+        // reloj en produccion y el corte por numero en los tests. Preguntarlo dos
+        // veces son dos copias de la misma decision, y la que se olvidara de
+        // actualizarse dejaria una moneda reservando y la otra no — el producto
+        // arreglado y la prueba midiendo lo de antes, o al reves.
+        let reserve = !scan.approved.is_empty();
+        let waiting_budget = if reserve {
+            self.budget
+                .saturating_sub(self.budget.mul_f64(APPROVED_QUOTA as f64 / QUOTA_SHARE_DIVISOR))
+        } else {
+            self.budget
+        };
+        // La costura de test lleva la MISMA reserva en SU moneda: `review_cut`
+        // sustituye al presupuesto de tiempo contando lecturas, y si solo el reloj
+        // reservara, los tests que fijan el corte por numero medirian un reparto
+        // en el que la primera cola se lo lleva todo.
+        #[cfg(test)]
+        let waiting_cut = if reserve {
+            self.cut.map(|max| max.saturating_sub(APPROVED_QUOTA).max(1))
+        } else {
+            self.cut
+        };
+        let mut spent = 0usize;
+        let mut reads = Vec::new();
+        let mut cursor = self.cursor;
+        let (total, done) = self.poll_queue(
+            scan.waiting,
+            &mut cursor,
+            QueueLimits {
+                quota: usize::MAX,
+                budget: waiting_budget,
+                #[cfg(test)]
+                cut: waiting_cut,
+            },
+            started,
+            &mut spent,
+            &mut reads,
+        );
+        // El presupuesto ENTERO vuelve para el segundo plano: lo que se le reservo
+        // es justo lo que puede gastar ahora, y su propio cupo es lo que le impide
+        // pasarse.
+        // EL SEGUNDO PLANO. Se hace DESPUES a proposito: lo que quede de
+        // presupuesto es de las que esperan veredicto, y solo si sobra se gasta en
+        // mirar si a alguna aprobada le retiraron la aprobacion. Con el cupo
+        // delante, un pico de aprobadas volveria a robar el turno.
+        //
+        // Su corte NO se anuncia: las aprobadas que no entran en el cupo no son
+        // "sin preguntar este minuto" sino "miradas por turnos, en segundo plano",
+        // y meterlas en el recuento del corte etiquetaria una poblacion con el
+        // vocabulario de otra — ademas de decir un numero enorme y permanente que
+        // el ciclo siguiente no va a reducir. Lo que el usuario tiene que saber es
+        // cuantas de las que ESPERAN se quedaron fuera.
+        let mut approved_cursor = self.approved_cursor;
+        self.poll_queue(
+            scan.approved,
+            &mut approved_cursor,
+            QueueLimits {
+                quota: APPROVED_QUOTA,
+                budget: self.budget,
+                #[cfg(test)]
+                cut: self.cut,
+            },
+            started,
+            &mut spent,
+            &mut reads,
+        );
+        ReviewReport {
+            usable: scan.usable,
+            reads,
+            cursor,
+            approved_cursor,
+            left: total - done,
+        }
+    }
+
+    /// Recorre UNA cola de stories con el reparto justo: ordena por clave, rota
+    /// por el cursor, pregunta hasta agotar el presupuesto —o el cupo— y AVANZA el
+    /// cursor lo que se hizo. Devuelve `(cuantas habia, cuantas se preguntaron)`.
+    ///
+    /// Es una funcion y no dos bucles copiados porque el reparto es el MISMO para
+    /// las dos colas y solo cambia el cupo: dos copias de un reparto divergen, y
+    /// la copia que se olvidara de rotar reintroduciria la inanicion en su mitad
+    /// —justo el defecto que costo dos rondas— sin que ningun test de la otra
+    /// mitad lo notara. Si arreglas algo en un sitio, arreglalo en TODOS: aqui hay
+    /// UN sitio.
+    ///
+    /// El cursor entra por `&mut` y NO se escribe en el store desde dentro: quien
+    /// llama sabe cual de los dos es y si hay que marcar escritura. Meter aqui el
+    /// `self.store.…` obligaria a pasar cual, que es adivinar desde dentro algo
+    /// que fuera se sabe.
+    ///
+    /// `started` viene de fuera y no se toma aqui: el presupuesto es DEL CICLO
+    /// ENTERO y no de cada cola. Si cada una arrancara su reloj, dos colas
+    /// gastarian dos presupuestos y el ciclo doblaria su periodo — que es
+    /// exactamente el defecto de varios topes en serie que nadie suma. Por lo
+    /// mismo `spent` cuenta las lecturas DEL CICLO y no las de esta cola.
+    fn poll_queue(
+        &self,
+        mut queue: Vec<ReviewCandidate>,
+        cursor: &mut usize,
+        limits: QueueLimits,
+        started: Instant,
+        spent: &mut usize,
+        reads: &mut Vec<(String, ReviewRead)>,
+    ) -> (usize, usize) {
+        queue.sort_by(|a, b| a.key.cmp(&b.key));
+        let total = queue.len();
+        if total == 0 {
+            return (0, 0);
+        }
+        queue.rotate_left(*cursor % total);
+        let mut done = 0usize;
+        for story in queue {
+            // El CUPO se mira igual que el presupuesto —antes de empezar otra— y
+            // por lo mismo: lo que se decide es si merece la pena gastar los 9 s
+            // del peor caso de esta story.
+            if done >= limits.quota {
+                break;
+            }
+            // Se mira ANTES de empezar otra: lo que se decide aqui es si merece la
+            // pena gastar los 9 s del peor caso de esta story, no cortar una que ya
+            // esta a medias.
+            if started.elapsed() >= limits.budget {
+                break;
+            }
+            // EL MISMO CORTE, PERO CONTADO. Solo tests: ver `review_cut_after`.
+            // Cuenta sobre `spent`, que es el gasto DEL CICLO: el presupuesto que
+            // sustituye tambien es del ciclo entero, y contarlo por cola daria a
+            // cada una su propio corte — o sea mediria un reparto que produccion
+            // no hace.
+            #[cfg(test)]
+            if limits.cut.is_some_and(|max| *spent >= max) {
+                break;
+            }
+            done += 1;
+            *spent += 1;
+            let read = self.read(&story);
+            reads.push((story.key, read));
+        }
+        // El cursor avanza LO QUE SE PREGUNTO, para que el ciclo siguiente empiece
+        // justo donde este lo dejo. Se cuenta sobre el total para que no crezca sin
+        // limite, y da igual si `total` cambia entre ciclos: el modulo de arriba lo
+        // vuelve a meter en rango y lo unico que se pierde es un punto de partida,
+        // no una story.
+        //
+        // Y MOVERLO CUENTA COMO ESCRITURA —lo marca quien llama—: si solo se
+        // persistiera cuando ademas hubo un veredicto, un arranque que lea reviews
+        // sin novedad dejaria el cursor donde estaba y el reinicio volveria a
+        // empezar por la cabeza, que es el defecto entero por la puerta de atras.
+        //
+        // HUECO DE TEST ANOTADO (deuda, NO se arregla aqui): la mutacion `+ 1` en
+        // lugar de `+ done` SOBREVIVE a la suite. Es deliberado dejarla escrita en
+        // vez de inventar un test que la mate: MEDIDO, el dano real es leve — el
+        // solape avanza mas despacio pero el orden sigue ROTANDO, asi que ninguna
+        // story se queda sin turno y no hay inanicion, que es la propiedad que
+        // estos tests protegen. Un test que la matara estaria fijando el mecanismo
+        // (cuanto avanza el cursor) y no el efecto (que todas pasen), y un test
+        // escrito desde lo que se va a arreglar confirma el arreglo en vez de medir
+        // la clase.
+        *cursor = (*cursor + done) % total;
+        (total, done)
+    }
+
+    /// Asks `gh` for the reviews of one story and, when they ask for changes,
+    /// writes that in Jira. The network half of what used to be
+    /// `App::review_one`; the local half is `App::apply_read`.
+    fn read(&self, story: &ReviewCandidate) -> ReviewRead {
+        let r = orchestrator::ReviewRef {
+            worktree_path: &story.path,
+            branch: &story.branch,
+            last_seen: story.last_seen.as_deref(),
+        };
+        let outcome = match orchestrator::read_reviews(&self.gh, &r) {
+            Ok(o) => o,
+            Err(e) => {
+                return ReviewRead::Failed {
+                    permanent: e.is_permanent(),
+                }
+            }
+        };
+        let changes = match &outcome {
+            orchestrator::ReviewOutcome::ChangesRequested { pr_url, .. } => {
+                // EL CLIENTE ACOTADO, y no el de siempre. Este camino corre
+                // DENTRO del presupuesto del ciclo y sin que el usuario haya
+                // pedido nada, asi que sus peticiones tienen que sumarse contra
+                // `REVIEW_POLL` como ya lo hacen las de `gh`: con los topes
+                // generales de `jira.rs` (10 s + 30 s por peticion), UNA sola
+                // story contra un Jira colgado se comia el periodo entero. Ver
+                // `jira::POLL_WRITE_BUDGET`.
+                let client = self.client.within(self.write_deadline);
+                Some(orchestrator::apply_changes_requested(&client, &story.key, pr_url))
+            }
+            _ => None,
+        };
+        ReviewRead::Done { outcome, changes }
+    }
+}
+
+/// Trae las stories de cada proyecto mapeado y las agrupa en swimlanes.
+///
+/// Lives here and not in `main.rs` because the reload runs it on a worker
+/// thread started by `App::start_jira_reload`; `main.rs` uses it for the first
+/// load.
+///
+/// Rellena de paso `repos` con la clave REAL del proyecto (`RM`), que es la que
+/// tienen las swimlanes y por la que el arranque busca el repo. La del fichero
+/// puede ser un nombre (`revolucionmusic`), asi que indexar por ella no valdria.
+pub fn load_board(
+    client: &JiraClient,
+    mappings: &[crate::config::Mapping],
+    maps: &mut ProjectMaps,
+) -> JiraBoard {
+    let mut lanes = Vec::with_capacity(mappings.len());
+    for m in mappings {
+        // La clave real puede no ser lo que hay en el fichero: el usuario mapea
+        // nombres (`revolucionmusic`) y Jira los resuelve a su clave (`RM`).
+        let key = match client.resolve_project(&m.jira_project) {
+            Ok(p) => p.key,
+            Err(e) => {
+                lanes.push(ProjectLane::failed(
+                    m.jira_project.clone(),
+                    m.jira_project.clone(),
+                    e.to_string(),
+                ));
+                continue;
+            }
+        };
+        maps.repos
+            .insert(key.clone(), std::path::PathBuf::from(&m.repo));
+        // Y LA URL DE PRODUCCION, SOLO SI CONSTA. Un proyecto sin ella no entra en
+        // el mapa: la ausencia se DICE cuando se redacta el prompt, y meter aqui
+        // una cadena vacia la convertiria en un valor que parece una url.
+        if let Some(u) = &m.prod_url {
+            maps.prod_urls.insert(key.clone(), u.clone());
+        }
+        match client.list_stories(&m.jira_project) {
+            Ok(stories) => lanes.push(ProjectLane::new(key, m.jira_project.clone(), stories)),
+            Err(e) => lanes.push(ProjectLane::failed(
+                key,
+                m.jira_project.clone(),
+                e.to_string(),
+            )),
+        }
+    }
+    JiraBoard { lanes }
 }
 
 pub struct App {
@@ -803,6 +1260,12 @@ pub struct App {
     /// mantener cierto es la RELACION entre los dos —el ciclo no puede tardar mas
     /// que su periodo—, y esa relacion es la que el test comprueba a escala.
     review_budget: Duration,
+    /// The review cycle running on a worker thread, if any: see
+    /// `start_review_poll`. `None` between cycles.
+    review_task: Option<std::sync::mpsc::Receiver<ReviewMsg>>,
+    /// The Jira reload running on a worker thread, if any: see
+    /// `start_jira_reload`.
+    reload_task: Option<std::sync::mpsc::Receiver<(JiraBoard, ProjectMaps)>>,
     /// Hasta cuando el camino de escritura de Jira puede EMPEZAR peticiones
     /// nuevas, por story, dentro del ciclo. Es `jira::poll_write_deadline()`
     /// SIEMPRE en produccion, con la misma costura que `review_budget` y por lo
@@ -1085,7 +1548,7 @@ const APPROVED_QUOTA: usize = 1;
 ///
 /// EL TERCER TOPE ES EL QUE FALTABA, y no es un detalle: por el camino
 /// `CHANGES_REQUESTED` —el caso normal de un review, aquel para el que la feature
-/// existe— `review_one` escribe en Jira DENTRO del bucle presupuestado. Mientras
+/// existe— `ReviewJob::read` escribe en Jira DENTRO del bucle presupuestado. Mientras
 /// esa pata no se sumaba, el divisor decia 5 lecturas por ciclo contando solo lo
 /// que cuesta LEER; las que ademas escriben cuestan mas y entran menos. Ver
 /// `jira::POLL_WRITE_BUDGET` para la medicion.
@@ -1199,6 +1662,8 @@ impl App {
             last_review_poll: Instant::now(),
             review_period: REVIEW_POLL,
             review_budget: REVIEW_BUDGET,
+            review_task: None,
+            reload_task: None,
             jira_write_deadline: crate::jira::poll_write_deadline(),
             #[cfg(test)]
             review_cut: None,
@@ -2543,6 +3008,7 @@ impl App {
     /// El mensaje dice CUANTAS y por que se espera, porque lo que el usuario ve es
     /// una interfaz que deja de responder: sin esto parecia colgada. Y ocurre sin
     /// que el haya pedido nada, que es justo cuando mas falta hace decirlo.
+    #[cfg(test)]
     pub fn poll_pending(&self) -> Option<String> {
         if self.last_review_poll.elapsed() < self.review_period {
             return None;
@@ -2558,17 +3024,10 @@ impl App {
         // MEDIDO antes del cupo, con 18 aprobadas y 2 esperando veredicto: decia
         // `checking reviews · 20 stories…` y preguntaba por UNA. El numero tiene
         // que describir el trabajo REAL, no la poblacion del store.
-        let n = self.stories_to_ask();
-        if n == 0 {
-            return None;
-        }
-        Some(format!(
-            "checking reviews · {} {}…",
-            n,
-            plural(n, "story", "stories")
-        ))
+        review_notice(self.stories_to_ask())
     }
 
+    #[cfg(test)]
     pub fn poll_reviews(&mut self) -> bool {
         if self.last_review_poll.elapsed() < self.review_period {
             return false;
@@ -2581,6 +3040,7 @@ impl App {
     /// El polling de verdad, sin el reloj por delante. Va aparte para poder
     /// EJERCITARLO sin esperar el periodo, igual que `apply_refresh` se separo de
     /// `refresh` para poder ejercitarlo con un tmux que no contesta.
+    #[cfg(test)]
     fn review_all(&mut self) {
         // Las stories que se pollean, resueltas ANTES de hablar por red: el bucle
         // habla con `gh` y con Jira, y las dos cosas necesitan `self` prestado
@@ -2597,12 +3057,78 @@ impl App {
         // presente. Por eso su `wrote` arranca el de abajo en vez de ignorarse: un
         // estado que decide si algo se vuelve a procesar TIENE que llegar al
         // disco.
-        let scan = self.stories_awaiting_review();
+        //
+        // This is the synchronous form of the cycle, which the tests drive. The
+        // event loop runs the same three steps through `start_review_poll` and
+        // `poll_background`, with `ReviewJob::run` on a worker thread, so a slow
+        // `gh` or Jira no longer freezes the UI while the cycle runs.
+        let Some(job) = self.review_job() else {
+            return;
+        };
+        let report = job.run(|_| {});
+        self.apply_review_report(report);
+    }
+
+    /// Copies out of `App` everything one review cycle needs, so the cycle can
+    /// run without borrowing `App`, on this thread or on a worker one.
+    ///
+    /// Only memory is read here: the worktree checks (`is_usable`, which runs
+    /// `git`) and every network call happen in `ReviewJob::run`. `None` outside
+    /// Jira mode, where there is nothing to poll.
+    fn review_job(&self) -> Option<ReviewJob> {
+        let Source::Jira(j) = &self.source else {
+            return None;
+        };
+        let candidates = self
+            .store
+            .published_stories()
+            .into_iter()
+            .map(|(key, pr)| ReviewCandidate {
+                approved: self.store.is_approved(&key),
+                last_seen: self.store.last_review(&key).map(str::to_string),
+                path: PathBuf::from(&pr.worktree_path),
+                branch: pr.branch,
+                key,
+            })
+            .collect();
+        Some(ReviewJob {
+            candidates,
+            gh: j.gh.clone(),
+            client: j.client.clone(),
+            write_deadline: self.jira_write_deadline,
+            budget: self.review_budget,
+            #[cfg(test)]
+            cut: self.review_cut,
+            cursor: self.store.review_cursor,
+            approved_cursor: self.store.approved_cursor,
+        })
+    }
+
+    /// Writes what a review cycle read into the store, the board and the status
+    /// bar. Runs on the UI thread: everything here is local and quick, the slow
+    /// part already happened in `ReviewJob::run`.
+    ///
+    /// A story that stopped being published while the cycle ran (merged or
+    /// cleaned up in the meantime) is skipped: what was read about it no longer
+    /// describes anything on the board, and writing it would bring back marks
+    /// for a story that is gone.
+    fn apply_review_report(&mut self, report: ReviewReport) {
+        let published: std::collections::HashSet<String> = self
+            .store
+            .published_stories()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        let usable = report
+            .usable
+            .into_iter()
+            .filter(|(key, _)| published.contains(key))
+            .collect();
+        let (stopped, mut wrote) = self.mark_usable(usable);
         // El aviso de las que acaban de pararse va con los demas eventos del
         // ciclo: es el mismo agregado, y darlo aparte pondria dos frases a
         // pelearse por la unica linea de barra.
-        let mut events: Vec<Published> = scan
-            .stopped
+        let mut events: Vec<Published> = stopped
             .into_iter()
             .map(|key| Published {
                 // `Kind::PollingStopped` y no `Kind::Story`: no es un bloqueo ni
@@ -2619,161 +3145,22 @@ impl App {
         // memoria: el ciclo siguiente releia el mismo review para volver a no hacer
         // nada, para siempre. Es la misma familia del `persist()` que faltaba en
         // este mismo bucle, pero por el camino que no cuenta nada.
-        let mut wrote = scan.wrote;
-        // EL PRESUPUESTO DEL CICLO. Ver `REVIEW_BUDGET`: los dos topes en serie de
-        // cada story (`is_usable` + `gh`) se multiplican por el numero de stories y
-        // pueden pasarse del periodo. El reloj arranca aqui y no antes de
-        // `stories_awaiting_review` a proposito: ese barrido ya gasto su parte —un
-        // `is_usable` por story— y contarlo dentro dejaria el presupuesto de las
-        // lecturas a merced de un disco lento, que es justo lo que el barrido ya
-        // protege con su propio tope.
-        let started = Instant::now();
-        // EL REPARTO. Un presupuesto que corta un bucle tiene que repartirse con
-        // JUSTICIA: si el corte cae siempre en el mismo sitio, lo que esta al final
-        // NO SE POLLEA NUNCA — su review se queda sin leer para siempre, en
-        // silencio, con la tarjeta diciendo `⇧ PR open` mientras el revisor espera.
-        //
-        // El orden del `HashMap` no salva de eso: la semilla es POR PROCESO, asi
-        // que dentro de una misma ejecucion de ckan —la que dura horas— itera
-        // SIEMPRE igual. MEDIDO antes de esto, con presupuesto para dos lecturas y
-        // siete stories: en seis ciclos se pregunto por LAS MISMAS DOS, y las otras
-        // cinco no se poliaron ni una vez.
-        //
-        // Se ordena por clave y se ROTA por un cursor que avanza lo que se hizo. Se
-        // ordena porque un cursor sobre un orden que cambia solo no rota nada; y la
-        // rotacion es lo que convierte la cola de un ciclo en la cabeza del
-        // siguiente.
-        //
-        // Y EL CURSOR VA AL DISCO (`store.review_cursor`). Con el en memoria, el
-        // determinismo que arregla la inanicion DENTRO de un proceso la EMPEORABA
-        // ENTRE procesos: cada arranque empezaba siempre por la misma cabeza, asi
-        // que la cola no se preguntaba nunca. MEDIDO con arranques REALES de `App`
-        // sobre el mismo `StateDir` —seis arranques, un ciclo cada uno, siete
-        // stories— antes de persistirlo:
-        //
-        //   reparto [(0,6),(1,6),(2,0),(3,0),(4,0),(5,0),(6,0)]
-        //
-        // que es EL MISMO reparto que este comentario documentaba como el defecto
-        // de ANTES del arreglo. El `HashMap` de entonces al menos variaba entre
-        // ejecuciones. Un estado que decide el REPARTO tiene que llegar al disco.
-        // MEDIDO en `restarting_ckan_does_not_starve_the_tail_of_the_board`.
-        //
-        // # Y ESTO SE HACE DOS VECES, con DOS COLAS
-        //
-        // Las que esperan veredicto van PRIMERO y con el presupuesto entero; las
-        // ya aprobadas, DESPUES y por un cupo pequeño (`APPROVED_QUOTA`) con su
-        // propio cursor. El trabajo INUTIL no puede competir de igual a igual con
-        // el util: ver `APPROVED_QUOTA` para la medida del defecto.
-        //
-        // El reparto de dentro de cada cola es EL MISMO —ordenar, rotar por el
-        // cursor, avanzarlo lo que se hizo— y por eso es UNA funcion
-        // (`poll_queue`) y no dos bucles copiados: dos copias de un reparto
-        // divergen, y la que se olvidara de rotar reintroduciria la inanicion en
-        // su mitad sin que ningun test de la otra lo notara.
-        //
-        // `spent` cuenta las lecturas DEL CICLO ENTERO y viaja entre las dos
-        // colas: lo que corta es un tope del ciclo, no de cada cola.
-        //
-        // # Y LA PRIMERA COLA LE DEJA SU SITIO A LA SEGUNDA
-        //
-        // PRIORIDAD NO PUEDE SIGNIFICAR EXCLUSION. La cola de las que esperan va
-        // primero, pero si ademas se llevara el presupuesto ENTERO, con mas
-        // stories esperando que lecturas caben en un ciclo el segundo plano no
-        // tendria turno NUNCA —no "mas tarde": nunca— y un `DISMISSED` sobre una
-        // aprobada no llegaria jamas. MEDIDO con 20 esperando y 5 aprobadas, con
-        // el presupuesto real de 5 lecturas: 60 ciclos, 450 lecturas, CERO al
-        // segundo plano, y las cinco aprobadas a cero las sesenta veces. Ver
-        // `the_background_queue_keeps_its_turn_when_the_waiting_queue_is_full`.
-        //
-        // Asi que la primera cola corre contra un presupuesto RECORTADO, que le
-        // deja al segundo plano el sitio de su cupo. Lo que se reserva es TIEMPO y
-        // no un numero de lecturas: el tiempo es la moneda en la que el corte de
-        // verdad esta escrito, y asi la reserva escala sola con `review_budget`
-        // —los tests lo bajan— en vez de depender de una division entre dos
-        // constantes que a escala pequeña da cero.
-        //
-        // Y solo se reserva CUANDO HAY trabajo de segundo plano: sin aprobadas que
-        // mirar, quitarle tiempo a las que esperan seria pagar por un cupo que
-        // nadie va a gastar.
-        // SI hay que reservar se decide UNA vez, y las dos monedas la obedecen: el
-        // reloj en produccion y el corte por numero en los tests. Preguntarlo dos
-        // veces son dos copias de la misma decision, y la que se olvidara de
-        // actualizarse dejaria una moneda reservando y la otra no — el producto
-        // arreglado y la prueba midiendo lo de antes, o al reves.
-        let reserve = !scan.approved.is_empty();
-        let full_budget = self.review_budget;
-        if reserve {
-            self.review_budget = full_budget.saturating_sub(
-                full_budget.mul_f64(APPROVED_QUOTA as f64 / QUOTA_SHARE_DIVISOR),
-            );
+        for (key, read) in report.reads {
+            if !published.contains(&key) {
+                continue;
+            }
+            let (event, touched) = self.apply_read(&key, read);
+            wrote |= touched;
+            if let Some(e) = event {
+                events.push(e);
+            }
         }
-        // La costura de test lleva la MISMA reserva en SU moneda: `review_cut`
-        // sustituye al presupuesto de tiempo contando lecturas, y si solo el reloj
-        // reservara, los tests que fijan el corte por numero medirian un reparto
-        // en el que la primera cola se lo lleva todo.
-        #[cfg(test)]
-        let full_cut = self.review_cut;
-        #[cfg(test)]
-        if reserve {
-            self.review_cut = self
-                .review_cut
-                .map(|max| max.saturating_sub(APPROVED_QUOTA).max(1));
-        }
-        let mut spent = 0usize;
-        let mut cursor = self.store.review_cursor;
-        let (total, done) = self.poll_queue(
-            scan.waiting,
-            &mut cursor,
-            usize::MAX,
-            started,
-            &mut spent,
-            &mut events,
-            &mut wrote,
-        );
-        #[cfg(test)]
-        {
-            self.review_cut = full_cut;
-        }
-        // El presupuesto ENTERO vuelve para el segundo plano: lo que se le reservo
-        // es justo lo que puede gastar ahora, y su propio cupo es lo que le impide
-        // pasarse.
-        //
-        // Y NO ES REDUNDANTE, aunque lo parezca por estar justo antes de un `if`
-        // que vuelve a leer el campo: `review_budget` es un CAMPO y no una local,
-        // asi que sin esto la reserva del ciclo SIGUIENTE se calcularia sobre un
-        // presupuesto ya recortado y el recorte se compondria consigo mismo.
-        // VERIFICADO borrando esta linea: la suite entera seguia verde, y el
-        // reparto por ciclo pasaba de [5,5,5,5,5,5,5,5] a [4,3,2,2,1,1,1,1]. Lo
-        // ata `the_reserved_budget_is_restored_and_does_not_decay_cycle_after_
-        // cycle`, que es quien mantiene vivo este invariante.
-        self.review_budget = full_budget;
-        if cursor != self.store.review_cursor {
-            self.store.review_cursor = cursor;
+        if report.cursor != self.store.review_cursor {
+            self.store.review_cursor = report.cursor;
             wrote = true;
         }
-        // EL SEGUNDO PLANO. Se hace DESPUES a proposito: lo que quede de
-        // presupuesto es de las que esperan veredicto, y solo si sobra se gasta en
-        // mirar si a alguna aprobada le retiraron la aprobacion. Con el cupo
-        // delante, un pico de aprobadas volveria a robar el turno.
-        //
-        // Su corte NO se anuncia: las aprobadas que no entran en el cupo no son
-        // "sin preguntar este minuto" sino "miradas por turnos, en segundo plano",
-        // y meterlas en el recuento del corte etiquetaria una poblacion con el
-        // vocabulario de otra — ademas de decir un numero enorme y permanente que
-        // el ciclo siguiente no va a reducir. Lo que el usuario tiene que saber es
-        // cuantas de las que ESPERAN se quedaron fuera.
-        let mut approved_cursor = self.store.approved_cursor;
-        self.poll_queue(
-            scan.approved,
-            &mut approved_cursor,
-            APPROVED_QUOTA,
-            started,
-            &mut spent,
-            &mut events,
-            &mut wrote,
-        );
-        if approved_cursor != self.store.approved_cursor {
-            self.store.approved_cursor = approved_cursor;
+        if report.approved_cursor != self.store.approved_cursor {
+            self.store.approved_cursor = report.approved_cursor;
             wrote = true;
         }
         // LO QUE NO SE PREGUNTO SE DICE. Un ciclo que se queda a medias en silencio
@@ -2781,12 +3168,12 @@ impl App {
         // stories…` y no sabria que a tres no se les llego a preguntar. Va como
         // evento del agregado —no pisando la barra por su cuenta— porque solo hay
         // una linea y este ciclo puede traer ademas peticiones de cambios.
-        if done < total {
+        if report.left > 0 {
             // El numero va en el TIPO y no solo en el texto: el agregado reconstruye
             // la linea desde los `Kind` y con una variante sin datos solo podia
             // contar eventos —siempre uno—, con lo que la barra decia `1 not checked
             // yet` de las 18 que de verdad se quedaron fuera.
-            let left = total - done;
+            let left = report.left;
             events.push(Published {
                 kind: Kind::ReviewBudget { left },
                 msg: review_budget_summary(left),
@@ -2794,7 +3181,7 @@ impl App {
         }
         if wrote {
             // Lo local a disco: la marca de agua y las marcas de la tarjeta las
-            // escribio `review_one`, y sin esto durarian hasta cerrar ckan — o sea
+            // escribio `apply_read`, y sin esto durarian hasta cerrar ckan — o sea
             // que no serian un rastro durable de nada, que es el defecto que ya
             // costo una ronda con el badge de publicada.
             self.persist();
@@ -2812,96 +3199,147 @@ impl App {
         }
     }
 
-    /// Recorre UNA cola de stories con el reparto justo: ordena por clave, rota
-    /// por el cursor, pregunta hasta agotar el presupuesto —o el cupo— y AVANZA el
-    /// cursor lo que se hizo. Devuelve `(cuantas habia, cuantas se preguntaron)`.
-    ///
-    /// Es una funcion y no dos bucles copiados porque el reparto es el MISMO para
-    /// las dos colas y solo cambia el cupo: dos copias de un reparto divergen, y
-    /// la copia que se olvidara de rotar reintroduciria la inanicion en su mitad
-    /// —justo el defecto que costo dos rondas— sin que ningun test de la otra
-    /// mitad lo notara. Si arreglas algo en un sitio, arreglalo en TODOS: aqui hay
-    /// UN sitio.
-    ///
-    /// El cursor entra por `&mut` y NO se escribe en el store desde dentro: quien
-    /// llama sabe cual de los dos es y si hay que marcar escritura. Meter aqui el
-    /// `self.store.…` obligaria a pasar cual, que es adivinar desde dentro algo
-    /// que fuera se sabe.
-    ///
-    /// `started` viene de fuera y no se toma aqui: el presupuesto es DEL CICLO
-    /// ENTERO y no de cada cola. Si cada una arrancara su reloj, dos colas
-    /// gastarian dos presupuestos y el ciclo doblaria su periodo — que es
-    /// exactamente el defecto de varios topes en serie que nadie suma. Por lo
-    /// mismo `spent` cuenta las lecturas DEL CICLO y no las de esta cola.
-    fn poll_queue(
-        &mut self,
-        mut queue: Vec<(String, PathBuf, String)>,
-        cursor: &mut usize,
-        quota: usize,
-        started: Instant,
-        spent: &mut usize,
-        events: &mut Vec<Published>,
-        wrote: &mut bool,
-    ) -> (usize, usize) {
-        queue.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
-        let total = queue.len();
-        if total == 0 {
-            return (0, 0);
-        }
-        queue.rotate_left(*cursor % total);
-        let mut done = 0usize;
-        for (key, worktree_path, branch) in queue {
-            // El CUPO se mira igual que el presupuesto —antes de empezar otra— y
-            // por lo mismo: lo que se decide es si merece la pena gastar los 9 s
-            // del peor caso de esta story.
-            if done >= quota {
-                break;
-            }
-            // Se mira ANTES de empezar otra: lo que se decide aqui es si merece la
-            // pena gastar los 9 s del peor caso de esta story, no cortar una que ya
-            // esta a medias.
-            if started.elapsed() >= self.review_budget {
-                break;
-            }
-            // EL MISMO CORTE, PERO CONTADO. Solo tests: ver `review_cut_after`.
-            // Cuenta sobre `spent`, que es el gasto DEL CICLO: el presupuesto que
-            // sustituye tambien es del ciclo entero, y contarlo por cola daria a
-            // cada una su propio corte — o sea mediria un reparto que produccion
-            // no hace.
-            #[cfg(test)]
-            if self.review_cut.is_some_and(|max| *spent >= max) {
-                break;
-            }
-            done += 1;
-            *spent += 1;
-            let (event, touched) = self.review_one(&key, &worktree_path, &branch);
-            *wrote |= touched;
-            if let Some(e) = event {
-                events.push(e);
+    /// Applies the worktree check of a review cycle to the store: marks the
+    /// stories whose worktree is gone (`stop_polling`) and clears the mark from
+    /// the ones that got it back. Returns the newly stopped ones, to announce,
+    /// and whether the store changed, which has to reach the disk.
+    fn mark_usable(&mut self, usable: Vec<(String, bool)>) -> (Vec<String>, bool) {
+        let mut stopped = Vec::new();
+        let mut wrote = false;
+        for (key, ok) in usable {
+            if !ok {
+                // `stop_polling` devuelve si el aviso es NUEVO: el estado es
+                // estable, asi que sin eso la barra repetiria la frase cada
+                // ciclo. Y si no es nuevo tampoco hay nada que escribir, porque
+                // la marca ya estaba en disco.
+                if self.store.stop_polling(&key) {
+                    wrote = true;
+                    stopped.push(key);
+                }
+            } else if self.store.clear_polling_stopped(&key) {
+                wrote = true;
             }
         }
-        // El cursor avanza LO QUE SE PREGUNTO, para que el ciclo siguiente empiece
-        // justo donde este lo dejo. Se cuenta sobre el total para que no crezca sin
-        // limite, y da igual si `total` cambia entre ciclos: el modulo de arriba lo
-        // vuelve a meter en rango y lo unico que se pierde es un punto de partida,
-        // no una story.
-        //
-        // Y MOVERLO CUENTA COMO ESCRITURA —lo marca quien llama—: si solo se
-        // persistiera cuando ademas hubo un veredicto, un arranque que lea reviews
-        // sin novedad dejaria el cursor donde estaba y el reinicio volveria a
-        // empezar por la cabeza, que es el defecto entero por la puerta de atras.
-        //
-        // HUECO DE TEST ANOTADO (deuda, NO se arregla aqui): la mutacion `+ 1` en
-        // lugar de `+ done` SOBREVIVE a la suite. Es deliberado dejarla escrita en
-        // vez de inventar un test que la mate: MEDIDO, el dano real es leve — el
-        // solape avanza mas despacio pero el orden sigue ROTANDO, asi que ninguna
-        // story se queda sin turno y no hay inanicion, que es la propiedad que
-        // estos tests protegen. Un test que la matara estaria fijando el mecanismo
-        // (cuanto avanza el cursor) y no el efecto (que todas pasen), y un test
-        // escrito desde lo que se va a arreglar confirma el arreglo en vez de medir
-        // la clase.
-        *cursor = (*cursor + done) % total;
-        (total, done)
+        (stopped, wrote)
+    }
+
+    /// Whether a review cycle is running on a worker thread right now.
+    pub fn review_running(&self) -> bool {
+        self.review_task.is_some()
+    }
+
+    /// Starts the review cycle on a worker thread when its period is due and no
+    /// cycle is still running. The event loop calls it on every turn; the
+    /// result is picked up by `poll_background`.
+    ///
+    /// The clock is consumed here, as in `poll_reviews`: the period counts from
+    /// the start of a cycle. A cycle that outlives its period does not get a
+    /// second one stacked on top: the next one starts once it has finished.
+    pub fn start_review_poll(&mut self) {
+        if self.review_task.is_some() || self.last_review_poll.elapsed() < self.review_period {
+            return;
+        }
+        self.last_review_poll = Instant::now();
+        let Some(job) = self.review_job() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let notice = tx.clone();
+            let report = job.run(move |msg| {
+                let _ = notice.send(ReviewMsg::Notice(msg));
+            });
+            let _ = tx.send(ReviewMsg::Done(report));
+        });
+        self.review_task = Some(rx);
+    }
+
+    /// Starts the reload asked for with `request_jira_reload` on a worker
+    /// thread, so the board keeps drawing and taking keys while Jira answers
+    /// (up to tens of seconds when it does not). The new board is applied by
+    /// `poll_background`.
+    ///
+    /// A request made while a reload is still running stays pending and starts
+    /// right after it: whoever asked wants what Jira says NOW, and the running
+    /// one may have read it before the change they are waiting for.
+    pub fn start_jira_reload(&mut self) {
+        if !self.jira_reload_pending || self.reload_task.is_some() {
+            return;
+        }
+        self.jira_reload_pending = false;
+        let Source::Jira(j) = &self.source else {
+            return;
+        };
+        let client = j.client.clone();
+        let mappings = j.mappings.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut maps = ProjectMaps::default();
+            let board = load_board(&client, &mappings, &mut maps);
+            let _ = tx.send((board, maps));
+        });
+        self.reload_task = Some(rx);
+    }
+
+    /// Applies whatever the worker threads finished since the last call: the
+    /// notice and the report of a review cycle, and a reloaded board. Never
+    /// blocks; the event loop calls it on every turn.
+    ///
+    /// A worker that died without answering (a panic) just frees its slot, so
+    /// the next period or the next `r` can try again instead of waiting forever.
+    pub fn poll_background(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(rx) = self.review_task.take() {
+            let mut running = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(ReviewMsg::Notice(msg)) => self.status = msg,
+                    Ok(ReviewMsg::Done(report)) => {
+                        running = false;
+                        self.apply_review_report(report);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        running = false;
+                        break;
+                    }
+                }
+            }
+            if running {
+                self.review_task = Some(rx);
+            }
+        }
+        if let Some(rx) = self.reload_task.take() {
+            match rx.try_recv() {
+                Ok((board, maps)) => {
+                    let n = board.lanes.len();
+                    self.set_jira_board(board, maps);
+                    self.status = format!("reloaded · {}", crate::ui::projects(n));
+                }
+                Err(TryRecvError::Empty) => self.reload_task = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.status = "reload failed · press r to try again".into();
+                }
+            }
+        }
+        self.start_jira_reload();
+    }
+
+    /// Waits for the review cycle still running, if any, and applies it. Called
+    /// on quit: the cycle may already have written to Jira (a change request),
+    /// and dropping its report would leave the watermark unwritten, so the next
+    /// ckan would read the same review and write the same comment again.
+    pub fn finish_background(&mut self) {
+        let Some(rx) = self.review_task.take() else {
+            return;
+        };
+        while let Ok(msg) = rx.recv() {
+            if let ReviewMsg::Done(report) = msg {
+                self.apply_review_report(report);
+                break;
+            }
+        }
     }
 
     /// Las stories que tienen Pull Request y estan esperando revision, con el
@@ -2971,48 +3409,27 @@ impl App {
     /// no sirve— entran por la misma puerta y ademas no se gasta un proceso en
     /// preguntarle a `gh` algo que ya se sabe.
     ///
-    /// El brazo permanente de `review_one` se queda igualmente: entre esta
+    /// El brazo permanente de `apply_read` se queda igualmente: entre esta
     /// comprobacion y el spawn cabe que el worktree desaparezca, y ahi el aviso
     /// tiene que salir por donde salga el fallo.
+    #[cfg(test)]
     fn stories_awaiting_review(&mut self) -> AwaitingReview {
-        let Source::Jira(_) = &self.source else {
+        // The same split the cycle makes (`ReviewJob::scan`) and the same marks
+        // it writes (`mark_usable`), in one call, for the tests that look at the
+        // populations without running a cycle.
+        let Some(job) = self.review_job() else {
             return AwaitingReview::default();
         };
-        let mut out = AwaitingReview::default();
-        for (key, pr) in self.store.published_stories() {
-            let path = PathBuf::from(&pr.worktree_path);
-            // SE MIRA EL DISCO, siempre y aunque el flag este puesto. Sin esto no
-            // habia forma de volver: el filtro miraba solo el flag, y el flag solo
-            // lo quitaba republicar.
-            if !crate::worktree::is_usable(&path) {
-                // `stop_polling` devuelve si el aviso es NUEVO: el estado es
-                // estable, asi que sin eso la barra repetiria la frase cada
-                // ciclo. Y si no es nuevo tampoco hay nada que escribir, porque
-                // la marca ya estaba en disco.
-                if self.store.stop_polling(&key) {
-                    out.wrote = true;
-                    out.stopped.push(key);
-                }
-                continue;
-            }
-            if self.store.clear_polling_stopped(&key) {
-                out.wrote = true;
-            }
-            // LAS DOS POBLACIONES SE SEPARAN AQUI, que es donde se sabe quien es
-            // quien. Una story YA APROBADA no espera veredicto: el suyo llego, y
-            // sigue en `published` porque la aprobacion es el disparador de T14
-            // —no porque quede algo que leer—. Meterla en la misma cola que las
-            // que aun esperan la hace competir de igual a igual por el
-            // presupuesto, y como una aprobada no deja de estarlo, la cola crece
-            // sin parar y el ciclo se va gastando entero en lecturas que no dicen
-            // nada. Ver `APPROVED_QUOTA`.
-            if self.store.is_approved(&key) {
-                out.approved.push((key, path, pr.branch));
-            } else {
-                out.waiting.push((key, path, pr.branch));
-            }
+        let scan = ReviewJob::scan(job.candidates);
+        let (stopped, wrote) = self.mark_usable(scan.usable);
+        let flat = |v: Vec<ReviewCandidate>| -> Vec<(String, PathBuf, String)> {
+            v.into_iter().map(|c| (c.key, c.path, c.branch)).collect()
+        };
+        AwaitingReview {
+            waiting: flat(scan.waiting),
+            stopped,
+            wrote,
         }
-        out
     }
 
     /// Por CUANTAS stories va a preguntar el ciclo que viene, sin tocar nada.
@@ -3028,6 +3445,7 @@ impl App {
     /// NO descuenta el corte del presupuesto, y es deliberado: cuantas caben lo
     /// decide el reloj MIENTRAS el ciclo corre, y esto se dibuja ANTES. Las que se
     /// queden fuera se dicen luego, con su numero, en `review_budget_summary`.
+    #[cfg(test)]
     fn stories_to_ask(&self) -> usize {
         let Source::Jira(_) = &self.source else {
             return 0;
@@ -3068,20 +3486,7 @@ impl App {
     /// falla por red le borraria la barra una y otra vez sin que el hubiera hecho
     /// nada. Lo que no se hace tampoco se afirma: la tarjeta se queda como estaba
     /// y el siguiente ciclo lo vuelve a intentar.
-    fn review_one(
-        &mut self,
-        key: &str,
-        worktree_path: &Path,
-        branch: &str,
-    ) -> (Option<Published>, bool) {
-        let Source::Jira(j) = &self.source else {
-            return (None, false);
-        };
-        let story = orchestrator::ReviewRef {
-            worktree_path,
-            branch,
-            last_seen: self.store.last_review(key),
-        };
+    fn apply_read(&mut self, key: &str, read: ReviewRead) -> (Option<Published>, bool) {
         // Un error TRANSITORIO se traga a proposito: ver arriba. Sin lectura no
         // hay escritura, asi que tampoco hay nada que guardar.
         //
@@ -3100,9 +3505,9 @@ impl App {
         // arranca y falla por stderr—. Este brazo se queda para la carrera: entre
         // aquella comprobacion y este spawn cabe que el worktree desaparezca, y el
         // aviso tiene que salir por donde salga el fallo.
-        let outcome = match orchestrator::read_reviews(&j.gh, &story) {
-            Ok(o) => o,
-            Err(e) if e.is_permanent() => {
+        let (outcome, changes) = match read {
+            ReviewRead::Done { outcome, changes } => (outcome, changes),
+            ReviewRead::Failed { permanent: true } => {
                 // `stop_polling` devuelve si el aviso es NUEVO: el estado es
                 // estable, asi que sin eso la barra repetiria la frase cada
                 // minuto. Y si no es nuevo tampoco hay nada que escribir, porque
@@ -3125,7 +3530,7 @@ impl App {
             }
             // Todo lo demas —red, timeout, `gh` sin sesion, una salida ilegible—
             // vuelve solo el ciclo siguiente y NO mueve nada ni pisa la barra.
-            Err(_) => return (None, false),
+            ReviewRead::Failed { permanent: false } => return (None, false),
         };
         // La marca de agua avanza para los TRES desenlaces con submit, `COMMENTED`
         // incluido: es decision tomada, y sin ella ese review se releeria en cada
@@ -3187,27 +3592,22 @@ impl App {
                     msg: approved_summary(key),
                 })
             }
-            orchestrator::ReviewOutcome::ChangesRequested { pr_url, .. } => {
+            orchestrator::ReviewOutcome::ChangesRequested { .. } => {
                 // LO LOCAL PRIMERO: la marca de la tarjeta se anota antes de
                 // hablar con Jira. Si la transicion falla, el usuario ve igual que
                 // le han pedido cambios — al reves, una tarjeta movida sin marca
                 // perderia el aviso en cuanto la barra se sobrescriba.
+                //
+                // Since the cycle runs on a worker thread, Jira was already
+                // written (`ReviewJob::read`) by the time this runs. What still
+                // holds is what this order protected: the mark is set whatever
+                // the transition did, and it reaches the disk in the same
+                // `persist` as the watermark.
                 self.store.set_changes_requested(key);
-                // `(None, true)` y no `(None, false)`: la marca de agua y la de
-                // cambios pedidos YA estan escritas dos lineas mas arriba, y salir
-                // diciendo que no se escribio nada las dejaria solo en memoria.
-                let Source::Jira(j) = &self.source else {
-                    return (None, true);
-                };
-                // EL CLIENTE ACOTADO, y no el de siempre. Este camino corre
-                // DENTRO del presupuesto del ciclo y sin que el usuario haya
-                // pedido nada, asi que sus peticiones tienen que sumarse contra
-                // `REVIEW_POLL` como ya lo hacen las de `gh`: con los topes
-                // generales de `jira.rs` (10 s + 30 s por peticion), UNA sola
-                // story contra un Jira colgado se comia el periodo entero. Ver
-                // `jira::POLL_WRITE_BUDGET`.
-                let client = j.client.within(self.jira_write_deadline);
-                let out = orchestrator::apply_changes_requested(&client, key, &pr_url);
+                // `ReviewJob::read` always fills `changes` for this outcome;
+                // the default (nothing moved, nothing written) only covers a
+                // report built some other way, and says nothing untrue.
+                let out = changes.unwrap_or_default();
                 let msg = changes_summary(key, &out);
                 // La tarjeta aterriza en su columna nueva sin volver a la red: el
                 // estado lo acabamos de escribir nosotros. `follow` es `false`
@@ -7186,7 +7586,7 @@ fn refresh_summary(finished: &[Published], published: &[Published]) -> Option<St
                     Kind::Story { ok: true, .. } => done_keys += 1,
                     Kind::Story { ok: false, .. } => failed += 1,
                     // Inalcanzables: los tres `Kind` de review solo los construye
-                    // `review_one`, que no alimenta la lista de `Done`. Se cuentan
+                    // `apply_read`, que no alimenta la lista de `Done`. Se cuentan
                     // con los suyos y no se descartan, para que si algun dia otro
                     // camino los produjera no desaparecieran del recuento en
                     // silencio.
@@ -7896,6 +8296,96 @@ mod tests {
             .find(|s| s.key == "RM-9")
             .unwrap();
         assert_eq!(rm9_after.state, "In Progress");
+    }
+
+    #[test]
+    fn a_jira_reload_runs_off_the_event_loop() {
+        // The `r` key used to run the reload inside the event loop, so a slow
+        // Jira froze the board (no key, no redraw) until it answered. Now
+        // `start_jira_reload` only spawns the worker and returns; the board is
+        // applied by `poll_background`. Each request here takes 300 ms, so a
+        // reload done inline would take at least 600 ms.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = recording_server_watching(
+            vec![
+                (
+                    "GET /project/search",
+                    json_response(
+                        r#"{"isLast":true,"total":1,"values":[
+                            {"id":"10003","key":"RM","name":"revolucionmusic",
+                             "projectTypeKey":"software","simplified":true}]}"#,
+                    ),
+                ),
+                (
+                    "GET /search/jql",
+                    json_response(
+                        r#"{"isLast":true,"issues":[
+                            {"id":"10012","key":"RM-12","fields":{
+                                "summary":"Otra cosa",
+                                "status":{"name":"In Progress","id":"10001",
+                                          "statusCategory":{"key":"indeterminate","name":"In Progress"}}}}]}"#,
+                    ),
+                ),
+            ],
+            seen,
+            |_| std::thread::sleep(Duration::from_millis(300)),
+        );
+        let mut a = App::empty(shared_empty_state(), Source::Jira(Jira {
+            board: board_with("To Do"),
+            client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                url: base,
+                email: "x@example.com".into(),
+                token: crate::config::Secret::new("t"),
+            }),
+            repos: HashMap::new(),
+            prod_urls: HashMap::new(),
+            mappings: vec![crate::config::Mapping {
+                jira_project: "RM".into(),
+                repo: "/nope".into(),
+                prod_url: None,
+            }],
+            assignments: Assignments::default(),
+            gh: crate::github::Gh::unusable(),
+        }));
+
+        a.request_jira_reload();
+        let t = Instant::now();
+        a.start_jira_reload();
+        assert!(
+            t.elapsed() < Duration::from_millis(200),
+            "starting the reload must not wait for Jira: {:?}",
+            t.elapsed()
+        );
+        assert!(a.reload_task.is_some(), "the reload runs on a worker");
+        assert_eq!(a.status, "loading from Jira…");
+        // A second `r` while it runs stays pending, to start once it is done.
+        a.request_jira_reload();
+        a.start_jira_reload();
+        assert!(a.jira_reload_pending, "a request during a reload is kept");
+
+        drain_background(&mut a, Duration::from_secs(10));
+        let Source::Jira(j) = &a.source else {
+            panic!("still Jira");
+        };
+        let keys: Vec<&str> = j
+            .board
+            .lanes
+            .iter()
+            .flat_map(|l| l.cols.iter())
+            .flat_map(|c| c.iter())
+            .map(|s| s.key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["RM-12"], "the reloaded board is applied");
+        assert!(a.status.starts_with("reloaded"), "{}", a.status);
+    }
+
+    #[test]
+    fn a_reload_request_on_the_tmux_board_is_just_cleared() {
+        let mut a = App::empty(shared_empty_state(), Source::Tmux);
+        a.request_jira_reload();
+        a.start_jira_reload();
+        assert!(!a.jira_reload_pending);
+        assert!(a.reload_task.is_none(), "no Jira, no worker");
     }
 
     #[test]
@@ -15399,6 +15889,71 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             a.status.chars().count(),
             a.status
         );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    /// Runs `poll_background` until the worker threads are done, or fails the
+    /// test after `limit`. Polls like the event loop does, never blocking.
+    fn drain_background(a: &mut App, limit: Duration) {
+        let t = Instant::now();
+        while a.review_task.is_some() || a.reload_task.is_some() || a.jira_reload_pending {
+            assert!(t.elapsed() < limit, "the worker threads never finished");
+            a.poll_background();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_background_review_cycle_lands_the_same_changes_request() {
+        // The event loop no longer calls `poll_reviews`: it starts the cycle on
+        // a worker thread and applies the report later. This is the same
+        // click-path as the synchronous test above, through that path, so the
+        // effects (card back, comment in Jira, durable mark, status) are proven
+        // for the path production actually runs.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-bg") else {
+            return;
+        };
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-changes");
+        assert_eq!(review_reads(&repo), 0, "nothing polled yet");
+
+        a.start_review_poll();
+        assert!(a.review_running(), "the period is zero: a cycle has to start");
+        // A second call while it runs does not stack another cycle.
+        a.start_review_poll();
+        drain_background(&mut a, Duration::from_secs(30));
+
+        assert_eq!(review_reads(&repo), 1, "one read: {:?}", gh_log(&repo));
+        assert_eq!(a.cards_in(0, Col::InProgress), 1, "{}", a.status);
+        assert_eq!(a.cards_in(0, Col::Waiting), 0, "{}", a.status);
+        let cs = comments(&seen);
+        assert_eq!(cs.len(), 2, "one on publish, one on changes: {:?}", cs);
+        assert!(a.store.wants_changes("RM-9"));
+        assert!(a.status.contains("changes requested"), "{}", a.status);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
+    }
+
+    #[test]
+    fn a_review_report_for_a_story_unpublished_meanwhile_is_dropped() {
+        // The cycle runs while the user keeps working: a story can be merged or
+        // cleaned up (its `published` entry cleared) before the report lands.
+        // Applying it then would bring back a mark for a story that is gone.
+        let Some((repo, _bare)) = scratch_repo_with_remote("e2e-review-stale") else {
+            return;
+        };
+        let (base, _seen) = a_jira_that_reviews_and_reopens();
+        let mut a = published_and_ready_to_poll(&base, &repo, "gh-review-changes");
+        let job = a.review_job().expect("Jira mode builds a job");
+        let report = job.run(|_| {});
+        // CONTROL: the report did read the change request, so dropping it below
+        // is the guard at work and not a cycle that read nothing.
+        assert_eq!(review_reads(&repo), 1, "{:?}", gh_log(&repo));
+        a.store.clear_published("RM-9");
+        a.apply_review_report(report);
+        assert!(!a.store.wants_changes("RM-9"), "a gone story gets no mark");
+        assert_eq!(a.store.last_review("RM-9"), None, "nor a watermark");
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap_or(&repo));
     }
