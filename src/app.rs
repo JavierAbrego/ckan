@@ -12660,8 +12660,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         tick(&mut a, "%60508", State::Waiting);
         waited_for(&mut a, "%60508", MUCHO_DESPUES);
 
-        // Literal seconds since the answer, not derived from `ANSWER_COOLDOWN`.
-        let asks = asks_per_waiting_tick(&mut a, "%60508", &[200, 300, 360, 600, 1800, 3600]);
+        // Literal seconds since the answer, not derived from `ANSWER_COOLDOWN`,
+        // each at least 10 s from the 300 s boundary: `store::now` is the wall
+        // clock, so a second passing under load must not flip a tick. The exact
+        // boundary is `the_ask_cooldown_is_five_minutes`.
+        let asks = asks_per_waiting_tick(&mut a, "%60508", &[200, 240, 310, 360, 600, 3600]);
         assert_eq!(
             asks,
             vec![0, 0, 0, 0, 0, 0],
@@ -12717,8 +12720,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         tick(&mut a, "%60506", State::Waiting);
         waited_for(&mut a, "%60506", MUCHO_DESPUES);
 
-        // Literal seconds since the answer, not derived from `ANSWER_COOLDOWN`.
-        let asks = asks_per_waiting_tick(&mut a, "%60506", &[200, 299, 300, 360, 600, 3600]);
+        // Literal seconds since the answer, not derived from `ANSWER_COOLDOWN`,
+        // each at least 10 s from the 300 s boundary: `store::now` is the wall
+        // clock, so a second passing under load must not flip a tick. The exact
+        // boundary is `the_ask_cooldown_is_five_minutes`.
+        let asks = asks_per_waiting_tick(&mut a, "%60506", &[200, 240, 310, 360, 600, 3600]);
         assert_eq!(
             asks,
             vec![0, 0, 1, 0, 0, 0],
@@ -12754,7 +12760,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         tick(&mut a, "%60507", State::Waiting);
         waited_for(&mut a, "%60507", MUCHO_DESPUES);
 
-        let asks = asks_per_waiting_tick(&mut a, "%60507", &[200, 299, 300, 360, 600, 3600]);
+        // Literal seconds since the answer, not derived from `ANSWER_COOLDOWN`,
+        // each at least 10 s from the 300 s boundary: `store::now` is the wall
+        // clock, so a second passing under load must not flip a tick. The exact
+        // boundary is `the_ask_cooldown_is_five_minutes`.
+        let asks = asks_per_waiting_tick(&mut a, "%60507", &[200, 240, 310, 360, 600, 3600]);
         assert_eq!(
             asks,
             vec![0, 0, 1, 0, 0, 0],
