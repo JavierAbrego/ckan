@@ -1133,8 +1133,9 @@ pub struct App {
     /// Leaving `awaiting_answer` alone is not proof the session stopped for
     /// something new: the turn that wrote the signal keeps printing for a while,
     /// that tail makes the pane `Working`, and re-arming on it sent the same
-    /// ask again a minute later, dozens of times (IK-605). See
-    /// `answer_cooled_down`, the one rule that reads this map.
+    /// ask again a minute later, dozens of times (IK-605). Read by
+    /// `answer_cooled_down` (the ask waits `ANSWER_COOLDOWN` after it) and by
+    /// `answer_turn_is_over` (whether an answer was recorded at all).
     ///
     /// In memory only, pruned against the live panes like `ask_armed`: a pane
     /// with no entry has no answer recorded and re-arms as before.
@@ -1146,8 +1147,8 @@ pub struct App {
     /// It is what tells the tail of the answering turn apart from a real
     /// resume: a `Working` that comes after a seen `Waiting` is new work (the
     /// user replied, or the session moved on); one that does not is the same
-    /// turn still finishing. Read by the ask re-arm and by
-    /// `unblock_resumed_sessions`.
+    /// turn still finishing. Read by the ask re-arm (`answer_turn_is_over`)
+    /// and by `unblock_resumed_sessions`.
     seen_waiting_since_answer: HashMap<String, bool>,
     /// Los panes a los que se les PIDIO la frase y todavia no han contestado.
     ///
@@ -1427,15 +1428,18 @@ const REVIEW_POLL: Duration = Duration::from_secs(60);
 /// eso son dos constantes y no una compartida.
 const ASK_AFTER: Duration = Duration::from_secs(60);
 
-/// How long after a consumed signal the minute ask may be armed again.
+/// How long after a consumed signal the minute ask may be sent again.
 ///
 /// Answering the ask (any signal) takes the pane out of `awaiting_answer`, and
 /// the answering turn's own tail output makes it `Working` right after. Without
 /// a floor, that tail re-armed the ask and the next minute of `Waiting` sent it
 /// again: MEASURED in IK-605, the same nudge dozens of times on one pane. The
-/// re-arm now also needs a `Waiting` tick seen after the answer and this much
-/// time since it, so a session that keeps stopping is asked again, but not on
-/// every turn. Measured with `store::now`, the same clock as `App::elapsed`.
+/// re-arm needs a `Waiting` tick seen after the answer (`answer_turn_is_over`),
+/// and the ask itself is held until this much time has passed since the answer
+/// (`answer_cooled_down`, checked on every `Waiting` tick), so a session that
+/// keeps stopping is asked again, but not on every turn, and a session that
+/// stalls for good is asked once this passes. Measured with `store::now`, the
+/// same clock as `App::elapsed`.
 const ANSWER_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// Gracia MINIMA antes de fiarse de la pantalla para declarar un pane parado.
@@ -2553,8 +2557,12 @@ impl App {
                     // AND NOT ON THE TAIL OF THE ANSWER (IK-605): the turn that
                     // wrote the signal keeps printing, so `Working` right after
                     // the answer is the same turn, not a new one. See
-                    // `answer_cooled_down`.
-                    if !self.store.awaiting_answer.contains(&id) && self.answer_cooled_down(&id) {
+                    // `answer_turn_is_over`. The time since the answer is not
+                    // checked here but on the ask itself (`answer_cooled_down`
+                    // in the `Waiting` arm): this may be the only `Working` tick
+                    // before the session stalls for good, and refusing to
+                    // re-arm on it left that session never asked again.
+                    if !self.store.awaiting_answer.contains(&id) && self.answer_turn_is_over(&id) {
                         self.ask_armed.insert(id.clone(), true);
                     }
                 }
@@ -2582,6 +2590,12 @@ impl App {
                         continue;
                     }
                     if !self.ask_armed.get(&id).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    // IK-605: not while the last answer is recent. Checked on
+                    // every `Waiting` tick, so a session that keeps waiting is
+                    // asked as soon as `ANSWER_COOLDOWN` has passed.
+                    if !self.answer_cooled_down(&id) {
                         continue;
                     }
                     // El directorio ANTES del mensaje: se le pide escribir un
@@ -2624,19 +2638,30 @@ impl App {
     ///
     /// True when no answer was recorded (never asked, or pruned), so a first
     /// ask behaves as before. After an answer, only once a `Waiting` tick was
-    /// seen since it AND `ANSWER_COOLDOWN` has passed: the first condition
-    /// rules out the tail of the answering turn, the second keeps a session
-    /// that alternates `Working`/`Waiting` from being asked on every turn.
-    fn answer_cooled_down(&self, pane_id: &str) -> bool {
-        let Some(&at) = self.answered_at.get(pane_id) else {
+    /// seen since it: a `Working` before that is the tail of the answering
+    /// turn, not new work. Time plays no part here; see `answer_cooled_down`.
+    fn answer_turn_is_over(&self, pane_id: &str) -> bool {
+        if !self.answered_at.contains_key(pane_id) {
             return true;
-        };
-        let seen_waiting = self
-            .seen_waiting_since_answer
+        }
+        self.seen_waiting_since_answer
             .get(pane_id)
             .copied()
-            .unwrap_or(false);
-        seen_waiting && now().saturating_sub(at) >= ANSWER_COOLDOWN.as_secs()
+            .unwrap_or(false)
+    }
+
+    /// Whether the minute ask may be sent to an armed, `Waiting` pane.
+    ///
+    /// True when no answer was recorded, or when `ANSWER_COOLDOWN` has passed
+    /// since the last one. It gates the ask and not the re-arm: it is checked
+    /// on every `Waiting` tick, so a session that answered, worked briefly
+    /// and then stalled is asked once the cooldown passes instead of never
+    /// (IK-605, E2 cycle 1).
+    fn answer_cooled_down(&self, pane_id: &str) -> bool {
+        match self.answered_at.get(pane_id) {
+            Some(&at) => now().saturating_sub(at) >= ANSWER_COOLDOWN.as_secs(),
+            None => true,
+        }
     }
 
     /// A QUE SERVIDOR de tmux escriben los avisos del refresco, o `None` si NO
@@ -12645,10 +12670,106 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
     }
 
+    /// Waiting ticks past the cooldown, one per entry of `agos` (seconds since
+    /// the answer, in order), and the number of asks each tick sent: the one
+    /// the refresh sends by itself plus the one a direct call finds.
+    ///
+    /// The refresh calls `ask_stalled_sessions` on its own (see
+    /// `a_stalled_session`), so the first is read from `awaiting_answer`; the
+    /// pane can only be asked again after it leaves that list, which only an
+    /// answer does.
+    fn asks_per_waiting_tick(a: &mut App, pane_id: &str, agos: &[u64]) -> Vec<usize> {
+        agos.iter()
+            .map(|&ago| {
+                answered_ago(a, pane_id, ago);
+                let awaited_before = a.store.awaiting_answer.contains(&pane_id.to_string());
+                tick(a, pane_id, State::Waiting);
+                let by_refresh =
+                    !awaited_before && a.store.awaiting_answer.contains(&pane_id.to_string());
+                usize::from(by_refresh) + a.ask_stalled_sessions().len()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_session_that_stalls_after_real_work_inside_the_cooldown_is_asked_once_it_passes() {
+        // IK-605, E2 cycle 1. `working` consumed at t=0, a `Waiting` tick, real
+        // work at t~120 s (inside the cooldown), then the session stalls for
+        // good. When the cooldown gated the RE-ARM, that `Working` was the only
+        // chance to re-arm and it came too early: the session was never asked
+        // again, a stalled session went silent forever. The cooldown now gates
+        // the ASK, evaluated on every `Waiting` tick.
+        let mut a = a_stalled_session("%60506", MUCHO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "probe: the first ask goes out"
+        );
+        write_signal(&a, "%60506", "working\nwaiting for the build\n");
+        a.drive_continuous();
+        assert!(
+            !a.store.awaiting_answer.contains(&"%60506".to_string()),
+            "probe: the answer was read"
+        );
+
+        tick(&mut a, "%60506", State::Waiting);
+        answered_ago(&mut a, "%60506", 120);
+        tick(&mut a, "%60506", State::Working);
+        tick(&mut a, "%60506", State::Waiting);
+        waited_for(&mut a, "%60506", MUCHO_DESPUES);
+
+        // Literal seconds since the answer, not derived from `ANSWER_COOLDOWN`.
+        let asks = asks_per_waiting_tick(&mut a, "%60506", &[200, 299, 300, 360, 600, 3600]);
+        assert_eq!(
+            asks,
+            vec![0, 0, 1, 0, 0, 0],
+            "not asked inside the cooldown, asked exactly once when it passes"
+        );
+    }
+
+    #[test]
+    fn a_session_unblocked_inside_the_cooldown_is_asked_again_when_it_stalls() {
+        // The same hole on the blocked path: the user replies within the
+        // cooldown of the `blocked` signal, the session resumes and is
+        // unblocked, then stalls. It must be asked again once, after the
+        // cooldown, not left silent.
+        let mut a = a_stalled_session("%60507", MUCHO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "probe: the first ask goes out"
+        );
+        write_signal(&a, "%60507", "blocked\nneed a decision\n");
+        a.drive_continuous();
+        assert!(a.store.is_blocked("%60507"), "probe: the block was read");
+
+        tick(&mut a, "%60507", State::Waiting);
+        answered_ago(&mut a, "%60507", 60);
+        // The user's reply: the session works again.
+        tick(&mut a, "%60507", State::Working);
+        assert!(
+            !a.store.is_blocked("%60507"),
+            "probe: a `Working` after a seen `Waiting` unblocks: {}",
+            a.status
+        );
+        tick(&mut a, "%60507", State::Waiting);
+        waited_for(&mut a, "%60507", MUCHO_DESPUES);
+
+        let asks = asks_per_waiting_tick(&mut a, "%60507", &[200, 299, 300, 360, 600, 3600]);
+        assert_eq!(
+            asks,
+            vec![0, 0, 1, 0, 0, 0],
+            "after the unblock, a new stall is asked exactly once, past the cooldown"
+        );
+    }
+
     #[test]
     fn the_ask_cooldown_is_five_minutes() {
-        // The boundary of criterion C, with literals: 299 s does not re-arm,
-        // 300 s does. A `Waiting` tick was seen, so only the time decides.
+        // The boundary of criterion C, with literals: 299 s after the answer
+        // the ask is held, 300 s it goes out. The pane is re-armed (a `Waiting`
+        // tick was seen before the new turn) and has waited well past the
+        // minute, so only the time since the answer decides, and it decides at
+        // the ask, not at the re-arm.
         for (ago, wants) in [(299u64, 0usize), (300, 1)] {
             let mut a = a_stalled_session("%60504", MUCHO_DESPUES);
             assert_eq!(
@@ -12659,10 +12780,10 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             write_signal(&a, "%60504", "working\n");
             a.drive_continuous();
             tick(&mut a, "%60504", State::Waiting);
-            answered_ago(&mut a, "%60504", ago);
             tick(&mut a, "%60504", State::Working);
             tick(&mut a, "%60504", State::Waiting);
             waited_for(&mut a, "%60504", MUCHO_DESPUES);
+            answered_ago(&mut a, "%60504", ago);
             assert_eq!(
                 a.ask_stalled_sessions().len(),
                 wants,
