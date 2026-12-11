@@ -11568,6 +11568,16 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         a.since.insert(pane_id.to_string(), s);
     }
 
+    /// Moves the last consumed answer of a pane `secs` seconds into the past.
+    ///
+    /// Same clock injection as `waited_for`: `answer_cooled_down` measures
+    /// against `answered_at` with `store::now`, so this is the same as having
+    /// waited for real, and deterministic.
+    fn answered_ago(a: &mut App, pane_id: &str, secs: u64) {
+        let at = crate::store::now().saturating_sub(secs);
+        a.answered_at.insert(pane_id.to_string(), at);
+    }
+
     /// LOS DOS SEGUNDEROS QUE PONEN EL UMBRAL EN SU SITIO, EN NUMEROS LITERALES.
     ///
     /// 59 y 60, escritos a mano y NO derivados de `ASK_AFTER`. La diferencia es
@@ -11584,16 +11594,6 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// Y hay un tercer numero, `MUCHO_DESPUES`, para los tests cuyo objeto NO es
     /// el umbral (el rearme, la unica vez, el agregado): esos quieren una sesion
     /// clarisimamente parada y no tienen por que caerse si el umbral cambia.
-    /// Moves the last consumed answer of a pane `secs` seconds into the past.
-    ///
-    /// Same clock injection as `waited_for`: `answer_cooled_down` measures
-    /// against `answered_at` with `store::now`, so this is the same as having
-    /// waited for real, and deterministic.
-    fn answered_ago(a: &mut App, pane_id: &str, secs: u64) {
-        let at = crate::store::now().saturating_sub(secs);
-        a.answered_at.insert(pane_id.to_string(), at);
-    }
-
     const JUSTO_ANTES: u64 = 59;
     const JUSTO_DESPUES: u64 = 60;
     const MUCHO_DESPUES: u64 = 3600;
