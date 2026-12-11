@@ -12670,6 +12670,42 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         );
     }
 
+    #[test]
+    fn the_tail_of_a_working_answer_never_re_arms_the_ask_past_the_cooldown() {
+        // IK-605, E2 cycle 2. `working` silences the ask until the session
+        // stalls again after NEW work (see `tmux::Signal::Working`). The only
+        // `Working` here is the tail of the answering turn, before any
+        // `Waiting`: it must not re-arm, so the long stall that follows is
+        // never asked, not even once the cooldown has passed. Without
+        // `answer_turn_is_over` the tail re-arms and the ask goes out at 300 s.
+        let mut a = a_stalled_session("%60508", MUCHO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "probe: the first ask goes out"
+        );
+        write_signal(&a, "%60508", "working\nwaiting for the build\n");
+        a.drive_continuous();
+        assert!(
+            !a.store.awaiting_answer.contains(&"%60508".to_string()),
+            "probe: the answer was read"
+        );
+
+        // The tail, then a stall that never ends.
+        answered_ago(&mut a, "%60508", 0);
+        tick(&mut a, "%60508", State::Working);
+        tick(&mut a, "%60508", State::Waiting);
+        waited_for(&mut a, "%60508", MUCHO_DESPUES);
+
+        // Literal seconds since the answer, not derived from `ANSWER_COOLDOWN`.
+        let asks = asks_per_waiting_tick(&mut a, "%60508", &[200, 300, 360, 600, 1800, 3600]);
+        assert_eq!(
+            asks,
+            vec![0, 0, 0, 0, 0, 0],
+            "the tail of the answer is not new work: no ask at any tick"
+        );
+    }
+
     /// Waiting ticks past the cooldown, one per entry of `agos` (seconds since
     /// the answer, in order), and the number of asks each tick sent: the one
     /// the refresh sends by itself plus the one a direct call finds.
