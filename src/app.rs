@@ -1127,6 +1127,28 @@ pub struct App {
     /// desarmaria tambien la peticion y esta no llegaria NUNCA en el unico modo
     /// donde el usuario mas la necesita.
     ask_armed: HashMap<String, bool>,
+    /// pane_id -> epoch (`store::now`) at which a signal of that pane was last
+    /// consumed, whatever the signal (`done`, `blocked` or `working`).
+    ///
+    /// Leaving `awaiting_answer` alone is not proof the session stopped for
+    /// something new: the turn that wrote the signal keeps printing for a while,
+    /// that tail makes the pane `Working`, and re-arming on it sent the same
+    /// ask again a minute later, dozens of times (IK-605). See
+    /// `answer_cooled_down`, the one rule that reads this map.
+    ///
+    /// In memory only, pruned against the live panes like `ask_armed`: a pane
+    /// with no entry has no answer recorded and re-arms as before.
+    answered_at: HashMap<String, u64>,
+    /// pane_id -> whether a refresh saw the pane `Waiting` after its last
+    /// consumed signal. Consuming a signal sets it to `false`; a `Waiting` tick
+    /// in `apply_refresh` sets it to `true`.
+    ///
+    /// It is what tells the tail of the answering turn apart from a real
+    /// resume: a `Working` that comes after a seen `Waiting` is new work (the
+    /// user replied, or the session moved on); one that does not is the same
+    /// turn still finishing. Read by the ask re-arm and by
+    /// `unblock_resumed_sessions`.
+    seen_waiting_since_answer: HashMap<String, bool>,
     /// Los panes a los que se les PIDIO la frase y todavia no han contestado.
     ///
     /// Existe porque `drive_continuous` es el UNICO sitio donde se leen las
@@ -1405,6 +1427,17 @@ const REVIEW_POLL: Duration = Duration::from_secs(60);
 /// eso son dos constantes y no una compartida.
 const ASK_AFTER: Duration = Duration::from_secs(60);
 
+/// How long after a consumed signal the minute ask may be armed again.
+///
+/// Answering the ask (any signal) takes the pane out of `awaiting_answer`, and
+/// the answering turn's own tail output makes it `Working` right after. Without
+/// a floor, that tail re-armed the ask and the next minute of `Waiting` sent it
+/// again: MEASURED in IK-605, the same nudge dozens of times on one pane. The
+/// re-arm now also needs a `Waiting` tick seen after the answer and this much
+/// time since it, so a session that keeps stopping is asked again, but not on
+/// every turn. Measured with `store::now`, the same clock as `App::elapsed`.
+const ANSWER_COOLDOWN: Duration = Duration::from_secs(300);
+
 /// Gracia MINIMA antes de fiarse de la pantalla para declarar un pane parado.
 ///
 /// La senal buena es la PANTALLA (`esc to interrupt`), no el tiempo: dice si
@@ -1641,6 +1674,8 @@ impl App {
             prev_activity: HashMap::new(),
             cont_armed: HashMap::new(),
             ask_armed: HashMap::new(),
+            answered_at: HashMap::new(),
+            seen_waiting_since_answer: HashMap::new(),
             col: Col::Todo,
             row: 0,
             mode: Mode::Board,
@@ -1899,6 +1934,12 @@ impl App {
                 }
             }
             self.prev_state.insert(p.id.clone(), p.state);
+            // A `Waiting` tick after the last consumed signal: whatever `Working`
+            // comes next is new work, not the tail of the answering turn. See
+            // `seen_waiting_since_answer`.
+            if p.state == State::Waiting {
+                self.seen_waiting_since_answer.insert(p.id.clone(), true);
+            }
             // La actividad de esta vuelta pasa a ser la "anterior" de la proxima.
             // Se guarda DESPUES de `recalc_state`, que ya la leyo.
             self.prev_activity.insert(p.id.clone(), p.activity);
@@ -1925,6 +1966,9 @@ impl App {
         // no es saber que no vive ninguno.
         if let Some(live) = &live {
             self.ask_armed.retain(|k, _| live.contains(k));
+            self.answered_at.retain(|k, _| live.contains(k));
+            self.seen_waiting_since_answer
+                .retain(|k, _| live.contains(k));
             self.store.awaiting_answer.retain(|p| live.contains(p));
             // `finished` se poda igual: cuando el pane muere, su marca de
             // "termino" ya no protege nada. Y si la story se re-arranca, el pane
@@ -2505,7 +2549,12 @@ impl App {
                     // `drive_continuous`: contestar es lo unico que vuelve a armar
                     // el aviso. Asi se pide UNA VEZ y no se repite hasta que haya
                     // algo nuevo que preguntar.
-                    if !self.store.awaiting_answer.contains(&id) {
+                    //
+                    // AND NOT ON THE TAIL OF THE ANSWER (IK-605): the turn that
+                    // wrote the signal keeps printing, so `Working` right after
+                    // the answer is the same turn, not a new one. See
+                    // `answer_cooled_down`.
+                    if !self.store.awaiting_answer.contains(&id) && self.answer_cooled_down(&id) {
                         self.ask_armed.insert(id.clone(), true);
                     }
                 }
@@ -2568,6 +2617,26 @@ impl App {
             }
         }
         asked
+    }
+
+    /// Whether the minute ask may be armed again for a pane that is `Working`
+    /// and no longer awaited.
+    ///
+    /// True when no answer was recorded (never asked, or pruned), so a first
+    /// ask behaves as before. After an answer, only once a `Waiting` tick was
+    /// seen since it AND `ANSWER_COOLDOWN` has passed: the first condition
+    /// rules out the tail of the answering turn, the second keeps a session
+    /// that alternates `Working`/`Waiting` from being asked on every turn.
+    fn answer_cooled_down(&self, pane_id: &str) -> bool {
+        let Some(&at) = self.answered_at.get(pane_id) else {
+            return true;
+        };
+        let seen_waiting = self
+            .seen_waiting_since_answer
+            .get(pane_id)
+            .copied()
+            .unwrap_or(false);
+        seen_waiting && now().saturating_sub(at) >= ANSWER_COOLDOWN.as_secs()
     }
 
     /// A QUE SERVIDOR de tmux escriben los avisos del refresco, o `None` si NO
@@ -2708,6 +2777,12 @@ impl App {
                 // para las TRES señales —done, blocked y working son respuestas—.
                 // Si no se quitara, su fichero se seguiria buscando cada refresco.
                 self.store.awaiting_answer.retain(|p| *p != id);
+                // And the answer is recorded with its time: the re-arm of the ask
+                // and the auto-unblock both wait for a `Waiting` tick after it,
+                // so the tail of this same turn counts as neither. See
+                // `answered_at`.
+                self.answered_at.insert(id.clone(), now());
+                self.seen_waiting_since_answer.insert(id.clone(), false);
                 match sig {
                     tmux::Signal::Done => {
                         // Termino: apaga el modo y limpia el rastro de bloqueo. El
@@ -3759,7 +3834,16 @@ impl App {
         // `store.last_block_reason`: once comentarios identicos seguidos es lo que
         // el usuario vio antes de que esto existiera.
         let last = self.store.last_block_reason.get(&key).cloned();
-        let moved = orchestrator::block_story(&j.client, &key, &b.reason, last.as_deref());
+        // The status the board has for the card: when it is already in a blocked
+        // state, `block_story` does not ask Jira for the transition again.
+        let status = story_status(&j.board, &key);
+        let moved = orchestrator::block_story(
+            &j.client,
+            &key,
+            status.as_deref(),
+            &b.reason,
+            last.as_deref(),
+        );
         // Y SE ANOTA LO PUBLICADO, solo si de verdad se escribio: apuntarlo cuando
         // el POST fallo silenciaria el reintento del refresco siguiente, que es el
         // que tiene que llevar el aviso a la tarjeta.
@@ -4877,12 +4961,7 @@ impl App {
         // Los candidatos: panes marcados como bloqueados que AHORA estan en
         // `Working`. Se copian antes del bucle porque `unblock_card` toma `&mut
         // self`, y `self.panes`/`self.store.blocked` quedarian prestados.
-        let resumed: Vec<(String, String)> = self
-            .panes
-            .iter()
-            .filter(|p| p.state == State::Working && self.store.is_blocked(&p.id))
-            .map(|p| (p.id.clone(), p.loc.clone()))
-            .collect();
+        let resumed = self.resumed_blocked_panes();
         let mut any = false;
         for (id, loc) in resumed {
             // `unblock_card` limpia el flag `blocked` solo si la tarjeta se movio;
@@ -4898,6 +4977,31 @@ impl App {
         if any {
             self.persist();
         }
+    }
+
+    /// The blocked panes that really resumed: `(pane_id, loc)` of each pane that
+    /// is blocked, `Working` now, and was seen `Waiting` after its `blocked`
+    /// signal was consumed.
+    ///
+    /// The last condition is IK-605: the turn that wrote `blocked` keeps
+    /// printing for a while, and that tail made the pane `Working` before the
+    /// user had said anything. The card went Blocked -> In Progress with the
+    /// unblock comment, the next block moved it back, and so on. A `Working`
+    /// after a seen `Waiting` is the user's reply (or the session moving on),
+    /// which is what an unblock means. A pane with no entry (ckan restarted
+    /// with the pane already blocked) waits for its first `Waiting` tick too.
+    fn resumed_blocked_panes(&self) -> Vec<(String, String)> {
+        self.panes
+            .iter()
+            .filter(|p| p.state == State::Working && self.store.is_blocked(&p.id))
+            .filter(|p| {
+                self.seen_waiting_since_answer
+                    .get(&p.id)
+                    .copied()
+                    .unwrap_or(false)
+            })
+            .map(|p| (p.id.clone(), p.loc.clone()))
+            .collect()
     }
 
     fn unblock_card(&mut self, pane_id: &str, loc: &str) -> bool {
@@ -7187,6 +7291,9 @@ fn block_summary(key: &str, b: &Blocked, done: &orchestrator::BlockedStory) -> S
     let mut msg = format!("{} blocked · {}", key, b.loc);
     match &done.moved_to {
         Some(to) => msg.push_str(&format!(" · card moved to {}", to)),
+        // Already in a blocked state on the board: nothing to move, and saying
+        // "not moved" would read as a failure.
+        None if done.already_blocked => msg.push_str(" · card already blocked"),
         // El texto del error NO se interpola: ver arriba. Se dice que no se
         // movio —lo accionable— y la causa en una frase de tamano acotado.
         None if done.no_blocked_state => msg.push_str(" · not moved (no blocked state)"),
@@ -9013,6 +9120,7 @@ mod tests {
             comment_failed: None,
             comment_rejected: false,
             comment_repeated: false,
+            already_blocked: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("VT-3 blocked"), "{}", msg);
@@ -9035,6 +9143,7 @@ mod tests {
             comment_failed: None,
             comment_rejected: false,
             comment_repeated: false,
+            already_blocked: false,
         };
         let msg = block_summary("RM-9", &b, &done);
         assert!(msg.contains("not moved"), "{}", msg);
@@ -9043,6 +9152,25 @@ mod tests {
         // El comentario SI se escribio, y eso tiene que quedar dicho: es la
         // mitad que no puede perderse.
         assert!(msg.contains("· commented"), "{}", msg);
+    }
+
+    #[test]
+    fn a_card_already_blocked_is_reported_as_such_and_not_as_a_failure() {
+        // IK-605: `block_story` skips the move on a card already in a blocked
+        // state. The bar must not read that as "NOT moved (move failed)".
+        let b = blocked_at("0:2.1", "need a decision");
+        let done = orchestrator::BlockedStory {
+            moved_to: None,
+            move_failed: None,
+            no_blocked_state: false,
+            comment_failed: None,
+            comment_rejected: false,
+            comment_repeated: false,
+            already_blocked: true,
+        };
+        let msg = block_summary("RM-9", &b, &done);
+        assert!(msg.contains("card already blocked"), "{}", msg);
+        assert!(!msg.contains("NOT moved"), "{}", msg);
     }
 
     #[test]
@@ -9058,6 +9186,7 @@ mod tests {
             comment_failed: Some("Jira rejected the credentials (401)".into()),
             comment_rejected: false,
             comment_repeated: false,
+            already_blocked: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("NOT commented"), "{}", msg);
@@ -9170,6 +9299,7 @@ mod tests {
             comment_failed: Some(real_bad_response_error()),
             comment_rejected: true,
             comment_repeated: false,
+            already_blocked: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("NOT commented"), "{}", msg);
@@ -9260,6 +9390,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             comment_failed: None,
             comment_rejected: false,
             comment_repeated: false,
+            already_blocked: false,
         };
         let msg = block_summary("RM-9", &b, &done);
         // TODO lo que ckan hizo cabe en la barra, incluido el comentario: se
@@ -9300,6 +9431,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             comment_failed: None,
             comment_rejected: false,
             comment_repeated: false,
+            already_blocked: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("NOT moved"), "{}", msg);
@@ -11452,6 +11584,16 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
     /// Y hay un tercer numero, `MUCHO_DESPUES`, para los tests cuyo objeto NO es
     /// el umbral (el rearme, la unica vez, el agregado): esos quieren una sesion
     /// clarisimamente parada y no tienen por que caerse si el umbral cambia.
+    /// Moves the last consumed answer of a pane `secs` seconds into the past.
+    ///
+    /// Same clock injection as `waited_for`: `answer_cooled_down` measures
+    /// against `answered_at` with `store::now`, so this is the same as having
+    /// waited for real, and deterministic.
+    fn answered_ago(a: &mut App, pane_id: &str, secs: u64) {
+        let at = crate::store::now().saturating_sub(secs);
+        a.answered_at.insert(pane_id.to_string(), at);
+    }
+
     const JUSTO_ANTES: u64 = 59;
     const JUSTO_DESPUES: u64 = 60;
     const MUCHO_DESPUES: u64 = 3600;
@@ -11988,6 +12130,15 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         )
         .expect("la senal de prueba");
         a.drive_continuous();
+        // IK-605: the unblock and the re-arm need a `Waiting` tick AFTER the
+        // answer (the session stopped and the user replied) and, for the ask,
+        // `ANSWER_COOLDOWN` since it. Going straight to `Working` here was the
+        // tail of the answering turn, and it is what made the nudge repeat.
+        a.apply_refresh(
+            vec![a_pane("%19071", "0:1.0", State::Waiting)],
+            Some(vec!["%19071".to_string()]),
+        );
+        answered_ago(&mut a, "%19071", MUCHO_DESPUES);
         // Vuelve a trabajar: `unblock_resumed_sessions` la saca de `blocked` y el
         // aviso se rearma.
         a.apply_refresh(
@@ -12326,6 +12477,15 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         )
         .expect("la senal de prueba");
         a.drive_continuous();
+        // IK-605: the unblock and the re-arm need a `Waiting` tick AFTER the
+        // answer (the session stopped and the user replied) and, for the ask,
+        // `ANSWER_COOLDOWN` since it. Going straight to `Working` here was the
+        // tail of the answering turn, and it is what made the nudge repeat.
+        a.apply_refresh(
+            vec![a_pane("%19003", "0:1.0", State::Waiting)],
+            Some(vec!["%19003".to_string()]),
+        );
+        answered_ago(&mut a, "%19003", MUCHO_DESPUES);
         a.apply_refresh(
             vec![a_pane("%19003", "0:1.0", State::Working)],
             Some(vec!["%19003".into()]),
@@ -12347,6 +12507,270 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             a.ask_stalled_sessions().len(),
             1,
             "quien contesto vuelve a la cola: un bloqueo NUEVO si merece pregunta"
+        );
+    }
+
+    /// Writes a signal file for a pane, the same way a session does.
+    fn write_signal(a: &App, pane_id: &str, body: &str) {
+        crate::tmux::ensure_signal_dir(&a.state);
+        std::fs::write(crate::tmux::signal_path(&a.state, pane_id), body).expect("the test signal");
+    }
+
+    /// One refresh with the pane in `state`, alive.
+    fn tick(a: &mut App, pane_id: &str, state: State) {
+        a.apply_refresh(
+            vec![a_pane(pane_id, "0:1.0", state)],
+            Some(vec![pane_id.to_string()]),
+        );
+    }
+
+    #[test]
+    fn a_blocked_answer_is_not_asked_again_nor_unblocked_by_its_own_tail() {
+        // IK-605, criterion A. The session answers the ask with `blocked`, the
+        // same turn keeps printing (its tail makes the pane `Working`), and then
+        // it sits `Waiting` for the user's decision. Before the fix the tail
+        // auto-unblocked the pane, re-armed the ask, and the next minute of
+        // `Waiting` sent the ask again, dozens of times.
+        let mut a = a_stalled_session("%60501", MUCHO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "probe: the first ask goes out"
+        );
+
+        write_signal(&a, "%60501", "blocked\nneed a decision\n");
+        a.drive_continuous();
+        assert!(a.store.is_blocked("%60501"), "probe: the block was read");
+
+        // The tail of the turn that wrote `blocked`.
+        tick(&mut a, "%60501", State::Working);
+        assert!(
+            a.store.is_blocked("%60501"),
+            "the tail of the answering turn is not the user replying: no unblock: {}",
+            a.status
+        );
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "and no ask on the tail"
+        );
+
+        // Then it waits for the user, well past the minute, over several ticks.
+        for round in 0..3 {
+            tick(&mut a, "%60501", State::Waiting);
+            waited_for(&mut a, "%60501", MUCHO_DESPUES);
+            assert!(
+                a.ask_stalled_sessions().is_empty(),
+                "round {}: a blocked session waiting for the user is not asked again",
+                round
+            );
+            assert!(
+                !a.store.awaiting_answer.contains(&"%60501".to_string()),
+                "round {}: no ask went out inside the refresh either",
+                round
+            );
+            assert!(
+                a.store.is_blocked("%60501"),
+                "round {}: still blocked while it waits: {}",
+                round,
+                a.status
+            );
+        }
+    }
+
+    #[test]
+    fn a_working_answer_silences_the_ask_during_the_cooldown() {
+        // IK-605, criterion B. `working` promises to silence the minute ask
+        // (see `tmux::Signal::Working`). The tail of the answering turn and the
+        // turns right after it must not bring the ask back.
+        let mut a = a_stalled_session("%60502", MUCHO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "probe: the first ask goes out"
+        );
+
+        write_signal(&a, "%60502", "working\nwaiting for the build\n");
+        a.drive_continuous();
+        assert!(
+            !a.store.awaiting_answer.contains(&"%60502".to_string()),
+            "probe: the answer was read"
+        );
+
+        // The tail, then a long stop.
+        tick(&mut a, "%60502", State::Working);
+        tick(&mut a, "%60502", State::Waiting);
+        waited_for(&mut a, "%60502", MUCHO_DESPUES);
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "the tail of the answer does not re-arm the ask"
+        );
+
+        // A whole new Working/Waiting cycle, still inside the cooldown: a
+        // `Waiting` was seen after the answer, so only the cooldown holds it.
+        tick(&mut a, "%60502", State::Working);
+        tick(&mut a, "%60502", State::Waiting);
+        waited_for(&mut a, "%60502", MUCHO_DESPUES);
+        assert!(
+            a.ask_stalled_sessions().is_empty(),
+            "inside the cooldown a session that answered `working` is not asked again"
+        );
+    }
+
+    #[test]
+    fn the_ask_comes_back_once_the_cooldown_has_passed() {
+        // IK-605, criterion C, the other half of B: the nudge is silenced for a
+        // while, not forever. Without this, an ask that never re-armed would
+        // pass B for the wrong reason.
+        let mut a = a_stalled_session("%60503", MUCHO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "probe: the first ask goes out"
+        );
+
+        write_signal(&a, "%60503", "working\nwaiting for the build\n");
+        a.drive_continuous();
+
+        tick(&mut a, "%60503", State::Waiting);
+        // 600 s ago, a literal well past the 300 s cooldown and not derived from
+        // `ANSWER_COOLDOWN`, so lowering or raising the constant is caught.
+        answered_ago(&mut a, "%60503", 600);
+        tick(&mut a, "%60503", State::Working);
+        tick(&mut a, "%60503", State::Waiting);
+        waited_for(&mut a, "%60503", MUCHO_DESPUES);
+        assert_eq!(
+            a.ask_stalled_sessions().len(),
+            1,
+            "past the cooldown, a new stop after a new turn is asked again"
+        );
+    }
+
+    #[test]
+    fn the_ask_cooldown_is_five_minutes() {
+        // The boundary of criterion C, with literals: 299 s does not re-arm,
+        // 300 s does. A `Waiting` tick was seen, so only the time decides.
+        for (ago, wants) in [(299u64, 0usize), (300, 1)] {
+            let mut a = a_stalled_session("%60504", MUCHO_DESPUES);
+            assert_eq!(
+                a.ask_stalled_sessions().len(),
+                1,
+                "probe: the first ask goes out"
+            );
+            write_signal(&a, "%60504", "working\n");
+            a.drive_continuous();
+            tick(&mut a, "%60504", State::Waiting);
+            answered_ago(&mut a, "%60504", ago);
+            tick(&mut a, "%60504", State::Working);
+            tick(&mut a, "%60504", State::Waiting);
+            waited_for(&mut a, "%60504", MUCHO_DESPUES);
+            assert_eq!(
+                a.ask_stalled_sessions().len(),
+                wants,
+                "{} s after the answer: {} asks expected",
+                ago,
+                wants
+            );
+        }
+    }
+
+    #[test]
+    fn a_blocked_card_moves_back_only_after_the_user_replies() {
+        // IK-605, criteria D and E end to end, against a recording Jira. The
+        // session writes `blocked` on a card the board already has in Blocked:
+        // no transition is requested for the block. The tail of that turn does
+        // not unblock. Only `Waiting` (the session stopped for the user) and
+        // then `Working` (the user replied) moves the card to In Progress with
+        // the unblock comment.
+        let (base, seen) = a_jira_that_reviews_and_reopens();
+        let mut a = scratch_app(|s| {
+            App::empty(
+                s,
+                Source::Jira(Jira {
+                    board: board_with("Blocked"),
+                    client: crate::jira::JiraClient::new(&crate::config::JiraConfig {
+                        url: base.clone(),
+                        email: "x@example.com".into(),
+                        token: crate::config::Secret::new("t"),
+                    }),
+                    repos: HashMap::new(),
+                    prod_urls: HashMap::new(),
+                    mappings: Vec::new(),
+                    assignments: Assignments::default(),
+                    gh: crate::github::Gh::unusable(),
+                }),
+            )
+        });
+        a.store.continuous.clear();
+        a.store.blocked.clear();
+        if let Source::Jira(j) = &mut a.source {
+            j.assignments.set(crate::store::Assignment {
+                story_key: "RM-9".into(),
+                pane_id: "%60505".into(),
+                worktree_path: "/wt/rm-9".into(),
+                branch: "feat/rm-9".into(),
+                project_key: "RM".into(),
+            });
+        }
+        a.tmux_answered = true;
+        a.live_panes = vec!["%60505".to_string()];
+        a.panes = vec![a_pane("%60505", "0:1.0", State::Waiting)];
+        let transitions = |seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+            seen.lock()
+                .expect("the log")
+                .iter()
+                .filter(|r| r.contains("/transitions"))
+                .count()
+        };
+        let comments_before = comments(&seen).len();
+
+        write_signal(&a, "%60505", "blocked\nneed a decision\n");
+        a.drive_continuous();
+        assert!(a.store.is_blocked("%60505"), "probe: the block was read");
+        assert_eq!(
+            transitions(&seen),
+            0,
+            "the card is already Blocked on the board: the block requests no \
+             transition: {:?}",
+            seen.lock().expect("the log")
+        );
+        assert_eq!(
+            comments(&seen).len(),
+            comments_before + 1,
+            "the block comment is still written"
+        );
+
+        // The tail of the turn that wrote `blocked`.
+        tick(&mut a, "%60505", State::Working);
+        assert!(
+            a.store.is_blocked("%60505"),
+            "the tail does not unblock: {}",
+            a.status
+        );
+        assert_eq!(transitions(&seen), 0, "and moves nothing");
+
+        // The session stops for the user.
+        tick(&mut a, "%60505", State::Waiting);
+        assert!(a.store.is_blocked("%60505"), "waiting is still blocked");
+
+        // The user replies: the session works again.
+        tick(&mut a, "%60505", State::Working);
+        assert!(
+            !a.store.is_blocked("%60505"),
+            "after a seen `Waiting`, `Working` is the user's reply: unblocked: {}",
+            a.status
+        );
+        let reqs = seen.lock().expect("the log").clone();
+        assert!(
+            reqs.iter()
+                .any(|r| r.starts_with("POST") && r.contains("/transitions")),
+            "the card moves to In Progress: {:?}",
+            reqs
+        );
+        let cs = comments(&seen);
+        assert!(
+            cs.last().map(|c| c.contains("unblocked")).unwrap_or(false),
+            "with the unblock comment: {:?}",
+            cs
         );
     }
 
