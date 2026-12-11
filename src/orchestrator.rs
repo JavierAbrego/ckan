@@ -1645,11 +1645,6 @@ pub struct BlockedStory {
     /// Se distingue de "se escribio" y de "fallo" porque son tres cosas: aqui no
     /// hay nada que arreglar ni nada nuevo que contar al equipo.
     pub comment_repeated: bool,
-    /// Whether the move was SKIPPED because the board already had the card in a
-    /// blocked state. Not a failure and not a move: the card is where it has to
-    /// be, and asking Jira for a transition again is what made a repeated block
-    /// look like a fresh one.
-    pub already_blocked: bool,
 }
 
 /// Lleva un bloqueo a la tarjeta: la mueve a un estado de bloqueo y comenta lo
@@ -1662,31 +1657,25 @@ pub struct BlockedStory {
 /// contar que hace falta es lo que no se puede perder: si solo pudiera hacerse
 /// una de las dos cosas, tiene que ser el comentario.
 ///
-/// `status` is the card's current status as the board knows it (`None` when
-/// the card is not on the board). When it is already a blocked state the move
-/// is skipped and reported as `already_blocked`: the card is where it has to
-/// be, and requesting a transition again only turned a repeated block into a
-/// move attempt (IK-605). The comment dedupe below still applies as before.
+/// NO se comprueba antes si la tarjeta ya estaba en un estado de bloqueo. La
+/// transicion se resuelve contra la lista viva, asi que una tarjeta que ya esta
+/// ahi simplemente no encuentra destino y se reporta como no movida, que es la
+/// verdad.
 pub fn block_story(
     client: &JiraClient,
     key: &str,
-    status: Option<&str>,
     reason: &str,
     last: Option<&str>,
 ) -> BlockedStory {
     let mut out = BlockedStory::default();
-    if status.map(is_blocked_state).unwrap_or(false) {
-        out.already_blocked = true;
-    } else {
-        match move_to_blocked(client, key) {
-            Ok(to) => out.moved_to = Some(to),
-            Err(e) => {
-                // "No hay estado de bloqueo" se separa de "algo se rompio" aqui,
-                // con el error aun tipado: es la diferencia entre el caso normal de
-                // un proyecto como RM y una averia que el usuario tiene que mirar.
-                out.no_blocked_state = matches!(e, JiraError::TransitionUnavailable { .. });
-                out.move_failed = Some(e.to_string());
-            }
+    match move_to_blocked(client, key) {
+        Ok(to) => out.moved_to = Some(to),
+        Err(e) => {
+            // "No hay estado de bloqueo" se separa de "algo se rompio" aqui,
+            // con el error aun tipado: es la diferencia entre el caso normal de
+            // un proyecto como RM y una averia que el usuario tiene que mirar.
+            out.no_blocked_state = matches!(e, JiraError::TransitionUnavailable { .. });
+            out.move_failed = Some(e.to_string());
         }
     }
     // El texto del comentario se monta AQUI y no en `jira.rs`: alli esta el
@@ -6523,10 +6512,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_card_already_blocked_is_not_moved_again() {
-        // IK-605, criterion E. A `blocked` on a card the board already has in a
-        // blocked state requests no transition: neither the GET of the list nor
-        // a POST. The comment still goes out, with its own dedupe.
+    fn blocking_a_card_always_asks_jira_for_its_live_transitions() {
+        // IK-605, audit cycle 1. The live transition list decides whether the
+        // card can move to a blocked state, never ckan's board: the board is only
+        // reloaded on demand, so a card it still shows as Blocked may already be
+        // In Progress in Jira. A skip based on the board left such a card where
+        // it was while the session waited. `block_story` takes no status at all,
+        // and every call asks Jira for the transitions of the card.
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let base = counting_jira(seen.clone());
         let client = JiraClient::new(&crate::config::JiraConfig {
@@ -6534,42 +6526,22 @@ pub(crate) mod tests {
             email: "x@example.com".into(),
             token: crate::config::Secret::new("t"),
         });
-        let out = block_story(&client, "RM-9", Some("Blocked"), "need a decision", None);
-        let log = seen.lock().expect("the log").clone();
-        assert!(
-            !log.iter().any(|l| l.contains("/transitions")),
-            "an already blocked card requests no transition: {:?}",
-            log
-        );
-        assert!(
-            out.already_blocked,
-            "and says why it did not move: {:?}",
-            out
-        );
-        assert!(
-            out.moved_to.is_none() && out.move_failed.is_none(),
-            "{:?}",
-            out
-        );
-        assert!(
-            log.iter()
-                .any(|l| l.starts_with("POST") && l.contains("/comment")),
-            "the comment is still written: {:?}",
-            log
-        );
-
-        // CONTROL PROBE: the same call on a card in progress DOES ask for the
-        // transition. Without it, a `block_story` that never moved anything
-        // would pass the assert above for the wrong reason.
-        let before = seen.lock().expect("the log").len();
-        let out = block_story(&client, "RM-9", Some("In Progress"), "other reason", None);
-        let log = seen.lock().expect("the log").clone();
-        assert!(
-            log[before..].iter().any(|l| l.contains("/transitions")),
-            "a card in progress is moved to a blocked state: {:?}",
-            log
-        );
-        assert!(!out.already_blocked, "{:?}", out);
+        for reason in ["need a decision", "need a decision", "another reason"] {
+            let before = seen.lock().expect("the log").len();
+            let out = block_story(&client, "RM-9", reason, None);
+            let log = seen.lock().expect("the log").clone();
+            assert!(
+                log[before..]
+                    .iter()
+                    .any(|l| l.starts_with("GET") && l.contains("RM-9/transitions")),
+                "every block asks Jira for the live transitions: {:?}",
+                log
+            );
+            // This Jira offers no blocked state, so the live list says the card
+            // cannot move: that is reported as such, not as a skip.
+            assert!(out.no_blocked_state, "{:?}", out);
+            assert!(out.moved_to.is_none(), "{:?}", out);
+        }
     }
 
     #[test]

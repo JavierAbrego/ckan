@@ -3859,16 +3859,7 @@ impl App {
         // `store.last_block_reason`: once comentarios identicos seguidos es lo que
         // el usuario vio antes de que esto existiera.
         let last = self.store.last_block_reason.get(&key).cloned();
-        // The status the board has for the card: when it is already in a blocked
-        // state, `block_story` does not ask Jira for the transition again.
-        let status = story_status(&j.board, &key);
-        let moved = orchestrator::block_story(
-            &j.client,
-            &key,
-            status.as_deref(),
-            &b.reason,
-            last.as_deref(),
-        );
+        let moved = orchestrator::block_story(&j.client, &key, &b.reason, last.as_deref());
         // Y SE ANOTA LO PUBLICADO, solo si de verdad se escribio: apuntarlo cuando
         // el POST fallo silenciaria el reintento del refresco siguiente, que es el
         // que tiene que llevar el aviso a la tarjeta.
@@ -7316,9 +7307,6 @@ fn block_summary(key: &str, b: &Blocked, done: &orchestrator::BlockedStory) -> S
     let mut msg = format!("{} blocked · {}", key, b.loc);
     match &done.moved_to {
         Some(to) => msg.push_str(&format!(" · card moved to {}", to)),
-        // Already in a blocked state on the board: nothing to move, and saying
-        // "not moved" would read as a failure.
-        None if done.already_blocked => msg.push_str(" · card already blocked"),
         // El texto del error NO se interpola: ver arriba. Se dice que no se
         // movio —lo accionable— y la causa en una frase de tamano acotado.
         None if done.no_blocked_state => msg.push_str(" · not moved (no blocked state)"),
@@ -9145,7 +9133,6 @@ mod tests {
             comment_failed: None,
             comment_rejected: false,
             comment_repeated: false,
-            already_blocked: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("VT-3 blocked"), "{}", msg);
@@ -9168,7 +9155,6 @@ mod tests {
             comment_failed: None,
             comment_rejected: false,
             comment_repeated: false,
-            already_blocked: false,
         };
         let msg = block_summary("RM-9", &b, &done);
         assert!(msg.contains("not moved"), "{}", msg);
@@ -9177,25 +9163,6 @@ mod tests {
         // El comentario SI se escribio, y eso tiene que quedar dicho: es la
         // mitad que no puede perderse.
         assert!(msg.contains("· commented"), "{}", msg);
-    }
-
-    #[test]
-    fn a_card_already_blocked_is_reported_as_such_and_not_as_a_failure() {
-        // IK-605: `block_story` skips the move on a card already in a blocked
-        // state. The bar must not read that as "NOT moved (move failed)".
-        let b = blocked_at("0:2.1", "need a decision");
-        let done = orchestrator::BlockedStory {
-            moved_to: None,
-            move_failed: None,
-            no_blocked_state: false,
-            comment_failed: None,
-            comment_rejected: false,
-            comment_repeated: false,
-            already_blocked: true,
-        };
-        let msg = block_summary("RM-9", &b, &done);
-        assert!(msg.contains("card already blocked"), "{}", msg);
-        assert!(!msg.contains("NOT moved"), "{}", msg);
     }
 
     #[test]
@@ -9211,7 +9178,6 @@ mod tests {
             comment_failed: Some("Jira rejected the credentials (401)".into()),
             comment_rejected: false,
             comment_repeated: false,
-            already_blocked: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("NOT commented"), "{}", msg);
@@ -9324,7 +9290,6 @@ mod tests {
             comment_failed: Some(real_bad_response_error()),
             comment_rejected: true,
             comment_repeated: false,
-            already_blocked: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("NOT commented"), "{}", msg);
@@ -9415,7 +9380,6 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             comment_failed: None,
             comment_rejected: false,
             comment_repeated: false,
-            already_blocked: false,
         };
         let msg = block_summary("RM-9", &b, &done);
         // TODO lo que ckan hizo cabe en la barra, incluido el comentario: se
@@ -9456,7 +9420,6 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             comment_failed: None,
             comment_rejected: false,
             comment_repeated: false,
-            already_blocked: false,
         };
         let msg = block_summary("VT-3", &b, &done);
         assert!(msg.contains("NOT moved"), "{}", msg);
@@ -12832,12 +12795,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
 
     #[test]
     fn a_blocked_card_moves_back_only_after_the_user_replies() {
-        // IK-605, criteria D and E end to end, against a recording Jira. The
-        // session writes `blocked` on a card the board already has in Blocked:
-        // no transition is requested for the block. The tail of that turn does
-        // not unblock. Only `Waiting` (the session stopped for the user) and
-        // then `Working` (the user replied) moves the card to In Progress with
-        // the unblock comment.
+        // IK-605, criterion D end to end, against a recording Jira. The session
+        // writes `blocked` on a card the board has in Blocked. The tail of that
+        // turn does not unblock. Only `Waiting` (the session stopped for the
+        // user) and then `Working` (the user replied) moves the card to In
+        // Progress with the unblock comment.
         let (base, seen) = a_jira_that_reviews_and_reopens();
         let mut a = scratch_app(|s| {
             App::empty(
@@ -12883,13 +12845,18 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
         write_signal(&a, "%60505", "blocked\nneed a decision\n");
         a.drive_continuous();
         assert!(a.store.is_blocked("%60505"), "probe: the block was read");
-        assert_eq!(
-            transitions(&seen),
-            0,
-            "the card is already Blocked on the board: the block requests no \
-             transition: {:?}",
-            seen.lock().expect("the log")
-        );
+        // The block itself asks the live list (see
+        // `orchestrator::tests::blocking_a_card_always_asks_jira_for_its_live_transitions`);
+        // what counts here is that nothing more is requested until the reply.
+        let after_block = transitions(&seen);
+        let moves = |seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+            seen.lock()
+                .expect("the log")
+                .iter()
+                .filter(|r| r.starts_with("POST") && r.contains("/transitions"))
+                .count()
+        };
+        let moves_after_block = moves(&seen);
         assert_eq!(
             comments(&seen).len(),
             comments_before + 1,
@@ -12903,7 +12870,7 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "the tail does not unblock: {}",
             a.status
         );
-        assert_eq!(transitions(&seen), 0, "and moves nothing");
+        assert_eq!(transitions(&seen), after_block, "and moves nothing");
 
         // The session stops for the user.
         tick(&mut a, "%60505", State::Waiting);
@@ -12916,12 +12883,11 @@ Check that [jira].token is still valid (expected value at line 1 column 1)"
             "after a seen `Waiting`, `Working` is the user's reply: unblocked: {}",
             a.status
         );
-        let reqs = seen.lock().expect("the log").clone();
-        assert!(
-            reqs.iter()
-                .any(|r| r.starts_with("POST") && r.contains("/transitions")),
+        assert_eq!(
+            moves(&seen),
+            moves_after_block + 1,
             "the card moves to In Progress: {:?}",
-            reqs
+            seen.lock().expect("the log")
         );
         let cs = comments(&seen);
         assert!(
