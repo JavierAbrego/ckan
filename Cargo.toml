@@ -15,6 +15,15 @@ ratatui = "0.29"
 crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Excepcion acordada a la regla de no anadir dependencias de runtime: hablar
+# con Jira Cloud exige TLS, y eso no esta en la stdlib. Reimplementarlo a mano
+# no es viable ni seguro, asi que aqui si compensa la dependencia.
+#
+# Version fijada a la minor y con default-features desactivadas: solo queremos
+# el cliente sincrono sobre rustls (nada de tokio, ni gzip, ni cookies, ni
+# native-tls, que arrastraria OpenSSL del sistema y romperia el binario
+# portable). `json` nos da la deserializacion con el serde que ya usamos.
+ureq = { version = "3.1", default-features = false, features = ["rustls", "json"] }
 
 [profile.release]
 opt-level = 2
